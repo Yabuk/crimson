@@ -50,6 +50,12 @@ pub struct Settings {
     pub vignette: f32 = 0.35
     pub sharpness: f32 = 0.5
     pub grain: f32 = 0.0
+    /// Radius of the lens in world units; 0 keeps everything sharp. A few centimeters looks like film.
+    pub aperture: f32 = 0.0
+    /// Distance that is in focus.
+    pub focus: f32 = 5.0
+    /// Share of each frame the shutter stays open, for motion blur; 0 turns it off, 0.5 is film.
+    pub shutter: f32 = 0.0
     pub antialiasing: bool = true
     pub ambient_occlusion: f32 = 1.0
     /// Strength of one-bounce indirect diffuse light.

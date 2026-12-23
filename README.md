@@ -30,6 +30,13 @@ blood run crimson.demo.main --release -- --scene temple --hour 18.05 --size 1920
 `--scene yule` is the temple decorated for Christmas, `--scene gltf --model file.glb` shows your own model, `--bench` prints the time of every pass, and `--help` lists
 the rest.
 
+The reveal trailer is also made here: `--reel N` writes shot N (1 to 13) as raw RGBA frames and `--score` its music. For example:
+
+```bash
+blood run crimson.demo.main --release -- --reel 4 --size 1920x1080 | ffmpeg -f rawvideo -pix_fmt rgba -s 1920x1080 -r 30 -i - shot4.mp4
+blood run crimson.demo.main --release -- --score --out score.wav
+```
+
 ## Speed
 
 RTX 4060 Laptop, WSL2 (OpenGL over Direct3D 12), 1920x1080, everything on. Wall time per frame,
@@ -146,7 +153,7 @@ Conventions: right-handed, +Y up, meters, counter-clockwise front faces, reverse
 7. Screen-space passes add ambient occlusion with one bounce of diffuse light, reflections and volumetric fog.
 8. Deferred shading (GGX with multiple scattering, clearcoat, foliage), then order-independent transparency
    and particles, which are born, moved, collided with the depth buffer and lit in compute.
-9. Temporal antialiasing that also upsamples, bloom, automatic exposure, tone mapping, overlay.
+9. Temporal antialiasing that also upsamples, optional depth of field and motion blur (`aperture`, `focus`, `shutter`), bloom, automatic exposure, tone mapping, overlay.
 
 Meshes get up to five levels of detail when added, simplified with quadric error metrics.
 
@@ -155,6 +162,7 @@ Meshes get up to five levels of detail when added, simplified with quadric error
 - `renderer.blood`, `passes.blood`: scene API and the frame itself
 - `scene.blood`, `frame.blood`: materials, lights, camera, settings, environment
 - `particles.blood`: GPU particle emitters
+- `font.blood`: solid, bevelled letters from a TrueType font
 - `mesh.blood`, `lod.blood`, `texture.blood`, `gltf.blood`, `actor.blood`: assets and animation
 - `device.blood`, `window.blood`, `gl.blood`, `targets.blood`: context, input, bindings, render targets
 - `shaders/`: all GLSL

@@ -1,0 +1,346 @@
+namespace crimson.demo
+
+// The trailer's music, synthesized from nothing: Mykola Leontovych's "Shchedryk" (1916, public
+// domain), four notes over and over in G minor, played politely for as long as
+// that lasts. The cuts in reel.blood fall on its bars.
+
+const RATE: f32 = 48000.0
+
+struct Mix {
+    left: Vec<f32>
+    right: Vec<f32>
+    /// What goes to the reverb.
+    hall: Vec<f32>
+}
+
+enum Voice { Bell, String, Choir, Bass, Scream }
+
+/// Frequency of a note counted in semitones from A4.
+priv fn pitch(n: i32) -> f32 { 440.0 * 2.0f32.pow(n.to_f32() / 12.0) }
+
+priv fn saw(phase: f32) -> f32 { (phase - phase.floor()) * 2.0 - 1.0 }
+
+/// Add one note: `at` and `length` in seconds, `pan` from -1 to 1, `wet` the share sent to the hall.
+priv fn Mix.play(mut m: Mix, voice: Voice, n: i32, at: f32, length: f32, gain: f32, pan: f32, wet: f32) {
+    let f = pitch(n)
+    let first = (at * RATE).max(0.0).to_u64()
+    let tail = match voice { Voice.Bell => 1.6, Voice.String => 0.12, Voice.Choir => 0.7, Voice.Bass => 0.15, Voice.Scream => 0.06 }
+    let count = ((length + tail) * RATE).to_u64()
+    let gl = gain * (0.5 - pan * 0.5).sqrt() * 1.41
+    let gr = gain * (0.5 + pan * 0.5).sqrt() * 1.41
+    let low: f32 = 0.0
+    let lower: f32 = 0.0
+    for i in 0..count {
+        let k = first + i
+        if k >= m.left.len() { return }
+        let t = i.to_f32() / RATE
+        let gone = ((t - length) / tail).max(0.0).min(1.0)
+        let v = match voice {
+            Voice.Bell => {
+                let turn = std.f32.TAU * f * t
+                let strike = (turn * 3.51).sin() * 2.4 * (t * -7.0).exp()
+                ((turn + strike).sin() * (t * -2.6).exp() + (turn * 2.0).sin() * 0.35 * (t * -4.5).exp()) * (t * 700.0).min(1.0)
+            }
+            Voice.String => {
+                let raw = saw(f * t) + saw(f * 1.006 * t + 0.3) + saw(f * 0.995 * t + 0.6)
+                let open = 0.05 + 0.32 * (t * -9.0).exp()
+                low += (raw * 0.33 - low) * open
+                lower += (low - lower) * open
+                lower * (t * 160.0).min(1.0) * ((t * -5.0).exp() * 0.75 + 0.25) * 1.7
+            }
+            Voice.Choir => {
+                let shake = 0.004 * (t * 31.0 + f).sin() * t.min(1.0)
+                let raw = saw(f * t + shake) + saw(f * 1.004 * t + 0.2 - shake) + saw(f * 0.997 * t + 0.5) + saw(f * 2.003 * t) * 0.4
+                low += (raw * 0.28 - low) * 0.09
+                lower += (low - lower) * 0.09
+                lower * (t / 0.35).min(1.0)
+            }
+            Voice.Scream => {
+                // Seven saws in a bad mood, gliding up into the note and driven until they square off.
+                let bend = 1.0 - 0.06 * (t * -45.0).exp()
+                let raw: f32 = 0.0
+                for d in [0.982f32, 0.989, 0.995, 1.0, 1.006, 1.012, 1.019] { raw += saw(f * d * bend * t + d * 37.0) }
+                low += (raw - low) * 0.42
+                lower += (low - lower) * 0.03
+                ((low - lower) * 0.75).tanh() * (t * 300.0).min(1.0) * (0.55 + 0.45 * (t * -6.0).exp())
+            }
+            Voice.Bass => {
+                let raw = saw(f * t) * 0.5 + saw(f * 1.004 * t + 0.4) * 0.5
+                low += (raw - low) * (0.02 + 0.07 * (t * -3.0).exp())
+                (low * 1.5 + (std.f32.TAU * f * t).sin() * 0.7) * (t * 120.0).min(1.0)
+            }
+        }
+        let out = v * (1.0 - gone) * (1.0 - gone)
+        m.left[k] += out * gl * (1.0 - wet * 0.4)
+        m.right[k] += out * gr * (1.0 - wet * 0.4)
+        m.hall[k] += out * gain * wet
+    }
+}
+
+/// A skin drum: a sine falling to `deep` Hz with a slap of noise in front.
+priv fn Mix.drum(mut m: Mix, at: f32, deep: f32, gain: f32, wet: f32) {
+    let dice = Dice { state: (at * 1000.0).to_u32() + 7 }
+    let first = (at * RATE).to_u64()
+    let phase: f32 = 0.0
+    let slap: f32 = 0.0
+    let count = ((RATE * 90.0) / deep).to_u64()
+    for i in 0..count {
+        let k = first + i
+        if k >= m.left.len() { return }
+        let t = i.to_f32() / RATE
+        phase += (deep + deep * 3.2 * (t * -26.0).exp()) / RATE
+        slap += (dice.between(-1.0, 1.0) - slap) * 0.25
+        let end = 1.0 - i.to_f32() / count.to_f32()
+        let v = ((phase * std.f32.TAU).sin() * (t * deep * -0.085).exp() * 1.25 + slap * 0.9 * (t * -42.0).exp()) * end * gain
+        m.left[k] += v
+        m.right[k] += v
+        m.hall[k] += v * wet
+    }
+}
+
+/// A hardstyle kick: a sine thrown down three octaves and overdriven, its tail tuned to `n`.
+priv fn Mix.kick(mut m: Mix, at: f32, n: i32, length: f32, gain: f32) {
+    let first = (at * RATE).max(0.0).to_u64()
+    let deep = pitch(n)
+    let phase: f32 = 0.0
+    let low: f32 = 0.0
+    let count = (length * RATE).to_u64()
+    for i in 0..count {
+        let k = first + i
+        if k >= m.left.len() { return }
+        let t = i.to_f32() / RATE
+        phase += (deep + 900.0 * (t * -85.0).exp() + 150.0 * (t * -22.0).exp()) / RATE
+        let x = (phase * std.f32.TAU).sin()
+        let dirt = (x * (3.0 + 7.0 * (t * -9.0).exp()) + 0.25).tanh()
+        low += (dirt - low) * 0.22
+        let end = ((length - t) * 60.0).min(1.0)
+        let v = (low * 0.7 + x * 0.45) * end * (t * 2000.0).min(1.0) * gain
+        m.left[k] += v
+        m.right[k] += v
+    }
+}
+
+/// Duck everything written so far from `from` to `to` seconds under a kick on every beat.
+priv fn Mix.pump(mut m: Mix, from: f32, to: f32, depth: f32) {
+    for k in (from * RATE).to_u64()..std.num.min((to * RATE).to_u64(), m.left.len()) {
+        let x = k.to_f32() / RATE / 0.4
+        let g = 1.0 - depth * (1.0 - ((x - x.floor()) * 1.6).min(1.0)).pow(1.5)
+        m.left[k] *= g
+        m.right[k] *= g
+        m.hall[k] *= g
+    }
+}
+
+/// Filtered noise that swells to `peak` (a share of `length`) and dies: wind, flames, risers.
+priv fn Mix.breath(mut m: Mix, at: f32, length: f32, gain: f32, peak: f32, dark: f32, bright: f32) {
+    let dice = Dice { state: (at * 997.0).to_u32() + 91 }
+    let first = (at * RATE).to_u64()
+    let a: [f32; 4] = [0.0; 4]
+    let count = (length * RATE).to_u64()
+    for i in 0..count {
+        let k = first + i
+        if k >= m.left.len() { return }
+        let x = i.to_f32() / count.to_f32()
+        let env = if x < peak { (x / peak).pow(2.0) } else { ((1.0 - x) / (1.0 - peak)).pow(2.0) }
+        let open = dark + (bright - dark) * env
+        a[0] += (dice.between(-1.0, 1.0) - a[0]) * open
+        a[1] += (a[0] - a[1]) * open
+        a[2] += (dice.between(-1.0, 1.0) - a[2]) * open
+        a[3] += (a[2] - a[3]) * open
+        m.left[k] += a[1] * env * gain
+        m.right[k] += a[3] * env * gain
+        m.hall[k] += a[1] * env * gain * 0.3
+    }
+}
+
+/// A stone hall: eight combs and four allpasses for each ear, after Schroeder.
+priv fn Mix.reverberate(mut m: Mix, gain: f32) {
+    let combs: [u64; 8] = [1687, 1601, 2053, 2251, 1777, 1933, 2377, 2143]
+    let passes: [u64; 4] = [605, 480, 371, 245]
+    for ear in 0u64..2 {
+        let sum: Vec<f32> = [0.0 for _ in 0..m.hall.len()]
+        for c in combs {
+            let line: Vec<f32> = [0.0 for _ in 0..c + ear * 37]
+            let at: u64 = 0
+            let dull: f32 = 0.0
+            for i in 0..sum.len() {
+                let out = line[at]
+                dull += (out - dull) * 0.62
+                line[at] = m.hall[i] + dull * 0.885
+                at += 1
+                if at == line.len() { at = 0 }
+                sum[i] += out * 0.125
+            }
+        }
+        for p in passes {
+            let line: Vec<f32> = [0.0 for _ in 0..p + ear * 23]
+            let at: u64 = 0
+            for i in 0..sum.len() {
+                let held = line[at]
+                let into = sum[i] + held * 0.5
+                line[at] = into
+                sum[i] = held - into * 0.5
+                at += 1
+                if at == line.len() { at = 0 }
+            }
+        }
+        for i in 0..sum.len() { if ear == 0 { m.left[i] += sum[i] * gain } else { m.right[i] += sum[i] * gain } }
+    }
+}
+
+/// The four notes, starting at bar `b`. `lift` moves them, in semitones.
+priv fn Mix.motif(mut m: Mix, voice: Voice, b: f32, lift: i32, gain: f32, pan: f32, wet: f32) {
+    let notes: [(f32, i32); 4] = [(0.0, 1), (0.4, 0), (0.6, 1), (0.8, -2)]
+    for (at, n) in notes { m.play(voice, n + lift, b * BAR + at, 0.19, gain * if at == 0.0 { 1.15 } else { 0.9 }, pan, wet) }
+}
+
+/// Whether the kick is running in bar `b`.
+priv fn hard(b: u32) -> bool { b >= 11 && b < 23 || b >= 25 && b < 28 || b >= 30 && b < 37 }
+
+/// Compose the whole piece and encode it as a 16-bit stereo WAV file.
+fn score() -> Vec<u8> {
+    let bars: u32 = 0
+    for s in SHOTS { bars += s }
+    let size = (bars.to_f32() * BAR * RATE).to_u64()
+    let m = Mix { left: [0.0 for _ in 0..size], right: [0.0 for _ in 0..size], hall: [0.0 for _ in 0..size] }
+
+    // Nine bars of good manners: a music box in the wind, then fires, bass and a choir.
+    m.breath(0.0, 10.0, 0.32, 0.4, 0.012, 0.05)
+    for b in 0u32..10 { m.motif(.Bell, b.to_f32(), 12, 0.2, -0.25, 0.5) }
+    // Somebody puts up a letter on each of these.
+    for i in 0u32..10 { m.play(.Bell, [13i32, 12, 13, 10][(i % 4).to_u64()] + 12, 3.0 * BAR + proud_time(i), 0.2, 0.12, 0.3, 0.6) }
+    let walk: [i32; 4] = [-26, -28, -30, -31]
+    let chords: [[i32; 3]; 4] = [[-14, -11, -7], [-16, -11, -7], [-18, -14, -11], [-19, -15, -12]]
+    for b in 3u32..9 {
+        let t = b.to_f32() * BAR
+        let c = ((b + 1) % 4).to_u64()
+        m.play(.Bass, walk[c], t, BAR * 0.96, 0.2, 0.0, 0.1)
+        for n in chords[c] { m.play(.Choir, n + 12, t, BAR, 0.08, (n + 14).to_f32() * 0.08, 0.55) }
+        if b < 6 {
+            m.drum(t, 44.0, 0.75, 0.6)
+            m.breath(t, 0.9, 1.0, 0.12, 0.02, 0.3)
+        }
+    }
+    m.drum(7.0 * BAR, 40.0, 0.55, 0.6)
+    // The C falls over. One bar of silence, in which it could still have been fine.
+    m.drum(9.0 * BAR + 0.7, 70.0, 0.5, 0.4)
+    m.drum(10.0 * BAR, 34.0, 1.15, 0.7)
+    m.breath(10.0 * BAR, 0.8, 1.7, 0.03, 0.03, 0.5)
+    m.breath(10.0 * BAR + 0.3, 0.9, 1.6, 0.97, 0.02, 0.7)
+
+    // 150 beats a minute was hiding in the 3/4 all along.
+    let root: [i32; 4] = [-26, -28, -30, -31]
+    let song: [(f32, f32, i32); 10] = [
+        (19.0, 1.0, 5), (20.0, 0.66, 3), (20.66, 0.34, 1), (21.0, 1.0, 1), (22.0, 0.66, 0), (22.66, 0.34, -2),
+        (32.0, 1.0, 10), (33.0, 1.0, 9), (34.0, 1.0, 5), (35.0, 2.0, 10),
+    ]
+    for (b, l, n) in song {
+        m.play(.Choir, n, b * BAR, l * BAR, 0.2, -0.15, 0.7)
+        m.play(.Choir, n + 12, b * BAR, l * BAR, 0.1, 0.25, 0.8)
+    }
+    for b in 11u32..37 {
+        if !hard(b) { continue }
+        let t = b.to_f32() * BAR
+        let c = ((b + 1) % 4).to_u64()
+        // The four notes, screamed; from the fourth bar on by two of them, an octave apart.
+        m.motif(.Scream, b.to_f32(), 0, 0.17, -0.3, 0.3)
+        if b >= 15 { m.motif(.Scream, b.to_f32(), 12, 0.1, 0.35, 0.35) }
+        if b >= 17 { m.motif(.Bell, b.to_f32(), 24, 0.09, 0.0, 0.5) }
+        for e in 0u32..3 {
+            for n in chords[c] { m.play(.String, n + 12, t + 0.2 + e.to_f32() * 0.4, 0.14, 0.13, (n + 14).to_f32() * 0.09, 0.3) }
+            m.play(.Bass, root[c] + 12, t + 0.2 + e.to_f32() * 0.4, 0.15, 0.36, 0.0, 0.05)
+        }
+    }
+    m.pump(11.0 * BAR, 37.0 * BAR, 0.7)
+    for b in 11u32..37 {
+        if !hard(b) { continue }
+        let t = b.to_f32() * BAR
+        let c = ((b + 1) % 4).to_u64()
+        for e in 0u32..3 {
+            let at = t + e.to_f32() * 0.4
+            m.kick(at, root[c], 0.36, 0.62)
+            m.breath(at + 0.2, 0.09, 0.5, 0.04, 0.55, 0.95)
+            if e > 0 { m.breath(at, 0.16, 0.8, 0.03, 0.2, 0.7) }
+        }
+        // Every fourth bar trips over its own feet.
+        if b % 4 == 2 { for e in 0u32..6 { m.kick(t + 0.8 + e.to_f32() * 0.0667, root[c] + e.to_i32() * 2, 0.06, 0.45) } }
+    }
+    for cut in [11.0f32, 15.0, 17.0, 19.0, 30.0, 32.0] {
+        m.drum(cut * BAR, 36.0, 0.7, 0.9)
+        m.breath(cut * BAR, 1.8, 0.8, 0.02, 0.03, 0.7)
+    }
+    // The big C.
+    m.breath(13.0 * BAR, BAR, 1.1, 0.98, 0.01, 0.5)
+    m.drum(14.0 * BAR, 27.0, 1.5, 1.0)
+    m.breath(14.0 * BAR, 1.6, 1.9, 0.02, 0.02, 0.45)
+
+    // The flood: two bars of something large behind the wall, then the beat comes back in with it.
+    m.breath(23.0 * BAR, 5.0 * BAR, 2.4, 0.96, 0.006, 0.16)
+    m.breath(23.0 * BAR, 2.0 * BAR, 1.2, 0.97, 0.01, 0.5)
+    m.drum(23.0 * BAR, 30.0, 1.1, 1.0)
+    m.drum(24.0 * BAR, 30.0, 0.9, 1.0)
+    for b in 23u32..25 { m.motif(.Bell, b.to_f32(), 12, 0.2, -0.25, 0.8) }
+    // HO, HO, HO: a brass section made of the same bad mood.
+    for h in 0u32..6 {
+        let at = (25.0 + h.to_f32() * 0.5) * BAR
+        for n in [-26i32, -14, -7] { m.play(.Scream, n, at, 0.34, 0.12, 0.0, 0.6) }
+    }
+
+    // Ignition, one bar, liftoff.
+    m.breath(28.0 * BAR, 4.5 * BAR, 2.6, 0.27, 0.01, 0.3)
+    m.drum(28.0 * BAR, 33.0, 0.8, 0.9)
+    m.drum(29.0 * BAR, 26.0, 1.5, 1.0)
+    for e in 0u32..12 { m.kick(29.0 * BAR + e.to_f32() * 0.1, -26 + e.to_i32(), 0.09, 0.2 + e.to_f32() * 0.025) }
+    for e in 0u32..6 { m.play(.Scream, -14 + e.to_i32() * 2, 28.0 * BAR + e.to_f32() * 0.4, 0.34, 0.09, 0.0, 0.5) }
+
+    // Letters land on the kicks, fireworks on top.
+    for e in 0u32..7 { m.drum(32.0 * BAR + 0.4 + e.to_f32() * 0.4, 38.0, 0.55, 0.8) }
+    for e in 0u32..14 { m.breath(32.0 * BAR + 0.4 + e.to_f32() * 0.4, 0.5, 0.7, 0.02, 0.05, 0.9) }
+    m.drum(37.0 * BAR, 30.0, 1.0, 1.0)
+
+    // The music box again. It has seen things: it slows down and has gone out of tune.
+    // Every note is a letter being put up.
+    for i in 0u32..LAST_LINE.len().to_u32() {
+        let n = [1i32, 0, 1, -2][(i % 4).to_u64()] - if i >= 12 { 1 } else { 0 }
+        let at = 37.0 * BAR + hop_time(i)
+        m.play(.Bell, n + 12, at, 0.3, 0.2, -0.2, 0.7)
+        if i % 4 == 0 { m.play(.Bell, n + 11, at + 0.012, 0.3, 0.05, 0.3, 0.7) }
+    }
+    // One last low chord for the look into the camera.
+    for n in [-14i32, -11, -7] { m.play(.Choir, n, 37.0 * BAR + DONE, 1.3, 0.16, 0.0, 0.8) }
+    // The link, and the tune's first note once more, in tune.
+    m.play(.Bell, 13, 43.0 * BAR + 0.5, 0.6, 0.24, 0.0, 0.9)
+    for n in [-26i32, -14, -7] { m.play(.Choir, n, 43.0 * BAR + 0.4, 2.0, 0.09, 0.0, 0.8) }
+    m.reverberate(0.95)
+    // In, and out go the candles.
+    m.breath(37.0 * BAR + SIGH - 0.65, 0.5, 0.5, 0.8, 0.12, 0.3)
+    m.breath(37.0 * BAR + SIGH - 0.12, 0.6, 1.5, 0.2, 0.04, 0.35)
+
+    let peak: f32 = 0.0
+    for i in 0..size {
+        // Soft limiting, then a fade over the last blink.
+        let fade = ((size - i).to_f32() / RATE / 0.25).min(1.0)
+        m.left[i] = (m.left[i] * 0.8).tanh() * fade
+        m.right[i] = (m.right[i] * 0.8).tanh() * fade
+        peak = peak.max(m.left[i].abs()).max(m.right[i].abs())
+    }
+    let out = std.bytes.Bytes.new()
+    let bytes = (size * 4).to_u32()
+    out.push_str("RIFF")
+    out.push_u32_le(bytes + 36)
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(2)
+    out.push_u32_le(48000)
+    out.push_u32_le(192_000)
+    out.push_u16_le(4)
+    out.push_u16_le(16)
+    out.push_str("data")
+    out.push_u32_le(bytes)
+    let k = 29000.0 / peak.max(1.0e-3)
+    for i in 0..size {
+        for v in [m.left[i], m.right[i]] { out.push_u16_le(((v * k).round().to_i32() & 0xFFFF).to_u32().to_u16()) }
+    }
+    out.into_vec()
+}

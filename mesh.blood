@@ -25,13 +25,13 @@ pub fn MeshData.empty() -> MeshData { MeshData { positions: [], indices: [] } }
 
 pub fn MeshData.triangles(m: MeshData) -> u64 { m.indices.len() / 3 }
 
-priv fn MeshData.push_vertex(mut m: MeshData, p: Vec3, n: Vec3, u: f32, v: f32) {
+fn MeshData.push_vertex(mut m: MeshData, p: Vec3, n: Vec3, u: f32, v: f32) {
     m.positions.push(p)
     m.normals.push(n)
     m.uvs.push(vec2(u, v))
 }
 
-priv fn MeshData.push_triangle(mut m: MeshData, a: u32, b: u32, c: u32) {
+fn MeshData.push_triangle(mut m: MeshData, a: u32, b: u32, c: u32) {
     m.indices.push(a)
     m.indices.push(b)
     m.indices.push(c)
@@ -321,7 +321,7 @@ pub fn MeshData.pack_positions(m: MeshData) -> Vec<f32> {
 }
 
 /// Signed volume by the divergence theorem: positive when faces wind counter-clockwise outward.
-priv fn signed_volume(m: MeshData) -> f32 {
+fn signed_volume(m: MeshData) -> f32 {
     let v: f32 = 0.0
     for t in 0..m.triangles() {
         let a = m.positions[m.indices[t * 3].to_u64()]

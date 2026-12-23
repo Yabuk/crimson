@@ -123,12 +123,14 @@ pub fn Renderer.render(mut r: Renderer, camera: Camera, dt: f32) needs { Gl } {
     r.targets.hdr.bind(26)
     last.bind(25)
     run_over(r.programs.taa, r.targets.taa[parity], 0, GL_WRITE_ONLY)
+    r.timer.mark("lens")
+    let picture = r.expose_lens(r.targets.taa[parity], steady.m[5])
     r.timer.mark("bloom")
-    r.bloom(r.targets.taa[parity])
+    r.bloom(picture)
     r.timer.mark("exposure")
     r.meter()
     r.timer.mark("final")
-    r.targets.taa[parity].bind(26)
+    picture.bind(26)
     r.targets.bloom.bind(28)
     run_over(r.programs.final, r.targets.output, 0, GL_WRITE_ONLY)
     r.timer.mark("overlay")
@@ -571,6 +573,29 @@ priv fn Renderer.draw_blended(r: Renderer) needs { Gl } {
     Gl.draw_arrays(GL_TRIANGLES, 0, 3)
     Gl.disable(GL_BLEND)
     Gl.depth_mask(1)
+}
+
+/// Blur what is out of focus, then what moved while the shutter was open. `zoom` is the vertical
+/// scale of the projection.
+priv fn Renderer.expose_lens(r: Renderer, source: Texture, zoom: f32) -> Texture needs { Gl } {
+    let picture = source
+    let s = r.settings
+    if s.aperture > 0.0 {
+        let height = r.config.height.to_f32()
+        let p: [f32; 4] = [s.aperture * zoom * 0.5 * height, 1.0 / s.focus.max(0.05), height / 34.0, 0.0]
+        set_params(r.programs.focus, p)
+        picture.bind(26)
+        run_over(r.programs.focus, r.targets.lens[0], 0, GL_WRITE_ONLY)
+        picture = r.targets.lens[0]
+    }
+    if s.shutter > 0.0 && r.history_valid {
+        let p: [f32; 4] = [s.shutter.min(1.0), 0.0, 0.0, 0.0]
+        set_params(r.programs.shutter, p)
+        picture.bind(26)
+        run_over(r.programs.shutter, r.targets.lens[1], 0, GL_WRITE_ONLY)
+        picture = r.targets.lens[1]
+    }
+    picture
 }
 
 priv fn Renderer.bloom(r: Renderer, source: Texture) needs { Gl } {

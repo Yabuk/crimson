@@ -1,0 +1,207 @@
+namespace crimson.demo
+
+// What goes wrong in the trailer: letters rain, the temple floods, the tree takes off.
+
+priv fn v3(x: f32, y: f32, z: f32) -> crimson.Vec3 { crimson.vec3(x, y, z) }
+
+/// A C on its way down: where and when it lands, and how it lies there.
+@derive(Copy)
+struct Falling {
+    entity: crimson.EntityId
+    rest: crimson.Vec3
+    pose: crimson.Quat
+    axis: crimson.Vec3
+    spin: f32
+    size: f32
+    land: f32
+}
+
+const PULL: f32 = 14.0
+
+/// Prepare `count` letters that land over `length` seconds and pile up in the aisle.
+fn rain(mut r: crimson.Renderer, font: crimson.Font, mats: [crimson.MaterialId], count: u32, length: f32) -> Vec<Falling> needs { crimson.Gl } {
+    let mesh = font.solid("C", 1.0, 0.2, 0.018)
+    for p in mut mesh.positions { p.y -= 0.36 }
+    let id = r.add_mesh(mesh)
+    let dice = Dice { state: 1225 }
+    let out: Vec<Falling> = []
+    // The pile, as heights on a grid of 0.6 m cells from (-4.5, -15).
+    let wide: u64 = 15
+    let heap: Vec<f32> = [0.02 for _ in 0..wide * 36]
+    for i in 0..count {
+        let x = (dice.between(-1.0, 1.0) + dice.between(-1.0, 1.0)) * 2.1
+        let z = dice.between(-14.5, 3.5)
+        // Leave the "no" standing. It has other problems coming.
+        if x > -2.9 && x < 0.3 && z > 1.9 && z < 4.4 { continue }
+        let cx = ((x + 4.5) / 0.6).max(0.0).min(14.0).to_u64()
+        let cz = ((z + 15.0) / 0.6).max(0.0).min(35.0).to_u64()
+        let size = dice.between(0.8, 1.25)
+        let here = cz * wide + cx
+        let y = heap[here] + 0.1 * size
+        heap[here] += 0.17 * size
+        for (dx, dz) in [(-1i32, 0i32), (1, 0), (0, -1), (0, 1)] {
+            let nx = cx.to_i32() + dx
+            let nz = cz.to_i32() + dz
+            if nx >= 0 && nx < 15 && nz >= 0 && nz < 36 { heap[nz.to_u64() * wide + nx.to_u64()] += 0.045 * size }
+        }
+        let yaw = crimson.Quat.axis_angle(crimson.UP, dice.roll() * std.f32.TAU)
+        let flat = crimson.Quat.axis_angle(v3(1.0, 0.0, 0.0), -std.f32.HALF_PI + dice.between(-0.35, 0.35))
+        out.push(Falling {
+            entity: r.spawn(id, mats[(dice.roll() * mats.len().to_f32() * 0.999).to_u64()], crimson.Mat4.translation(v3(x, 90.0, z))),
+            rest: v3(x, y, z), pose: yaw.mul(flat), axis: dice.direction(), spin: dice.between(3.0, 9.0), size,
+            land: 0.15 + (length - 0.15) * (i.to_f32() / count.to_f32()).sqrt(),
+        })
+    }
+    out
+}
+
+fn Falling.pose_at(f: Falling, mut r: crimson.Renderer, t: f32) {
+    let left = f.land - t
+    let after = (t - f.land).max(0.0)
+    let up = if left > 0.0 { 0.5 * PULL * left * left } else { 0.3 * (after * 11.0).sin().abs() * (after * -6.0).exp() }
+    let turn = f.pose.mul(crimson.Quat.axis_angle(f.axis, f.spin * left.max(0.0)))
+    r.set_transform(f.entity, crimson.Mat4.trs(f.rest.add(v3(0.0, up, 0.0)), turn, crimson.Vec3.splat(f.size)))
+}
+
+/// Something red and wet, in layers that slide over each other so the surface churns.
+struct Flood {
+    layers: Vec<crimson.EntityId> = []
+    spray: Vec<(crimson.EmitterId, crimson.Emitter)> = []
+}
+
+/// How far in front of a wave mesh's middle its front stands.
+const FRONT: f32 = 27.0
+
+/// A wall of blood that can run down the aisle.
+fn wave(mut r: crimson.Renderer, blood: crimson.MaterialId) -> Flood needs { crimson.Gl } {
+    let out = Flood {}
+    for j in 0u32..3 {
+        let seed = 700 + j * 10
+        let mesh = r.add_mesh(crimson.heightfield(15.0, 60.0, 380, 0.5, |x, z| {
+            let ragged = fbm(x / 60.0 + 0.5, 0.25, 26, 3, seed) * 3.4 - 1.7
+            let d = FRONT + ragged - z
+            if d < 0.0 { return -0.6 }
+            let lump = fbm(x / 60.0 + 0.5, z / 60.0 + 0.5, 40, 4, seed + 1) - 0.5
+            let fine = fbm(x / 60.0 + 0.5, z / 60.0 + 0.5, 150, 3, seed + 2) - 0.5
+            let body = 0.9 + 1.9 * (d * -0.22).exp()
+            (1.0 - (d * -1.9).exp()) * (body + lump * (1.0 + (d * -0.2).exp()) + fine * 0.22) - 0.05
+        }))
+        out.layers.push(r.spawn(mesh, blood, crimson.Mat4.translation(v3(0.0, -9.0, 0.0))))
+    }
+    for i in 0u32..7 {
+        let e = crimson.Emitter {
+            position: v3((i.to_f32() - 3.0) * 1.7, -5.0, -20.0), radius: 0.8, direction: v3(0.0, 0.8, 0.6), spread: 0.8, rate: 2200.0,
+            lifetime: crimson.vec2(0.5, 1.3), speed: crimson.vec2(1.5, 7.0), acceleration: v3(0.0, -9.8, 0.0), drag: 0.2, turbulence: 0.6,
+            size: crimson.vec2(0.035, 0.015), stretch: 0.025, color: v3(0.42, 0.004, 0.012), color_end: v3(0.3, 0.002, 0.008), alpha: crimson.vec2(0.95, 0.7), softness: 0.02,
+        }
+        out.spray.push((r.add_emitter(e, 0), e))
+    }
+    out
+}
+
+/// Bring the front to `z`, `full` of its height.
+fn Flood.run(f: Flood, mut r: crimson.Renderer, t: f32, z: f32, full: f32) {
+    for j in 0..f.layers.len() {
+        let k = j.to_f32()
+        let lag = k * 0.7 + (t * (2.1 + k * 0.6) + k * 2.0).sin() * 0.5
+        let p = v3((t * 1.7 + k * 2.1).sin() * 0.25, (full - 1.0) * 1.0 + (t * 3.1 + k * 1.9).sin() * 0.12, z - FRONT - lag)
+        r.set_transform(f.layers[j], crimson.Mat4.trs(p, crimson.Quat.axis_angle(crimson.UP, 0.0), v3(1.0, full.max(0.02), 1.0)))
+    }
+    for (id, e) in f.spray { r.set_emitter(id, crimson.Emitter { position: v3(e.position.x, 1.5 * full, z - 0.2), rate: e.rate * full, ..e }) }
+}
+
+/// What the wave leaves behind: the temple knee-deep, still moving.
+fn lake(mut r: crimson.Renderer, blood: crimson.MaterialId, level: f32) -> Flood needs { crimson.Gl } {
+    let out = Flood {}
+    for j in 0u32..2 {
+        let mesh = r.add_mesh(crimson.heightfield(15.2, 48.0, 320, 0.5, |x, z| {
+            (fbm(x / 48.0 + 0.5, z / 48.0 + 0.5, 30, 3, 760 + j) - 0.5) * 0.16 + (fbm(x / 48.0 + 0.5, z / 48.0 + 0.5, 110, 2, 770 + j) - 0.5) * 0.045 + level
+        }))
+        out.layers.push(r.spawn(mesh, blood, crimson.IDENTITY))
+    }
+    out
+}
+
+fn Flood.slosh(f: Flood, mut r: crimson.Renderer, t: f32) {
+    for j in 0..f.layers.len() {
+        let k = j.to_f32() * 2.0 - 1.0
+        r.set_transform(f.layers[j], crimson.Mat4.translation(v3(k * (t * 0.9).sin() * 0.2, (t * 1.9 + k).sin() * 0.03, k * t * 0.35 - 5.0)))
+    }
+}
+
+/// Engines for a tree.
+struct Booster {
+    flame: (crimson.EmitterId, crimson.Emitter)
+    smoke: (crimson.EmitterId, crimson.Emitter)
+    light: (crimson.LightId, crimson.Light)
+}
+
+const PAD: crimson.Vec3 = crimson.Vec3 { x: 0.0, y: 0.5, z: -19.9 }
+const LIFTOFF: f32 = 1.2
+
+fn booster(mut r: crimson.Renderer) -> Booster needs { crimson.Gl } {
+    let flame = crimson.Emitter {
+        position: PAD, radius: 0.45, direction: v3(0.0, -1.0, 0.0), spread: 0.16, rate: 5200.0, lifetime: crimson.vec2(0.25, 0.75), speed: crimson.vec2(7.0, 14.0),
+        turbulence: 3.0, size: crimson.vec2(0.42, 0.12), stretch: 0.04, color: v3(16.0, 6.0, 1.4), color_end: v3(9.0, 0.7, 0.06), alpha: crimson.vec2(0.5, 0.0), glow: true, softness: 0.3,
+    }
+    let smoke = crimson.Emitter {
+        position: PAD, radius: 0.9, direction: v3(0.0, 0.25, 1.0), spread: 1.5, rate: 700.0, lifetime: crimson.vec2(1.4, 3.2), speed: crimson.vec2(2.5, 8.0),
+        acceleration: v3(0.0, 0.5, 0.0), drag: 1.1, turbulence: 1.5, size: crimson.vec2(0.35, 1.7),
+        color: v3(0.75, 0.7, 0.68), color_end: v3(0.6, 0.55, 0.55), alpha: crimson.vec2(0.34, 0.0), softness: 0.5,
+    }
+    let light = crimson.Light { position: PAD, color: v3(1.0, 0.5, 0.18), intensity: 700.0, range: 45.0, radius: 0.6, shadows: true }
+    Booster { flame: (r.add_emitter(flame, 0), flame), smoke: (r.add_emitter(smoke, 0), smoke), light: (r.add_light(light), light) }
+}
+
+/// Height of the tree `t` seconds after ignition.
+fn altitude(t: f32) -> f32 {
+    let x = (t - LIFTOFF).max(0.0)
+    2.6 * x * x + 0.9 * x * x * x
+}
+
+/// Fly the tree and everything that hangs on it.
+fn Booster.fly(b: Booster, mut r: crimson.Renderer, tree: [(crimson.EntityId, crimson.Mat4)], t: f32) {
+    let up = altitude(t)
+    let heat = (t / 0.35).max(0.0).min(1.0)
+    let shake = heat * 0.05 * (-0.08 * up).exp()
+    let roll = crimson.Quat.axis_angle(crimson.UP, up * 0.06)
+    let lean = crimson.Quat.axis_angle(v3(0.0, 0.0, 1.0), (t * 47.0).sin() * shake * 0.3)
+    let foot = v3(PAD.x, 0.0, PAD.z)
+    let move_by = crimson.Mat4.trs(foot.add(v3((t * 61.0).sin() * shake, up, (t * 53.0).cos() * shake)), lean.mul(roll), crimson.Vec3.splat(1.0)).mul(crimson.Mat4.translation(foot.scale(-1.0)))
+    for (e, m) in tree { r.set_transform(e, move_by.mul(m)) }
+    let nozzle = PAD.add(v3(0.0, up + 0.2, 0.0))
+    r.set_emitter(b.flame.0, crimson.Emitter { position: nozzle, rate: b.flame.1.rate * heat, ..b.flame.1 })
+    // Smoke rolls off the floor first, then trails.
+    let rise = up.min(3.0) / 3.0
+    r.set_emitter(b.smoke.0, crimson.Emitter {
+        position: v3(PAD.x, 0.6 + (up - 2.0).max(0.0), PAD.z), direction: v3(0.0, 0.25 - rise * 1.2, 1.0 - rise), rate: b.smoke.1.rate * heat, ..b.smoke.1 })
+    r.set_light(b.light.0, crimson.Light { position: nozzle.add(v3(0.0, -0.8, 0.0)), intensity: b.light.1.intensity * heat * flicker(t * 2.0, 5), ..b.light.1 })
+}
+
+/// Fireworks, indoors.
+struct Shell { emitter: crimson.EmitterId, light: (crimson.LightId, crimson.Light), at: f32 }
+
+fn shells(mut r: crimson.Renderer, first: f32, count: u32) -> Vec<Shell> needs { crimson.Gl } {
+    let dice = Dice { state: 2412 }
+    let out: Vec<Shell> = []
+    for i in 0..count {
+        let side = if i % 2 == 0 { -1.0f32 } else { 1.0 }
+        let p = v3(side * dice.between(1.4, 4.0), dice.between(3.4, 5.4), dice.between(-6.0, 1.5))
+        let color = if i % 3 == 0 { v3(120.0, 70.0, 22.0) } else { v3(130.0, 5.0, 9.0) }
+        let light = crimson.Light { position: p, color: color.scale(1.0 / 130.0), intensity: 160.0, range: 16.0, radius: 0.3 }
+        out.push(Shell {
+            emitter: r.add_emitter(crimson.Emitter {
+                position: p, radius: 0.05, spread: 3.14159, rate: 0.0, lifetime: crimson.vec2(0.7, 1.5), speed: crimson.vec2(3.0, 6.5), acceleration: v3(0.0, -3.0, 0.0), drag: 1.5,
+                size: crimson.vec2(0.014, 0.005), stretch: 0.035, color, color_end: color.scale(0.12), alpha: crimson.vec2(1.0, 0.2), glow: true, softness: 0.01,
+            }, 2600),
+            light: (r.add_light(light), light), at: first + i.to_f32() * 0.4,
+        })
+    }
+    out
+}
+
+fn Shell.run(s: Shell, mut r: crimson.Renderer, t: f32) {
+    let since = t - s.at
+    if since >= 0.0 && since < 0.9 / REEL_FPS { r.burst(s.emitter, 2400) }
+    r.set_light(s.light.0, crimson.Light { intensity: if since < 0.0 { 0.0 } else { s.light.1.intensity * (since * -4.5).exp() }, ..s.light.1 })
+}

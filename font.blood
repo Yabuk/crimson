@@ -1,0 +1,485 @@
+namespace crimson
+
+/// A TrueType font, read just far enough to turn text into solid letters.
+pub struct Font {
+    data: Vec<u8>
+    glyf: u64
+    loca: u64
+    hmtx: u64
+    /// Start of a format 4 character map.
+    cmap: u64
+    units: f32
+    long_loca: bool
+    metrics: u32
+    glyphs: u32
+}
+
+pub enum FontError {
+    /// Not a TrueType font, or one without outlines or a Unicode character map.
+    Unsupported
+}
+
+// Damaged offsets read as zero rather than out of bounds.
+priv fn be16(d: [u8], at: u64) -> u32 { if at + 2 <= d.len() { d[at].to_u32() << 8 | d[at + 1].to_u32() } else { 0 } }
+
+priv fn be32(d: [u8], at: u64) -> u32 { be16(d, at) << 16 | be16(d, at + 2) }
+
+priv fn signed16(d: [u8], at: u64) -> f32 {
+    let v = be16(d, at).to_i32()
+    (if v > 32767 { v - 65536 } else { v }).to_f32()
+}
+
+pub fn Font.parse(move data: Vec<u8>) -> Font fails { FontError } {
+    let f = Font { data: [], glyf: 0, loca: 0, hmtx: 0, cmap: 0, units: 1000.0, long_loca: false, metrics: 0, glyphs: 0 }
+    let maps: u64 = 0
+    for i in 0..be16(data, 4).to_u64() {
+        let entry = 12 + i * 16
+        let at = be32(data, entry + 8).to_u64()
+        match be32(data, entry) {
+            0x676C_7966 => { f.glyf = at }
+            0x6C6F_6361 => { f.loca = at }
+            0x686D_7478 => { f.hmtx = at }
+            0x636D_6170 => { maps = at }
+            0x6865_6164 => {
+                f.units = be16(data, at + 18).to_f32().max(1.0)
+                f.long_loca = be16(data, at + 50) == 1
+            }
+            0x6868_6561 => { f.metrics = be16(data, at + 34) }
+            0x6D61_7870 => { f.glyphs = be16(data, at + 4) }
+            _ => {}
+        }
+    }
+    if maps != 0 {
+        for i in 0..be16(data, maps + 2).to_u64() {
+            let at = maps + be32(data, maps + 8 + i * 8).to_u64()
+            if be16(data, at) == 4 { f.cmap = at }
+        }
+    }
+    if f.glyf == 0 || f.loca == 0 || f.hmtx == 0 || f.cmap == 0 || f.metrics == 0 { fail FontError.Unsupported }
+    f.data = data
+    f
+}
+
+priv fn Font.glyph(f: Font, code: u32) -> u32 {
+    let n = be16(f.data, f.cmap + 6).to_u64()
+    let ends = f.cmap + 14
+    let starts = ends + n + 2
+    let i: u64 = 0
+    while i < n {
+        if be16(f.data, ends + i) >= code {
+            let start = be16(f.data, starts + i)
+            if code < start { return 0 }
+            let delta = be16(f.data, starts + n + i)
+            let slot = starts + n * 2 + i
+            let range = be16(f.data, slot).to_u64()
+            if range == 0 { return (code + delta) & 0xFFFF }
+            let g = be16(f.data, slot + range + (code - start).to_u64() * 2)
+            return if g == 0 { 0 } else { (g + delta) & 0xFFFF }
+        }
+        i += 2
+    }
+    0
+}
+
+/// How far the pen moves past `glyph`, in font units.
+priv fn Font.advance(f: Font, glyph: u32) -> f32 {
+    be16(f.data, f.hmtx + std.num.min(glyph, f.metrics - 1).to_u64() * 4).to_f32()
+}
+
+/// Width of a line of text set at `size` units per em.
+pub fn Font.width(f: Font, text: str, size: f32) -> f32 {
+    let w: f32 = 0.0
+    for c in text.chars() { w += f.advance(f.glyph(c)) }
+    w * size / f.units
+}
+
+/// Append the closed contours of `glyph`, moved by `offset`, with curves flattened.
+priv fn Font.outline(f: Font, glyph: u32, offset: Vec2, depth: u32, mut out: Vec<Vec<Vec2>>) {
+    let d = f.data.view_of()
+    if glyph >= f.glyphs || depth > 4 { return }
+    let g = glyph.to_u64()
+    let (from, to) = if f.long_loca {
+        (be32(d, f.loca + g * 4).to_u64(), be32(d, f.loca + g * 4 + 4).to_u64())
+    } else {
+        (be16(d, f.loca + g * 2).to_u64() * 2, be16(d, f.loca + g * 2 + 2).to_u64() * 2)
+    }
+    if to <= from { return }
+    let at = f.glyf + from
+    let contours = signed16(d, at)
+    let p = at + 10
+    if contours < 0.0 {
+        // Accents and the like: other glyphs, shifted. Scaled parts keep their size.
+        loop {
+            let flags = be16(d, p)
+            let part = be16(d, p + 2)
+            p += 4
+            let shift = if flags & 1 != 0 { vec2(signed16(d, p), signed16(d, p + 2)) } else { vec2(signed8(d, p), signed8(d, p + 1)) }
+            p += if flags & 1 != 0 { 4 } else { 2 }
+            if flags & 8 != 0 { p += 2 } else if flags & 0x40 != 0 { p += 4 } else if flags & 0x80 != 0 { p += 8 }
+            f.outline(part, vec2(offset.x + shift.x, offset.y + shift.y), depth + 1, mut out)
+            if flags & 0x20 == 0 || p >= d.len() { return }
+        }
+    }
+    let count = contours.to_u32().to_u64()
+    let ends = p
+    if count == 0 { return }
+    let points = be16(d, ends + (count - 1) * 2).to_u64() + 1
+    p = ends + count * 2
+    p += 2 + be16(d, p).to_u64()
+    let flags: Vec<u8> = []
+    while flags.len() < points && p < d.len() {
+        let flag = d[p]
+        p += 1
+        flags.push(flag)
+        if flag & 8 != 0 && p < d.len() {
+            for _ in 0..d[p] { flags.push(flag) }
+            p += 1
+        }
+    }
+    if flags.len() < points { return }
+    let xs = read_axis(d, flags, points, 2, 16, mut p)
+    let ys = read_axis(d, flags, points, 4, 32, mut p)
+    let first: u64 = 0
+    for c in 0..count {
+        let last = be16(d, ends + c * 2).to_u64()
+        if last >= points || last < first { return }
+        let n = last - first + 1
+        let line: Vec<Vec2> = []
+        for i in 0..n {
+            // Each step adds the curve or line that ends at point `i`, or halfway to the next one.
+            let k = first + i
+            let after = first + (i + 1) % n
+            let before = first + (i + n - 1) % n
+            let here = vec2(xs[k] + offset.x, ys[k] + offset.y)
+            if flags[k] & 1 != 0 {
+                line.push(here)
+                continue
+            }
+            let prev = vec2(xs[before] + offset.x, ys[before] + offset.y)
+            let next = vec2(xs[after] + offset.x, ys[after] + offset.y)
+            let a = if flags[before] & 1 != 0 { prev } else { middle(prev, here) }
+            let b = if flags[after] & 1 != 0 { next } else { middle(here, next) }
+            let steps: u32 = 8
+            for s in 1..steps {
+                let t = s.to_f32() / steps.to_f32()
+                let u = 1.0 - t
+                line.push(vec2(a.x * u * u + here.x * 2.0 * u * t + b.x * t * t, a.y * u * u + here.y * 2.0 * u * t + b.y * t * t))
+            }
+            if flags[after] & 1 == 0 { line.push(b) }
+        }
+        out.push(line)
+        first = last + 1
+    }
+}
+
+priv fn signed8(d: [u8], at: u64) -> f32 {
+    let v = if at < d.len() { d[at].to_i32() } else { 0 }
+    (if v > 127 { v - 256 } else { v }).to_f32()
+}
+
+priv fn middle(a: Vec2, b: Vec2) -> Vec2 { vec2((a.x + b.x) * 0.5, (a.y + b.y) * 0.5) }
+
+priv fn read_axis(d: [u8], flags: [u8], points: u64, short: u8, same: u8, mut p: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let v: f32 = 0.0
+    for i in 0..points {
+        if flags[i] & short != 0 {
+            let step = if p < d.len() { d[p].to_f32() } else { 0.0 }
+            v += if flags[i] & same != 0 { step } else { -step }
+            p += 1
+        } else if flags[i] & same == 0 {
+            v += signed16(d, p)
+            p += 2
+        }
+        out.push(v)
+    }
+    out
+}
+
+/// Solid letters on one line: centered on the origin, standing on Y = 0, facing +Z, `size` units
+/// per em and `depth` thick. `bevel` cuts the front edge back so it catches the light.
+pub fn Font.solid(f: Font, text: str, size: f32, depth: f32, bevel: f32) -> MeshData {
+    let m = MeshData.empty()
+    let k = size / f.units
+    let pen = f.width(text, size) * -0.5 / k
+    for c in text.chars() {
+        let g = f.glyph(c)
+        let lines: Vec<Vec<Vec2>> = []
+        f.outline(g, vec2(pen, 0.0), 0, mut lines)
+        for line in mut lines { for p in mut line { p = vec2(p.x * k, p.y * k) } }
+        m.append(extrude(lines, depth, bevel), IDENTITY)
+        pen += f.advance(g)
+    }
+    m
+}
+
+// ---------------------------------------------------------------------------------------------
+// Outlines to solids
+
+/// Twice the signed area; positive when the points run counter-clockwise.
+priv fn winding(line: [Vec2]) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0..line.len() {
+        let a = line[i]
+        let b = line[(i + 1) % line.len()]
+        sum += a.x * b.y - b.x * a.y
+    }
+    sum
+}
+
+priv fn turn_of(a: Vec2, b: Vec2, c: Vec2) -> f32 { (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x) }
+
+priv fn encloses(line: [Vec2], p: Vec2) -> bool {
+    let odd = false
+    for i in 0..line.len() {
+        let a = line[i]
+        let b = line[(i + 1) % line.len()]
+        if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x { odd = !odd }
+    }
+    odd
+}
+
+/// Drop repeated points and run the line the asked way around.
+priv fn tidy(line: [Vec2], counter_clockwise: bool) -> Vec<Vec2> {
+    let out: Vec<Vec2> = []
+    for i in 0..line.len() {
+        let k = if counter_clockwise == (winding(line) > 0.0) { i } else { line.len() - 1 - i }
+        let p = line[k]
+        if out.len() > 0 && near(out[out.len() - 1], p) { continue }
+        out.push(p)
+    }
+    while out.len() > 1 && near(out[0], out[out.len() - 1]) { let _ = out.pop() ?? vec2(0.0, 0.0) }
+    out
+}
+
+priv fn near(a: Vec2, b: Vec2) -> bool { (a.x - b.x).abs() + (a.y - b.y).abs() < 1.0e-6 }
+
+/// Thicken flat shapes. Contours inside an odd number of others are holes.
+fn extrude(lines: [Vec<Vec2>], depth: f32, bevel: f32) -> MeshData {
+    let m = MeshData.empty()
+    let clean: Vec<Vec<Vec2>> = []
+    let nested: Vec<u32> = []
+    for i in 0..lines.len() {
+        if lines[i].len() < 3 { continue }
+        let inside: u32 = 0
+        for j in 0..lines.len() { if i != j && lines[j].len() > 2 && encloses(lines[j], lines[i][0]) { inside += 1 } }
+        let t = tidy(lines[i], inside % 2 == 0)
+        if t.len() < 3 { continue }
+        clean.push(t)
+        nested.push(inside)
+    }
+    let front = depth * 0.5
+    for i in 0..clean.len() { m.add_walls(clean[i], front, bevel) }
+    for i in 0..clean.len() {
+        if nested[i] % 2 == 1 { continue }
+        let holes: Vec<Vec<Vec2>> = []
+        for j in 0..clean.len() { if nested[j] == nested[i] + 1 && encloses(clean[i], clean[j][0]) { holes.push(clean[j].clone()) } }
+        for side in 0u32..2 {
+            let cut = if side == 0 { bevel } else { 0.0 }
+            let cuts: Vec<Vec<Vec2>> = [inset(h, cut) for h in holes]
+            let ring = bridge(inset(clean[i], cut), cuts)
+            let base = m.positions.len().to_u32()
+            let z = if side == 0 { front } else { -front }
+            for p in ring { m.push_vertex(vec3(p.x, p.y, z), vec3(0.0, 0.0, if side == 0 { 1.0 } else { -1.0 }), p.x, p.y) }
+            for (a, b, c) in triangulate(ring) {
+                if side == 0 { m.push_triangle(base + a, base + b, base + c) } else { m.push_triangle(base + a, base + c, base + b) }
+            }
+        }
+    }
+    m
+}
+
+/// Outward normal of the edge leaving point `i`.
+priv fn edge_normal(line: [Vec2], i: u64) -> Vec2 {
+    let a = line[i % line.len()]
+    let b = line[(i + 1) % line.len()]
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let k = 1.0 / (dx * dx + dy * dy).sqrt().max(1.0e-9)
+    vec2(dy * k, -dx * k)
+}
+
+priv fn inset(line: [Vec2], by: f32) -> Vec<Vec2> {
+    let out: Vec<Vec2> = []
+    for i in 0..line.len() {
+        let a = edge_normal(line, i + line.len() - 1)
+        let b = edge_normal(line, i)
+        let k = by / (1.0 + a.x * b.x + a.y * b.y).max(0.35)
+        out.push(vec2(line[i].x - (a.x + b.x) * k, line[i].y - (a.y + b.y) * k))
+    }
+    if by == 0.0 { return out }
+    // On curves tighter than the inset, edges come out backwards and the outline loops. Pull their
+    // ends together until none is left. The corner lands on their mean, a little outside the exact
+    // one, so the bevel is slightly narrower there.
+    for _ in 0..200 {
+        let looped = false
+        for i in 0..line.len() {
+            let j = (i + 1) % line.len()
+            let p = out[i]
+            let q = out[j]
+            if (q.x - p.x) * (line[j].x - line[i].x) + (q.y - p.y) * (line[j].y - line[i].y) >= 0.0 { continue }
+            let m = middle(p, q)
+            out[i] = m
+            out[j] = m
+            looped = true
+        }
+        if !looped { break }
+    }
+    out
+}
+
+/// Normal where two edges meet: shared on curves, crisp at corners sharper than 35 degrees.
+priv fn soften(own: Vec2, other: Vec2) -> Vec3 {
+    if own.x * other.x + own.y * other.y > 0.82 { vec3(own.x + other.x, own.y + other.y, 0.0).normalize() } else { vec3(own.x, own.y, 0.0) }
+}
+
+priv fn MeshData.add_walls(mut m: MeshData, line: [Vec2], front: f32, bevel: f32) {
+    let rim = inset(line, bevel)
+    let n = line.len()
+    for i in 0..n {
+        let j = (i + 1) % n
+        let own = edge_normal(line, i)
+        let na = soften(own, edge_normal(line, i + n - 1))
+        let nb = soften(own, edge_normal(line, i + 1))
+        let a = line[i]
+        let b = line[j]
+        let shoulder = front - bevel
+        m.add_quad([vec3(a.x, a.y, -front), vec3(b.x, b.y, -front), vec3(b.x, b.y, shoulder), vec3(a.x, a.y, shoulder)], na, nb)
+        if bevel > 0.0 {
+            let up = vec3(0.0, 0.0, 1.0)
+            m.add_quad([vec3(a.x, a.y, shoulder), vec3(b.x, b.y, shoulder), vec3(rim[j].x, rim[j].y, front), vec3(rim[i].x, rim[i].y, front)], na.add(up).normalize(), nb.add(up).normalize())
+        }
+    }
+}
+
+priv fn MeshData.add_quad(mut m: MeshData, p: [Vec3; 4], na: Vec3, nb: Vec3) {
+    let base = m.positions.len().to_u32()
+    for k in 0u64..4 { m.push_vertex(p[k], if k == 0 || k == 3 { na } else { nb }, p[k].x + p[k].z, p[k].y) }
+    m.push_triangle(base, base + 1, base + 2)
+    m.push_triangle(base, base + 2, base + 3)
+}
+
+priv fn crosses(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
+    turn_of(a, b, c) * turn_of(a, b, d) < 0.0 && turn_of(c, d, a) * turn_of(c, d, b) < 0.0
+}
+
+/// Join holes to the outer ring with a cut each, giving one ring that touches itself.
+priv fn bridge(move outer: Vec<Vec2>, holes: [Vec<Vec2>]) -> Vec<Vec2> {
+    let ring = outer
+    for h in 0..holes.len() {
+        let hole = holes[h].view_of()
+        let best = std.f32.INFINITY
+        let from: u64 = 0
+        let to: u64 = 0
+        for i in 0..ring.len() {
+            for k in 0..hole.len() {
+                let a = ring[i]
+                let b = hole[k]
+                let d = (a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y)
+                if d >= best { continue }
+                let clear = true
+                for e in 0..ring.len() { if crosses(a, b, ring[e], ring[(e + 1) % ring.len()]) { clear = false } }
+                for other in h..holes.len() {
+                    let line = holes[other].view_of()
+                    for e in 0..line.len() { if crosses(a, b, line[e], line[(e + 1) % line.len()]) { clear = false } }
+                }
+                if clear {
+                    best = d
+                    from = i
+                    to = k
+                }
+            }
+        }
+        let joined: Vec<Vec2> = []
+        for i in 0..from + 1 { joined.push(ring[i]) }
+        for k in 0..hole.len() + 1 { joined.push(hole[(to + k) % hole.len()]) }
+        for i in from..ring.len() { joined.push(ring[i]) }
+        ring = joined
+    }
+    ring
+}
+
+/// Ear clipping. Quadratic, which is fine for a few hundred points a glyph.
+priv fn triangulate(ring: [Vec2]) -> Vec<(u32, u32, u32)> {
+    let out: Vec<(u32, u32, u32)> = []
+    let left: Vec<u32> = [i.to_u32() for i in 0..ring.len()]
+    let i: u64 = 0
+    let misses: u64 = 0
+    while left.len() > 3 {
+        let n = left.len()
+        let ia = left[(i + n - 1) % n]
+        let ib = left[i % n]
+        let ic = left[(i + 1) % n]
+        let a = ring[ia.to_u64()]
+        let b = ring[ib.to_u64()]
+        let c = ring[ic.to_u64()]
+        let turn = turn_of(a, b, c)
+        let ear = turn > 0.0
+        if ear {
+            for k in left {
+                let p = ring[k.to_u64()]
+                if near(p, a) || near(p, b) || near(p, c) { continue }
+                if turn_of(a, b, p) >= 0.0 && turn_of(b, c, p) >= 0.0 && turn_of(c, a, p) >= 0.0 { ear = false }
+            }
+        }
+        // Points in a straight line leave without a triangle; a full lap without an ear means the
+        // outline crosses itself, and any triangle is better than none.
+        if ear || turn.abs() < 1.0e-12 || misses > n {
+            if turn > 0.0 { out.push((ia, ib, ic)) }
+            let _ = left.remove(i % n) ?? 0
+            misses = 0
+            if i > 0 { i -= 1 }
+        } else {
+            i += 1
+            misses += 1
+        }
+        i = i % left.len()
+    }
+    if left.len() == 3 { out.push((left[0], left[1], left[2])) }
+    out
+}
+
+priv fn square(half: f32) -> Vec<Vec2> { [vec2(-half, -half), vec2(half, -half), vec2(half, half), vec2(-half, half)] }
+
+test "extruding a frame with a peg inside keeps the hole and the volume" {
+    let frame: Vec<Vec<Vec2>> = [square(2.0), square(1.5), square(0.5)]
+    let m = extrude(frame, 0.5, 0.0)
+    assert (signed_volume(m) - (16.0 - 9.0 + 1.0) * 0.5).abs() < 1.0e-3
+    // The order the points come in does not matter.
+    let backwards: Vec<Vec<Vec2>> = [reversed(square(2.0)), square(1.5)]
+    assert (signed_volume(extrude(backwards, 0.5, 0.0)) - 7.0 * 0.5).abs() < 1.0e-3
+    let cut = signed_volume(extrude(frame, 0.5, 0.05))
+    assert cut < 4.0 && cut > 3.8
+}
+
+test "a concave ring triangulates to its own area" {
+    let ring: Vec<Vec2> = [vec2(0.0, 0.0), vec2(4.0, 0.0), vec2(4.0, 3.0), vec2(2.0, 0.5), vec2(0.0, 3.0)]
+    let area: f32 = 0.0
+    for (a, b, c) in triangulate(ring) { area += turn_of(ring[a.to_u64()], ring[b.to_u64()], ring[c.to_u64()]) }
+    assert (area - winding(ring)).abs() < 1.0e-4
+}
+
+test "junk is refused, not read out of bounds" {
+    let junk: Vec<u8> = [0, 1, 0, 0, 255, 255, 7, 7]
+    let refused = try { let _ = Font.parse(junk)?; false } catch { FontError.Unsupported => true }
+    assert refused
+}
+
+priv fn reversed(line: Vec<Vec2>) -> Vec<Vec2> { [line[line.len() - 1 - i] for i in 0..line.len()] }
+
+test "a bevel wider than a rounded corner does not fold over" {
+    let line: Vec<Vec2> = []
+    for i in 0u32..64 {
+        // A square with corners rounded to 0.05, cut back by 0.1.
+        let a = (i.to_f32() + 0.5) / 64.0 * std.f32.TAU
+        let (s, c) = a.sin_cos()
+        line.push(vec2(if c > 0.0 { 1.0 } else { -1.0 } + c * 0.05, if s > 0.0 { 1.0 } else { -1.0 } + s * 0.05))
+    }
+    let rim = inset(line, 0.1)
+    let area: f32 = 0.0
+    for (a, b, c) in triangulate(rim) { area += turn_of(rim[a.to_u64()], rim[b.to_u64()], rim[c.to_u64()]) }
+    assert (area - winding(rim)).abs() < 1.0e-3
+    // The exact corner is at 0.95; the mean of the folded arc is at 1 - 0.05 * 2 / pi = 0.968.
+    assert area * 0.5 > 1.9 * 1.9 - 0.01
+    assert area * 0.5 < 1.94 * 1.94
+}

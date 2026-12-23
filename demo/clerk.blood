@@ -1,0 +1,128 @@
+namespace crimson.demo
+
+// The one who wrote it.
+
+/// When letter `i` of the last line goes up, counted from the moment the party stops. The music box
+/// plays a note for each.
+fn hop_time(i: u32) -> f32 { let k = i.to_f32(); 1.0 + 0.17 * k + 0.003 * k * k }
+
+/// When letter `i` of "a renderer" goes up: on the notes of the tune, from the second bar.
+fn proud_time(i: u32) -> f32 { ((1 + i / 4).to_f32()) * BAR + [0.0f32, 0.4, 0.6, 0.8][(i % 4).to_u64()] }
+
+/// When there is nothing left to write.
+const DONE: f32 = 4.9
+/// When the sigh reaches the fires.
+const SIGH: f32 = 6.4
+
+/// A small terracotta creature in a Santa hat, 0.2 m tall, facing +Z.
+struct Clerk {
+    body: Vec<(crimson.EntityId, crimson.Mat4)> = []
+    legs: Vec<(crimson.EntityId, crimson.Mat4)> = []
+    tears: Vec<(crimson.EntityId, f32)> = []
+}
+
+enum Mood { Glad, Sly, Sad }
+
+fn hire(mut r: crimson.Renderer, font: crimson.Font, mood: Mood) -> Clerk needs { crimson.Gl } {
+    let clay = r.add_material(crimson.Material { color: crimson.vec3(0.95, 0.4, 0.2), roughness: 0.6 })
+    let ink = r.add_material(crimson.Material { color: crimson.vec3(0.008, 0.007, 0.008), roughness: 0.12, model: .Clearcoat(1.0) })
+    let felt = r.add_material(crimson.Material { color: crimson.vec3(0.5, 0.006, 0.014), roughness: 0.85 })
+    let fur = r.add_material(crimson.Material { color: crimson.vec3(0.88, 0.86, 0.84), roughness: 0.95 })
+    let salt = r.add_material(crimson.Material { color: crimson.vec3(0.3, 0.6, 0.95), emissive: crimson.vec3(0.12, 0.3, 0.6), roughness: 0.05, model: .Clearcoat(1.0) })
+    let box = r.add_mesh(crimson.cuboid(crimson.vec3(1.0, 1.0, 1.0), 1.0))
+    let level = crimson.Quat.axis_angle(crimson.UP, 0.0)
+    let (slope, high, bend) = match mood { Mood.Glad => (-0.14f32, 0.008f32, 1.0f32), Mood.Sly => (0.24f32, 0.0f32, 1.0f32), Mood.Sad => (-0.45f32, 0.0f32, -1.0f32) }
+    let out = Clerk {}
+    let blocks: [(crimson.Vec3, crimson.Vec3); 3] = [
+        (crimson.vec3(0.0, 0.095, 0.0), crimson.vec3(0.17, 0.115, 0.105)),
+        (crimson.vec3(-0.1, 0.085, 0.0), crimson.vec3(0.034, 0.034, 0.05)),
+        (crimson.vec3(0.1, 0.085, 0.0), crimson.vec3(0.034, 0.034, 0.05)),
+    ]
+    for (p, size) in blocks {
+        let m = crimson.Mat4.trs(p, level, size)
+        out.body.push((r.spawn(box, clay, m), m))
+    }
+    for side in [-1.0f32, 1.0] {
+        // Eyes, and brows that have given up.
+        let eye = crimson.Mat4.trs(crimson.vec3(side * 0.043, 0.103, 0.053), level, crimson.vec3(0.018, 0.034, 0.008))
+        out.body.push((r.spawn(box, ink, eye), eye))
+        let glint = crimson.Mat4.trs(crimson.vec3(side * 0.043 + 0.004, 0.112, 0.0575), level, crimson.vec3(0.006, 0.007, 0.002))
+        out.body.push((r.spawn(box, fur, glint), glint))
+        let brow = crimson.Mat4.trs(crimson.vec3(side * 0.045, 0.133 + high, 0.055), crimson.Quat.axis_angle(crimson.vec3(0.0, 0.0, 1.0), side * slope), crimson.vec3(0.036, 0.007, 0.009))
+        out.body.push((r.spawn(box, ink, brow), brow))
+    }
+    // A bracket on its side is a frown, or on the other side a smile.
+    let frown = crimson.Mat4.trs(crimson.vec3(bend * 0.017, 0.062 + bend * 0.004, 0.052), crimson.Quat.axis_angle(crimson.vec3(0.0, 0.0, 1.0), bend * std.f32.HALF_PI), crimson.Vec3.splat(1.0))
+    out.body.push((r.spawn(r.add_mesh(font.solid("(", 0.048, 0.01, 0.0005)), ink, frown), frown))
+    // The hat, slipping.
+    let slip = crimson.Quat.axis_angle(crimson.vec3(0.0, 0.0, 1.0), -0.3)
+    let brim = crimson.Mat4.trs(crimson.vec3(0.03, 0.16, 0.0), slip, crimson.vec3(1.0, 1.0, 0.9))
+    out.body.push((r.spawn(r.add_mesh(crimson.torus(0.047, 0.014, 40, 16)), fur, brim), brim))
+    let cone = crimson.Mat4.trs(crimson.vec3(0.044, 0.2, 0.0), slip, crimson.Vec3.splat(1.0))
+    out.body.push((r.spawn(r.add_mesh(crimson.cylinder(0.048, 0.008, 0.09, 32)), felt, cone), cone))
+    let bobble = crimson.Mat4.translation(crimson.vec3(0.059, 0.248, 0.0))
+    out.body.push((r.spawn(r.add_mesh(crimson.sphere(0.019, 24)), fur, bobble), bobble))
+    for x in [-0.066f32, -0.03, 0.03, 0.066] {
+        let m = crimson.Mat4.trs(crimson.vec3(x, 0.02, 0.0), level, crimson.vec3(0.019, 0.04, 0.03))
+        out.legs.push((r.spawn(box, clay, m), m))
+    }
+    let tear = r.add_mesh(drop(0.0085))
+    for i in 0u32..6 { out.tears.push((r.spawn(tear, salt, crimson.Mat4.translation(crimson.vec3(0.0, -30.0, 0.0))), i.to_f32())) }
+    out
+}
+
+/// Stand the clerk at `p`, `size` times as big as life and stretched `tall`.
+fn Clerk.stand(c: Clerk, mut r: crimson.Renderer, p: crimson.Vec3, turn: crimson.Quat, size: f32, tall: f32) {
+    let m = crimson.Mat4.trs(p, turn, crimson.vec3(size * (1.5 - tall * 0.5), size * tall, size))
+    for (e, part) in c.body { r.set_transform(e, m.mul(part)) }
+    for (e, part) in c.legs { r.set_transform(e, m.mul(part)) }
+}
+
+/// How many letters along a writer is at `t`, and how high in a hop; `when` tells each letter's time.
+fn hops(t: f32, count: u32, when: (u32) -> f32) -> (f32, f32) {
+    let place: f32 = 0.0
+    let high: f32 = 0.0
+    for i in 0..count {
+        // Each hop ends when its letter goes up.
+        let x = ((t - when(i) + 0.17) / 0.17).max(0.0).min(1.0)
+        place += x * x * (3.0 - 2.0 * x)
+        high += (x * std.f32.PI).sin()
+    }
+    (place, high)
+}
+
+/// Pose the clerk `t` seconds after the party, writing a line of `count` letters that starts at
+/// `from` and advances `step` meters a letter.
+fn Clerk.work(c: Clerk, mut r: crimson.Renderer, t: f32, from: crimson.Vec3, step: f32, count: u32, size: f32) {
+    let (place, hop) = hops(t, count, |i| hop_time(i))
+    let turned_to_us = smooth(DONE - 0.35, DONE + 0.1, t)
+    let bow = smooth(DONE + 0.15, DONE + 0.6, t)
+    // One deep breath in, and out.
+    let chest = 1.0 + 0.1 * smooth(SIGH - 0.6, SIGH - 0.15, t) - 0.2 * smooth(SIGH - 0.12, SIGH + 0.12, t)
+    let p = from.add(crimson.vec3(place * step, hop * 0.035 * size, 0.02 * size))
+    let yaw = crimson.Quat.axis_angle(crimson.UP, 0.62 * (1.0 - turned_to_us) - 0.18 * turned_to_us)
+    c.weep(mut r, p, yaw, size, chest, bow, t, DONE + 0.55)
+}
+
+/// Bow the head by `bow` and cry from `since` on.
+fn Clerk.weep(c: Clerk, mut r: crimson.Renderer, p: crimson.Vec3, yaw: crimson.Quat, size: f32, chest: f32, bow: f32, t: f32, since: f32) {
+    let sob = bow * 0.0025 * size * (t * 26.0).sin() * (0.5 + 0.5 * (t * 4.0).sin())
+    let lean = crimson.Quat.axis_angle(crimson.vec3(1.0, 0.0, 0.0), 0.17 * bow)
+    let stand = crimson.Mat4.trs(p, yaw, crimson.Vec3.splat(size))
+    let torso = crimson.Mat4.trs(p.add(crimson.vec3(0.0, sob, 0.0)), yaw.mul(lean), crimson.vec3(size * (1.0 + (1.0 - chest) * 0.5), size * chest, size))
+    for (e, m) in c.body { r.set_transform(e, torso.mul(m)) }
+    for (e, m) in c.legs { r.set_transform(e, stand.mul(m)) }
+    for (e, k) in c.tears {
+        // They well up at the eye, run down the cheek, let go.
+        let life = (t - since) / 0.9 + k / 6.0
+        if life < 1.0 {
+            r.teleport(e, crimson.Mat4.translation(crimson.vec3(0.0, -30.0, 0.0)))
+            continue
+        }
+        let x = life - life.floor()
+        let side = if k.to_u32() % 2 == 0 { -1.0f32 } else { 1.0 }
+        let y = 0.092 - 0.04 * x - 0.085 * (x - 0.45).max(0.0) * (x - 0.45).max(0.0) / 0.3
+        let m = torso.mul(crimson.Mat4.trs(crimson.vec3(side * 0.043, y + 0.012, 0.062 + 0.012 * x), crimson.Quat.axis_angle(crimson.UP, 0.0), crimson.Vec3.splat((x * 5.0).min(1.0))))
+        if x < 0.06 { r.teleport(e, m) } else { r.set_transform(e, m) }
+    }
+}

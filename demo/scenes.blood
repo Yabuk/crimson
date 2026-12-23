@@ -8,6 +8,14 @@ pub struct Scene {
     flames: Vec<(crimson.LightId, crimson.Light)> = []
     actors: Vec<Performer> = []
     prefab: Option<crimson.Prefab> = .None
+    // What can be switched on and off, each with the place it glows from.
+    lamps: Vec<(crimson.LightId, crimson.Light)> = []
+    glows: Vec<(crimson.MaterialId, crimson.Material, crimson.Vec3)> = []
+    fires: Vec<(crimson.EmitterId, crimson.Emitter)> = []
+    /// The Christmas tree with all that hangs on it, where it stands before anyone lights the engines.
+    tree: Vec<(crimson.EntityId, crimson.Mat4)> = []
+    /// Everybody in the crowd: place, size and turn.
+    herd: Vec<(crimson.EntityId, crimson.Vec3, f32, f32)> = []
 }
 
 /// An animated glTF actor and where it stands.
@@ -47,11 +55,46 @@ pub fn Scene.animate(s: Scene, mut r: crimson.Renderer, t: f32) {
     for (e, phase) in s.banners { r.set_joints(e, sway(BANNER_JOINTS, BANNER_HEIGHT, t, phase)) }
     for k in 0..s.flames.len() {
         let (id, light) = s.flames[k]
-        let f = k.to_f32() * 7.3
-        let flicker = 1.0 + 0.16 * (t * 11.0 + f).sin() * (t * 7.3 + f * 2.0).sin() + 0.07 * (t * 23.0 + f).sin()
-        r.set_light(id, crimson.Light { intensity: light.intensity * flicker, ..light })
+        r.set_light(id, crimson.Light { intensity: light.intensity * flicker(t, k), ..light })
     }
 }
+
+fn flicker(t: f32, k: u64) -> f32 {
+    let f = k.to_f32() * 7.3
+    1.0 + 0.16 * (t * 11.0 + f).sin() * (t * 7.3 + f * 2.0).sin() + 0.07 * (t * 23.0 + f).sin()
+}
+
+/// Turn every lamp, bulb and fire up or down: `level` maps its place to a share of full strength.
+/// Call it after `animate`, which would light the fires again.
+pub fn Scene.power(s: Scene, mut r: crimson.Renderer, t: f32, level: (crimson.Vec3) -> f32) {
+    for k in 0..s.flames.len() {
+        let (id, light) = s.flames[k]
+        r.set_light(id, crimson.Light { intensity: light.intensity * flicker(t, k) * level(light.position), ..light })
+    }
+    for (id, light) in s.lamps { r.set_light(id, crimson.Light { intensity: light.intensity * level(light.position), ..light }) }
+    for (id, m, p) in s.glows { r.update_material(id, crimson.Material { emissive: m.emissive.scale(level(p)), ..m }) }
+    for (id, e) in s.fires { r.set_emitter(id, crimson.Emitter { rate: e.rate * level(e.position), ..e }) }
+}
+
+/// Add a glowing material that `power` can dim.
+fn Scene.glow(mut s: Scene, mut r: crimson.Renderer, m: crimson.Material, p: crimson.Vec3) -> crimson.MaterialId {
+    let id = r.add_material(m)
+    s.glows.push((id, m, p))
+    id
+}
+
+/// Make everybody in the crowd jump on the beat, in a ripple.
+fn Scene.dance(s: Scene, mut r: crimson.Renderer, t: f32, beat: f32, high: f32) {
+    for (e, p, k, yaw) in s.herd {
+        let x = t / beat - (p.x * p.x + p.z * p.z).sqrt() * 0.03
+        let hop = (x * std.f32.PI).sin().abs()
+        r.set_transform(e, turned(p.add(crimson.vec3(0.0, hop * high, 0.0)), yaw + x.floor() * 0.8 + (x - x.floor()) * 0.8, k))
+    }
+}
+
+fn Scene.lamp(mut s: Scene, mut r: crimson.Renderer, light: crimson.Light) { s.lamps.push((r.add_light(light), light)) }
+
+fn Scene.emit(mut s: Scene, mut r: crimson.Renderer, e: crimson.Emitter) needs { crimson.Gl } { s.fires.push((r.add_emitter(e, 0), e)) }
 
 /// The sun's direction at `hour`, on a path that favors long shadows.
 pub fn sun_at(hour: f32) -> crimson.Vec3 {
@@ -86,7 +129,7 @@ priv fn turned(p: crimson.Vec3, yaw: f32, s: f32) -> crimson.Mat4 {
     crimson.Mat4.trs(p, crimson.Quat.axis_angle(crimson.UP, yaw), crimson.Vec3.splat(s))
 }
 
-priv fn look(eye: crimson.Vec3, target: crimson.Vec3, degrees: f32) -> crimson.Camera {
+fn look(eye: crimson.Vec3, target: crimson.Vec3, degrees: f32) -> crimson.Camera {
     crimson.Camera.look_at(eye, target, crimson.radians(degrees))
 }
 
@@ -121,22 +164,22 @@ pub fn materials(o: Options, mut r: crimson.Renderer) -> Scene needs { crimson.G
 }
 
 /// Flames, embers and smoke over a bowl of coals.
-fn fire(mut r: crimson.Renderer, at: crimson.Vec3) needs { crimson.Gl } {
-    let _ = r.add_emitter(crimson.Emitter {
+fn fire(mut r: crimson.Renderer, mut scene: Scene, at: crimson.Vec3) needs { crimson.Gl } {
+    scene.emit(mut r, crimson.Emitter {
         position: at, radius: 0.24, spread: 0.25, rate: 90.0, lifetime: crimson.vec2(0.35, 0.8), speed: crimson.vec2(0.5, 1.0),
         acceleration: crimson.vec3(0.0, 1.2, 0.0), turbulence: 1.4, size: crimson.vec2(0.15, 0.03), stretch: 0.09,
         color: crimson.vec3(11.0, 3.4, 0.6), color_end: crimson.vec3(6.0, 0.7, 0.05), alpha: crimson.vec2(0.55, 0.0), glow: true, softness: 0.08,
-    }, 0)
-    let _ = r.add_emitter(crimson.Emitter {
+    })
+    scene.emit(mut r, crimson.Emitter {
         position: at, radius: 0.25, spread: 0.5, rate: 14.0, lifetime: crimson.vec2(1.0, 2.8), speed: crimson.vec2(0.6, 1.8),
         acceleration: crimson.vec3(0.15, 0.5, 0.0), drag: 0.5, turbulence: 5.0, size: crimson.vec2(0.007, 0.004), stretch: 0.02,
         color: crimson.vec3(120.0, 38.0, 7.0), color_end: crimson.vec3(60.0, 8.0, 0.8), alpha: crimson.vec2(1.0, 0.2), glow: true, softness: 0.02,
-    }, 0)
-    let _ = r.add_emitter(crimson.Emitter {
+    })
+    scene.emit(mut r, crimson.Emitter {
         position: at.add(crimson.vec3(0.0, 0.6, 0.0)), radius: 0.12, spread: 0.25, rate: 9.0, lifetime: crimson.vec2(2.5, 4.5), speed: crimson.vec2(0.5, 0.9),
         acceleration: crimson.vec3(0.12, 0.05, 0.0), drag: 0.25, turbulence: 0.5, size: crimson.vec2(0.12, 0.75),
         color: crimson.vec3(0.35, 0.33, 0.32), color_end: crimson.vec3(0.5, 0.49, 0.48), alpha: crimson.vec2(0.22, 0.0), softness: 0.4,
-    }, 0)
+    })
 }
 
 /// Three fountains of sparks over a wet floor, `--count` particles in all.
@@ -180,7 +223,6 @@ pub fn temple(o: Options, mut r: crimson.Renderer) -> Scene needs { crimson.Gl }
     })
     let bark = r.add_material(crimson.Material { color: crimson.vec3(0.14, 0.09, 0.06), roughness: 0.95 })
     let cloth = r.add_material(crimson.Material { color: crimson.vec3(0.42, 0.018, 0.022), roughness: 0.78, double_sided: true, model: .Foliage(0.45) })
-    let ember = r.add_material(crimson.Material { color: crimson.vec3(0.05, 0.02, 0.01), emissive: crimson.vec3(60.0, 17.0, 3.2), roughness: 1.0 })
     let glass = r.add_material(crimson.Material { color: crimson.vec3(0.55, 0.9, 0.95), alpha: 0.18, roughness: 0.02, blend: .Transparent })
     let scene = Scene { camera: temple_camera(o.view) }
 
@@ -250,9 +292,11 @@ pub fn temple(o: Options, mut r: crimson.Renderer) -> Scene needs { crimson.Gl }
     let bowl = r.add_mesh(crimson.cylinder(0.14, 0.46, 0.34, 40))
     let coals = r.add_mesh(boulder(5, 24))
     for i in 0u32..3 {
+        let z = 4.0 - i.to_f32() * 8.0
+        let hot = crimson.Material { color: crimson.vec3(0.05, 0.02, 0.01), emissive: crimson.vec3(60.0, 17.0, 3.2), roughness: 1.0 }
+        let ember = scene.glow(mut r, hot, crimson.vec3(0.0, 1.5, z))
         for side in [-1.0f32, 1.0] {
             let x = side * 3.0
-            let z = 4.0 - i.to_f32() * 8.0
             let _ = r.spawn(stem, iron, at(x, 0.6, z))
             let _ = r.spawn(bowl, iron, at(x, 1.33, z))
             let _ = r.spawn(coals, ember, crimson.Mat4.trs(crimson.vec3(x, 1.5, z), crimson.Quat.axis_angle(crimson.UP, x + z), crimson.vec3(0.36, 0.2, 0.36)))
@@ -261,11 +305,11 @@ pub fn temple(o: Options, mut r: crimson.Renderer) -> Scene needs { crimson.Gl }
                 intensity: 13.0, range: 11.0, radius: 0.16, shadows: i < 2,
             }
             scene.flames.push((r.add_light(light), light))
-            fire(mut r, crimson.vec3(x, 1.56, z))
+            fire(mut r, mut scene, crimson.vec3(x, 1.56, z))
         }
     }
     // A cool spot light picks out the altar.
-    let _ = r.add_light(crimson.Light {
+    scene.lamp(mut r, crimson.Light {
         position: crimson.vec3(0.0, 6.6, -9.5), color: crimson.vec3(0.55, 0.75, 1.0), intensity: 60.0, range: 16.0, radius: 0.08,
         shape: .Spot { direction: crimson.vec3(0.0, -0.75, -0.8), inner: 14.0, outer: 24.0 }, shadows: true,
     })
@@ -378,7 +422,10 @@ pub fn crowd(o: Options, mut r: crimson.Renderer) -> Scene needs { crimson.Gl } 
         let x = ((i % side).to_f32() - side.to_f32() * 0.5) * 1.7 + dice.between(-0.3, 0.3)
         let z = 30.0 - (i / side).to_f32() * 1.7 + dice.between(-0.3, 0.3)
         let k = dice.between(0.6, 1.3)
-        let e = r.spawn(meshes[(i % 6).to_u64()], mats[(dice.roll() * 63.9).to_u64()], turned(crimson.vec3(x, 0.55 * k, z), dice.roll() * 6.28, k))
+        let paint = mats[(dice.roll() * 63.9).to_u64()]
+        let yaw = dice.roll() * 6.28
+        let e = r.spawn(meshes[(i % 6).to_u64()], paint, turned(crimson.vec3(x, 0.55 * k, z), yaw, k))
+        scene.herd.push((e, crimson.vec3(x, 0.55 * k, z), k, yaw))
         if i % 100 == 0 {
             scene.movers.push(Mover { entity: e, position: crimson.vec3(x, 1.1 * k, z), scale: k, spin: 1.5, bob: 0.5, phase: dice.roll() * 6.0 })
         }

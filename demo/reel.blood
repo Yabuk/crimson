@@ -1,0 +1,529 @@
+namespace crimson.demo
+
+// The trailer. Every cut lands on a bar of the music in score.blood.
+
+/// From the package folder, or from a workspace around it.
+const FONT: str = "demo/OpenMono-ExtraBold.ttf"
+const BAR: f32 = 1.2
+const REEL_FPS: f32 = 30.0
+/// Length of each shot in bars.
+const SHOTS: [u32; 13] = [3, 4, 2, 2, 4, 2, 2, 4, 5, 2, 2, 11, 3]
+
+const LAST_LINE: str = "except Anthropic."
+const LAST_SIZE: f32 = 0.44
+/// The height of a line of letters that the clerk is drawn to match.
+const CLERK_LINE: f32 = 0.115
+const NEON: crimson.Material = crimson.Material { color: crimson.Vec3 { x: 0.85, y: 0.8, z: 0.74 }, emissive: crimson.Vec3 { x: 1.0, y: 0.9, z: 0.78 }, roughness: 0.4 }
+/// Seconds of celebration in the last scene before the small print.
+const PARTY: f32 = 6.0
+
+/// Which demo scene a shot is staged in.
+fn shot_scene(shot: u64) -> str {
+    match shot {
+        5 => "sparks",
+        6 => "crowd",
+        _ => "yule",
+    }
+}
+
+/// A line of solid letters standing in a scene.
+struct Sign {
+    letters: Vec<(crimson.EntityId, crimson.Vec3)>
+}
+
+struct Props {
+    signs: Vec<Sign> = []
+    puff: Option<crimson.EmitterId> = .None
+    /// A spot light on the letters, which mostly stand with their backs to the fires.
+    key: Option<(crimson.LightId, crimson.Light)> = .None
+    rain: Vec<Falling> = []
+    flood: Flood = Flood {}
+    booster: Option<Booster> = .None
+    shells: Vec<Shell> = []
+    clerk: Clerk = Clerk {}
+    /// Letters that glow just enough to be read against any sky.
+    neon: Option<crimson.MaterialId> = .None
+}
+
+/// Aim the key light from `from` at `target`, `lux` bright when it gets there.
+priv fn Props.aim(mut p: Props, mut r: crimson.Renderer, from: crimson.Vec3, target: crimson.Vec3, lux: f32, cone: f32) {
+    let way = target.sub(from)
+    let d = way.length()
+    let light = crimson.Light {
+        position: from, color: crimson.vec3(1.0, 0.82, 0.62), intensity: lux * d * d, range: d * 1.8, radius: d * 0.03,
+        shape: .Spot { direction: way.normalize(), inner: cone * 0.6, outer: cone }, shadows: true,
+    }
+    p.key = .Some((r.add_light(light), light))
+}
+
+priv fn Props.shine(p: Props, mut r: crimson.Renderer, level: f32) {
+    if p.key is .Some(k) { r.set_light(k.0, crimson.Light { intensity: k.1.intensity * level, ..k.1 }) }
+}
+
+/// Place `text` letter by letter, so each can move on its own.
+priv fn sign(mut r: crimson.Renderer, font: crimson.Font, text: str, size: f32, at: crimson.Vec3, m: crimson.MaterialId) -> Sign needs { crimson.Gl } {
+    let out = Sign { letters: [] }
+    let x = font.width(text, size) * -0.5
+    // Tails stand on the ground, not in it.
+    let lift = if text.contains("g") || text.contains("p") || text.contains("y") { size * 0.21 } else { 0.0 }
+    for i in 0..text.len() {
+        let one = text[i..i + 1]
+        let w = font.width(one, size)
+        if one != " " {
+            let p = at.add(crimson.vec3(x + w * 0.5, lift, 0.0))
+            let mesh = r.add_mesh(font.solid(one, size, size * 0.2, size * 0.018))
+            out.letters.push((r.spawn(mesh, m, crimson.Mat4.translation(p)), p))
+        }
+        x += w
+    }
+    out
+}
+
+/// Put up the letters a shot needs.
+fn stage(shot: u64, mut r: crimson.Renderer) -> Props needs { crimson.Gl, std.sys.Fs } fails { crimson.FontError, std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_into(if std.sys.Fs.exists(FONT)? { FONT } else { "crimson/$FONT" }, mut data)?
+    let font = crimson.Font.parse(data.into_vec())?
+    let bone = r.add_material(crimson.Material { color: crimson.vec3(0.82, 0.77, 0.7), roughness: 0.38, model: .Clearcoat(0.4) })
+    let blood = r.add_material(crimson.Material { color: crimson.vec3(0.6, 0.006, 0.018), metallic: 0.35, roughness: 0.24, model: .Clearcoat(1.0) })
+    let lit = r.add_material(crimson.Material { color: crimson.vec3(0.8, 0.75, 0.7), emissive: crimson.vec3(420.0, 380.0, 330.0), roughness: 0.4 })
+    // Clearer than the real thing, or it would eat the light.
+    let gore = r.add_material(crimson.Material { color: crimson.vec3(0.34, 0.0015, 0.006), roughness: 0.09, model: .Clearcoat(1.0) })
+    let p = Props {}
+    match shot {
+        // "On the longest night / somebody wrote a renderer / in Blood. / No C."
+        0 => {
+            p.signs.push(sign(mut r, font, "on the longest night", 0.115, crimson.vec3(0.0, 0.3, -11.5), blood))
+            p.aim(mut r, crimson.vec3(-1.2, 1.3, -10.0), crimson.vec3(0.0, 0.35, -11.5), 1.1, 34.0)
+        }
+        1 => {
+            p.signs.push(sign(mut r, font, "a renderer", 0.95, crimson.vec3(-0.35, 0.02, 0.8), bone))
+            p.signs.push(sign(mut r, font, "somebody wrote", 0.78, crimson.vec3(0.0, 1.62, 0.8), bone))
+            p.clerk = hire(mut r, font, .Glad)
+            p.aim(mut r, crimson.vec3(-3.0, 3.6, 7.5), crimson.vec3(0.0, 0.8, 0.8), 2.6, 36.0)
+        }
+        2 => {
+            p.signs.push(sign(mut r, font, "in Blood", 0.62, crimson.vec3(0.42, 4.78, 3.4), blood))
+            p.aim(mut r, crimson.vec3(-0.6, 6.0, 6.2), crimson.vec3(0.4, 4.9, 3.4), 6.0, 46.0)
+        }
+        3 => {
+            p.signs.push(sign(mut r, font, "no C", 1.9, crimson.vec3(0.0, 0.02, 3.0), bone))
+            p.clerk = hire(mut r, font, .Sly)
+            p.aim(mut r, crimson.vec3(-3.2, 4.2, 9.5), crimson.vec3(0.3, 0.6, 3.2), 1.6, 34.0)
+            p.puff = .Some(r.add_emitter(crimson.Emitter {
+                position: crimson.vec3(1.7, 0.1, 4.3), radius: 0.7, direction: crimson.vec3(0.0, 0.7, 0.7), spread: 1.2, rate: 0.0, lifetime: crimson.vec2(0.4, 1.1), speed: crimson.vec2(0.6, 3.0),
+                acceleration: crimson.vec3(0.0, -2.2, 0.0), drag: 1.6, turbulence: 0.8, size: crimson.vec2(0.02, 0.07),
+                color: crimson.vec3(0.95, 0.97, 1.0), color_end: crimson.vec3(0.95, 0.97, 1.0), alpha: crimson.vec2(0.45, 0.0), softness: 0.1,
+            }, 6000))
+        }
+        4 => {
+            // The same place a moment later, and what happens to people who say such things.
+            p.signs.push(sign(mut r, font, "no C", 1.9, crimson.vec3(0.0, 0.02, 3.0), bone))
+            p.signs.push(sign(mut r, font, "C", 8.6, crimson.vec3(-0.6, 0.0, 4.6), blood))
+            p.aim(mut r, crimson.vec3(-3.2, 4.2, 14.0), crimson.vec3(0.0, 1.4, 2.5), 2.2, 44.0)
+            p.clerk = hire(mut r, font, .Sad)
+            p.rain = rain(mut r, font, [bone, bone, bone, blood], 2100, 4.6)
+            p.puff = .Some(r.add_emitter(crimson.Emitter {
+                position: crimson.vec3(-0.6, 0.3, 5.6), radius: 1.6, direction: crimson.vec3(0.0, 0.5, 0.8), spread: 1.4, rate: 0.0, lifetime: crimson.vec2(0.5, 1.8), speed: crimson.vec2(1.0, 7.0),
+                acceleration: crimson.vec3(0.0, -2.2, 0.0), drag: 1.6, turbulence: 1.2, size: crimson.vec2(0.03, 0.12),
+                color: crimson.vec3(0.95, 0.97, 1.0), color_end: crimson.vec3(0.95, 0.97, 1.0), alpha: crimson.vec2(0.45, 0.0), softness: 0.1,
+            }, 16000))
+        }
+        5 => {
+            p.signs.push(sign(mut r, font, "1,000,000 sparks", 0.62, crimson.vec3(0.0, 0.58, 2.6), lit))
+            p.signs.push(sign(mut r, font, "it was cold", 0.5, crimson.vec3(0.0, 0.0, 2.6), lit))
+            p.aim(mut r, crimson.vec3(-1.5, 3.0, 8.5), crimson.vec3(0.0, 0.2, 2.6), 12.0, 34.0)
+        }
+        6 => {
+            p.signs.push(sign(mut r, font, "100,001 objects", 4.0, crimson.vec3(0.0, 8.2, 8.0), bone))
+            p.signs.push(sign(mut r, font, "nobody asked", 2.6, crimson.vec3(0.0, 5.2, 10.0), bone))
+            // The hundred thousand and first.
+            p.clerk = hire(mut r, font, .Glad)
+        }
+        7 => {
+            let neon = r.add_material(NEON)
+            p.neon = .Some(neon)
+            p.signs.push(sign(mut r, font, "nothing was baked", 0.6, crimson.vec3(0.0, 0.64, 4.9), neon))
+            p.signs.push(sign(mut r, font, "not even cookies", 0.52, crimson.vec3(0.0, 0.05, 4.9), neon))
+            p.aim(mut r, crimson.vec3(-1.8, 3.6, 11.0), crimson.vec3(0.0, 0.3, 4.9), 6.0, 40.0)
+        }
+        8 => {
+            p.flood = wave(mut r, gore)
+            p.signs.push(sign(mut r, font, "HO HO HO", 1.7, crimson.vec3(0.0, 0.0, 0.0), bone))
+            // At least the C is good for something.
+            p.signs.push(sign(mut r, font, "C", 2.0, crimson.vec3(0.0, 0.0, 0.0), bone))
+            p.clerk = hire(mut r, font, .Glad)
+            p.aim(mut r, crimson.vec3(-1.5, 5.2, 15.0), crimson.vec3(0.0, 1.5, 0.0), 1.6, 40.0)
+        }
+        9 | 10 => {
+            p.flood = lake(mut r, gore, 0.42)
+            p.booster = .Some(booster(mut r))
+            if shot == 9 {
+                p.signs.push(sign(mut r, font, "ship it", 1.5, crimson.vec3(0.0, 0.45, -5.0), bone))
+                p.clerk = hire(mut r, font, .Glad)
+                p.aim(mut r, crimson.vec3(-2.6, 4.6, 2.5), crimson.vec3(0.0, 1.0, -5.0), 6.0, 34.0)
+            }
+        }
+        11 => {
+            p.flood = lake(mut r, gore, 0.3)
+            p.signs.push(sign(mut r, font, "CRIMSON", 2.2, crimson.vec3(0.0, 0.44, 4.6), bone))
+            p.signs.push(sign(mut r, font, "merry", 0.95, crimson.vec3(0.0, 1.97, 4.6), bone))
+            p.signs.push(sign(mut r, font, "for everyone", 0.55, crimson.vec3(0.0, 0.34, 6.4), bone))
+            p.signs.push(sign(mut r, font, LAST_LINE, LAST_SIZE, crimson.vec3(-0.25, 0.32, 8.3), bone))
+            p.clerk = hire(mut r, font, .Sad)
+            p.aim(mut r, crimson.vec3(-3.0, 3.6, 13.0), crimson.vec3(0.0, 1.5, 4.6), 12.0, 40.0)
+            p.shells = shells(mut r, 0.4, 14)
+            p.puff = .Some(r.add_emitter(crimson.Emitter {
+                position: crimson.vec3(0.0, 0.3, 4.6), radius: 0.5, spread: 0.9, rate: 0.0, lifetime: crimson.vec2(0.5, 1.2), speed: crimson.vec2(1.5, 6.0),
+                acceleration: crimson.vec3(0.0, -9.8, 0.0), drag: 0.2, size: crimson.vec2(0.03, 0.012), stretch: 0.025,
+                color: crimson.vec3(0.42, 0.004, 0.012), color_end: crimson.vec3(0.3, 0.002, 0.008), alpha: crimson.vec2(0.95, 0.7), softness: 0.02,
+            }, 9000))
+        }
+        12 => {
+            p.flood = lake(mut r, gore, 0.3)
+            p.signs.push(sign(mut r, font, "github.com/Yabuk/crimson", 0.42, crimson.vec3(0.0, 0.32, 7.9), bone))
+            p.clerk = hire(mut r, font, .Sad)
+            p.aim(mut r, crimson.vec3(-2.2, 3.4, 13.5), crimson.vec3(0.0, 0.5, 7.9), 3.0, 40.0)
+        }
+        _ => {}
+    }
+    p
+}
+
+priv fn v(x: f32, y: f32, z: f32) -> crimson.Vec3 { crimson.vec3(x, y, z) }
+
+/// 0 before `a`, 1 after `b`, easing in and out between.
+priv fn ease(a: f32, b: f32, t: f32) -> f32 {
+    let x = ((t - a) / (b - a)).max(0.0).min(1.0)
+    x * x * x * (x * (x * 6.0 - 15.0) + 10.0)
+}
+
+/// The kick drum, as felt by a camera: 1 on every beat, gone before the next.
+priv fn thump(t: f32) -> f32 { ((t / 0.4 - (t / 0.4).floor()) * -5.0).exp() }
+
+/// A smooth curve through four points.
+priv fn glide(p: [crimson.Vec3; 4], t: f32) -> crimson.Vec3 {
+    let u = 1.0 - t
+    p[0].scale(u * u * u).add(p[1].scale(3.0 * u * u * t)).add(p[2].scale(3.0 * u * t * t)).add(p[3].scale(t * t * t))
+}
+
+/// Pop a letter up out of the ground, `since` seconds ago.
+priv fn raise(mut r: crimson.Renderer, e: crimson.EntityId, p: crimson.Vec3, since: f32) {
+    if since < 0.0 {
+        r.teleport(e, crimson.Mat4.translation(p.add(v(0.0, -20.0, 0.0))))
+        return
+    }
+    let grown = 1.0 - (since * -16.0).exp() * (since * 30.0).cos()
+    let m = crimson.Mat4.trs(p, crimson.Quat.axis_angle(crimson.UP, 0.0), v(1.0, grown.max(0.001), 1.0))
+    if since < 1.0 / REEL_FPS { r.teleport(e, m) } else { r.set_transform(e, m) }
+}
+
+/// The second line of a joke comes up one bar after the first.
+priv fn Sign.reply(s: Sign, mut r: crimson.Renderer, t: f32) {
+    for i in 0..s.letters.len() { raise(mut r, s.letters[i].0, s.letters[i].1, t - BAR - i.to_f32() * 0.015 + 0.01) }
+}
+
+/// Aim at `target` from `eye` with a slightly unsteady hand, focused on `sharp`.
+priv fn film(mut r: crimson.Renderer, t: f32, eye: crimson.Vec3, target: crimson.Vec3, degrees: f32, sharp: crimson.Vec3, aperture: f32) -> crimson.Camera {
+    let far = target.sub(eye).length()
+    let sway = v((t * 0.9).sin() + (t * 2.3 + 1.0).sin() * 0.4, (t * 1.1 + 2.0).sin() + (t * 2.9).sin() * 0.3, 0.0).scale(far * 0.0022)
+    let cam = look(eye, target.add(sway), degrees)
+    r.settings.aperture = aperture
+    r.settings.focus = sharp.sub(eye).dot(target.sub(eye).normalize())
+    cam
+}
+
+/// Pose the scene, the lights and the camera for `t` seconds into `shot`.
+fn direct(shot: u64, t: f32, mut r: crimson.Renderer, scene: Scene, props: Props) -> crimson.Camera {
+    let length = SHOTS[shot].to_f32() * BAR
+    let k = t / length
+    let beat = t / BAR
+    scene.animate(mut r, 20.0 + shot.to_f32() * 7.0 + t)
+    r.settings.shutter = 0.5
+    r.settings.grain = 0.035
+    r.settings.adaptation_speed = 6.0
+    r.settings.exposure = 0.0
+    let clock = 20.0 + t
+    match shot {
+        0 => {
+            // One candle catches, then its neighbours.
+            set_time(mut r, 21.0)
+            scene.power(mut r, clock, |p| if p.z > -11.0 || p.z < -12.0 { 0.0 } else { ease(0.25, 0.7, t) * flicker(clock, 3) })
+            props.shine(mut r, ease(1.0, 2.2, t))
+            r.settings.exposure = -5.0 * (1.0 - ease(0.2, 0.6, t))
+            let sharp = v(0.0, 0.5, -11.75).lerp(v(0.0, 0.36, -11.5), ease(1.6, 3.0, t))
+            film(mut r, t, v(0.7 - k * 0.5, 0.62 + k * 0.05, -9.5 - k * 0.2), v(0.02, 0.47, -11.6), 30.0, sharp, 0.035)
+        }
+        1 => {
+            // The fires take, pair after pair, while somebody small puts up the second line.
+            set_time(mut r, 21.0)
+            let front = 14.0 - (beat.floor() + ease(0.0, 0.35, beat - beat.floor())) * 12.5
+            scene.power(mut r, clock, |p| smooth(front - 1.0, front + 2.0, p.z))
+            props.shine(mut r, ease(0.3, 1.0, t))
+            let line = props.signs[0].letters
+            let step = line[2].1.x - line[1].1.x
+            let n: u32 = 0
+            for (e, p) in line {
+                let i = ((p.x - line[0].1.x) / step).round().to_u32()
+                n = i + 1
+                raise(mut r, e, p, t - proud_time(i))
+            }
+            let (place, high) = hops(t, n, |i| proud_time(i))
+            // Done: a turn to the camera and two jumps for joy.
+            let after = (t - proud_time(n - 1) - 0.25).max(0.0)
+            let joy = if after > 0.0 { (after / 0.3 * std.f32.PI).sin().abs() * 1.5 } else { 0.0 }
+            let size = 5.6f32
+            let turn = crimson.Quat.axis_angle(crimson.UP, 0.62 * (1.0 - ease(0.0, 0.25, after)))
+            props.clerk.stand(mut r, line[0].1.add(v(step * (place + 0.1 + 0.5 * ease(0.0, 0.25, after)), (high + joy) * 0.035 * size, 0.15)), turn, size, 1.0 + high * 0.08)
+            film(mut r, t, v(-0.5 + k * 0.5, 0.85 + k * 0.35, 10.6 - k * 1.8), v(0.1, 1.6 + k * 0.1, 0.0), 42.0, v(0.0, 0.5, 0.8), 0.025)
+        }
+        2 => {
+            set_time(mut r, 21.0)
+            let sharp = v(-0.73, 5.5, 6.55).lerp(v(0.0, 5.2, 3.4), ease(1.2, 2.1, t))
+            film(mut r, t, v(-1.0 + k * 0.5, 5.2 + k * 0.1, 8.5 - k * 0.3), v(-0.12, 5.42, 3.4), 38.0, sharp, 0.05)
+        }
+        3 => {
+            // The C gets some help on the second bar.
+            set_time(mut r, 19.0)
+            let fall = ((t - 0.75).max(0.0) / 0.45).min(1.0)
+            let bounce = (t - 1.2).max(0.0)
+            let angle = std.f32.HALF_PI * (fall * fall * fall - 0.05 * (bounce * 17.0).sin().abs() * (bounce * -7.0).exp())
+            if props.signs.len() > 0 {
+                let (e, p) = props.signs[0].letters[2]
+                // It tips over its front edge.
+                let hinge = v(0.0, 0.0, 0.19)
+                let turn = crimson.Quat.axis_angle(v(1.0, 0.0, 0.0), angle)
+                r.set_transform(e, crimson.Mat4.trs(p.add(hinge).sub(turn.rotate(hinge)), turn, crimson.Vec3.splat(1.0)))
+            }
+            // A run-up, a shove, and a look at what is left.
+            let shove = ((t - 0.2) / 0.5).max(0.0).min(1.0)
+            let hit = ease(0.66, 0.8, t) * (1.0 - ease(1.0, 1.3, t))
+            let c = props.signs[0].letters[2].1
+            let cheer = if t > 1.45 { ((t - 1.45) / 0.3 * std.f32.PI).sin().abs() * 0.22 } else { 0.0 }
+            props.clerk.stand(mut r, v(c.x + 0.35 * (1.0 - shove), 0.02 + (shove * std.f32.PI * 3.0).sin().abs() * 0.12 + cheer, 0.3 + shove * 2.0 + hit * 0.25),
+                crimson.Quat.axis_angle(v(1.0, 0.0, 0.0), hit * 0.4), 5.6, 1.0)
+            if props.puff is .Some(id) { if t >= 1.2 && t < 1.2 + 0.9 / REEL_FPS { r.burst(id, 2600) } }
+            let jolt = (bounce * 40.0).sin() * (bounce * -8.0).exp() * if bounce > 0.0 { 0.05 } else { 0.0 }
+            film(mut r, t, v(0.9 - k * 0.3, 0.85 + jolt, 9.6 - k * 0.5), v(0.1, 0.95 + jolt, 3.0), 38.0, v(0.0, 0.7, 3.2), 0.03)
+        }
+        4 => {
+            set_time(mut r, 21.0)
+            for f in props.rain { f.pose_at(mut r, t) }
+            // Look up. Understand. Run.
+            let flee = ((t - 0.75) / 1.7).max(0.0)
+            let start = v(props.signs[0].letters[2].1.x, 0.02, 2.3)
+            let panic = (flee * 6.0 * std.f32.PI).sin().abs() * 0.3
+            let look_up = ease(0.1, 0.35, t) * (1.0 - ease(0.7, 0.85, t))
+            props.clerk.stand(mut r, start.lerp(v(-2.6, 0.02, 15.5), flee.min(1.6)).add(v(0.0, panic, 0.0)),
+                crimson.Quat.axis_angle(crimson.UP, -0.33 * ease(0.7, 0.9, t)).mul(crimson.Quat.axis_angle(v(1.0, 0.0, 0.0), look_up * -0.45 + 0.2 * flee.min(1.0))), 5.6, 1.0)
+            // The C from the last shot still lies where it fell.
+            let (first, p) = props.signs[0].letters[2]
+            r.set_transform(first, crimson.Mat4.trs(p.add(v(0.0, 0.19, 0.19)), crimson.Quat.axis_angle(v(1.0, 0.0, 0.0), std.f32.HALF_PI), crimson.Vec3.splat(1.0)))
+            // Then the big one.
+            let hit = 3.6f32
+            let left = (hit - t).max(0.0)
+            let after = (t - hit).max(0.0)
+            let (big, q) = props.signs[1].letters[0]
+            r.set_transform(big, crimson.Mat4.trs(q.add(v(0.0, 22.0 * left * left + 14.0 * left, 0.0)), crimson.Quat.axis_angle(v(0.0, 0.0, 1.0), (after * 14.0).sin() * (after * -4.0).exp() * 0.05), crimson.Vec3.splat(1.0)))
+            for i in 0u64..2 {
+                let (e, o) = props.signs[0].letters[i]
+                let flat = if t < hit { 1.0f32 } else { 0.03 }
+                r.set_transform(e, crimson.Mat4.trs(o, crimson.Quat.axis_angle(crimson.UP, 0.0), v(1.0, flat, 1.0)))
+            }
+            if props.puff is .Some(id) { if after > 0.0 && after < 0.9 / REEL_FPS || t == hit { r.burst(id, 12000) } }
+            let jolt = if t >= hit { (after * 38.0).sin() * (after * -5.0).exp() * 0.22 + 0.0 } else { 0.0 }
+            let back = ease(0.0, 3.2, t)
+            let eye = v(0.6, 0.85 + jolt, 9.1).lerp(v(-0.4, 2.5 + jolt, 16.6), back)
+            film(mut r, t, eye, v(0.1, 0.95 + jolt, 3.0).lerp(v(0.0, 2.75 + jolt, 0.0), back), 38.0 + back * 12.0 - 1.6 * thump(t), v(0.0, 0.7, 3.2), 0.012)
+        }
+        5 => {
+            props.signs[1].reply(mut r, t)
+            film(mut r, t, v(-1.6 + k * 1.6, 0.9 + k * 0.5, 8.6 - k * 0.8), v(0.0, 1.5, 0.6), 48.0 - 4.0 * thump(t), v(0.0, 0.3, 2.3), 0.015)
+        }
+        6 => {
+            set_time(mut r, 16.2)
+            scene.dance(mut r, t, 0.4, 1.9)
+            for s in 0u64..2 {
+                for i in 0..props.signs[s].letters.len() {
+                    let (e, p) = props.signs[s].letters[i]
+                    // The remark arrives a bar later.
+                    let gone = if s == 1 && t < BAR - 0.02 { -60.0 } else { 0.0 }
+                    r.set_transform(e, crimson.Mat4.translation(p.add(v(0.0, gone + ((t / 0.4 - i.to_f32() * 0.08) * std.f32.PI).sin().abs() * 0.8, 0.0))))
+                }
+            }
+            let bounce = (t / 0.4 * std.f32.PI).sin().abs()
+            props.clerk.stand(mut r, v(14.2, 3.9 + bounce * 1.3, 11.0), crimson.Quat.axis_angle(crimson.UP, (t / 0.4).floor() % 2.0 * 0.9 - 0.45), 12.5, 0.86 + bounce * 0.2)
+            film(mut r, t, v(-7.0 + k * 9.0, 11.0 + k * 3.0, 42.0 - k * 6.0), v(0.0, 5.9, 0.0), 50.0 - 3.0 * thump(t), v(0.0, 8.0, 8.0), 0.0)
+        }
+        7 => {
+            // Three days in four bars, all of it lit as it happens.
+            props.signs[1].reply(mut r, t - BAR)
+            let hour = (6.2 + 71.5 * k) % 24.0
+            set_time(mut r, hour)
+            let day = smooth(-0.05, 0.3, sun_at(hour).y)
+            if props.neon is .Some(id) { r.update_material(id, crimson.Material { emissive: NEON.emissive.scale(1.3 + 9.0 * day), ..NEON }) }
+            scene.animate(mut r, 40.0 + t * 7.0)
+            props.shine(mut r, 0.6 + 0.4 * thump(t))
+            film(mut r, t, v(-1.6 + k * 1.6, 1.1 + k * 0.5, 13.0 - k * 3.2), v(0.1, 2.2, -8.0), 54.0 - 3.0 * thump(t), v(0.0, 0.6, 4.9), 0.0)
+        }
+        8 => {
+            // It wells up behind the altar and then it remembers where we are.
+            set_time(mut r, 21.0)
+            let full = ease(0.2, 1.5, t)
+            let run = ((t - 0.7) / (length - 0.7)).max(0.0)
+            let front = -21.0 + 33.6 * run.pow(1.2)
+            props.flood.run(mut r, t, front, full)
+            scene.power(mut r, clock, |p| if p.y > 5.0 { 1.0 } else { smooth(-0.4, 0.8, p.z - front) })
+            for i in 0..props.signs[0].letters.len() {
+                let (e, p) = props.signs[0].letters[i]
+                let q = i.to_f32() * 1.3
+                let ride = v(p.x + (t * 2.0 + q).sin() * 0.12, (full - 1.0) * 5.0 + 2.15 + (t * 5.0 + q).sin() * 0.28, front - 1.9 + (t * 3.0 + q * 2.0).sin() * 0.25)
+                let roll = crimson.Quat.axis_angle(v(0.0, 0.0, 1.0), (t * 4.1 + q).sin() * 0.2).mul(crimson.Quat.axis_angle(v(1.0, 0.0, 0.0), (t * 3.3 + q).cos() * 0.22))
+                r.set_transform(e, crimson.Mat4.trs(ride, roll, crimson.Vec3.splat(1.0)))
+            }
+            // Someone is having the time of their life.
+            let swing = (t * 2.6).sin()
+            let deck = v(1.6 + swing * 0.5, (full - 1.0) * 5.0 + 2.75 + (t * 5.0 + 1.0).sin() * 0.16, front - 0.75)
+            let bank = crimson.Quat.axis_angle(v(0.0, 0.0, 1.0), (t * 2.6).cos() * -0.22)
+            let (board, _) = props.signs[1].letters[0]
+            let flat = bank.mul(crimson.Quat.axis_angle(v(1.0, 0.0, 0.0), -std.f32.HALF_PI + 0.25))
+            r.set_transform(board, crimson.Mat4.trs(deck.sub(flat.rotate(v(0.0, 0.72, 0.0))), flat, crimson.Vec3.splat(1.0)))
+            props.clerk.stand(mut r, deck.add(bank.rotate(v(0.0, 0.2, 0.0))), bank.mul(crimson.Quat.axis_angle(crimson.UP, 0.35 + swing * 0.3)), 6.0, 1.0 - (t * 5.0).sin() * 0.06)
+            let fear = ease(0.3, 1.0, k)
+            let rumble = fear * 0.05
+            let eye = v(0.5 - k * 0.5 + (t * 37.0).sin() * rumble, 1.5 + (t * 43.0).sin() * rumble, 9.6 + ease(0.35, 1.0, k) * 2.2)
+            film(mut r, t, eye, v(0.0, 1.9 + fear * 0.3, -6.0 + fear * 6.0), 52.0 + fear * 8.0 - 3.0 * thump(t), v(0.0, 1.6, front.min(6.0)), 0.012)
+        }
+        9 | 10 => {
+            // The view down the aisle, then from the slope as it clears the roof.
+            set_time(mut r, 21.0)
+            let since = if shot == 9 { t } else { t + 2.0 * BAR }
+            props.flood.slosh(mut r, 6.0 + since)
+            if props.booster is .Some(b) { b.fly(mut r, scene.tree, since) }
+            let up = altitude(since)
+            // The star rides along; its lamp goes out with the rest of the garlands on the ground.
+            scene.power(mut r, clock, |p| if p.y > 6.8 && p.z < -19.0 && up > 1.0 && p.x == 0.0 && p.y < 7.0 { 0.0 } else { 1.0 })
+            let quake = (since / 0.5).min(1.0) * 0.03
+            if shot == 9 {
+                // Nobody stands behind a launching tree.
+                for i in 0..props.signs[0].letters.len() {
+                    let (e, p) = props.signs[0].letters[i]
+                    let x = (since - LIFTOFF - 0.12 - (i % 3).to_f32() * 0.07).max(0.0)
+                    let turn = crimson.Quat.axis_angle(v(1.0, 0.3 * (i.to_f32() * 2.4).sin(), 0.4 * (i.to_f32() * 1.7).cos()).normalize(), x * 7.0)
+                    r.set_transform(e, crimson.Mat4.trs(p.add(v((p.x + (i.to_f32() * 2.1).sin()) * x * 1.6, 5.5 * x - 4.5 * x * x, 10.0 * x)), turn, crimson.Vec3.splat(1.0)))
+                }
+                // Including the one who lit it. They stand where the "ip" should be, notice how that
+                // reads, and go under until only the hat is left.
+                let x = (since - LIFTOFF - 0.1).max(0.0)
+                let duck = ease(0.52, 0.78, t)
+                let spin = crimson.Quat.axis_angle(v(1.0, 0.35, 0.25).normalize(), x * 9.0).mul(crimson.Quat.axis_angle(crimson.UP, 0.1 - 0.5 * ease(0.34, 0.46, t)))
+                props.clerk.stand(mut r, v(-0.27 - x * 0.6, 0.3 - duck * 1.5 + 9.2 * x - 5.5 * x * x, -3.6 + 8.0 * x), spin, 7.6 - x.min(1.0) * 2.0, 1.36 - 0.36 * duck)
+                let eye = v(0.7 + (t * 41.0).sin() * quake, 1.25 + (t * 47.0).sin() * quake, 4.2 - k * 0.8)
+                film(mut r, t, eye, v(0.0, 2.7 + up * 0.55, -14.0), 50.0 - 2.5 * thump(t), v(0.0, 1.2, -5.0), 0.012)
+            } else {
+                let eye = v(18.0 + (t * 41.0).sin() * quake * 2.0, 8.5 + (t * 47.0).sin() * quake * 2.0, 5.0)
+                film(mut r, t, eye, v(0.0, 4.0 + up * 0.72, -17.0), 56.0, v(0.0, 6.0, -19.9), 0.0)
+            }
+        }
+        11 => {
+            // One letter for each kick of the drum. Then the music stops and somebody has to add the small print.
+            let quiet = t - PARTY
+            let alive = 1.0 - ease(SIGH, SIGH + 0.15, quiet)
+            let hush = 1.0 - 0.45 * ease(0.0, 1.2, quiet)
+            set_time(mut r, 21.0)
+            props.flood.slosh(mut r, 12.0 + t)
+            scene.power(mut r, clock, |_p| (0.55 + 0.45 * ease(0.0, 2.8, t)) * alive * hush)
+            props.shine(mut r, ease(0.0, 0.4, t) * alive)
+            r.settings.exposure = -7.0 * (1.0 - alive)
+            for s in props.shells { s.run(mut r, t) }
+            let jolt: f32 = 0.0
+            for s in 0u64..3 {
+                for i in 0..props.signs[s].letters.len() {
+                    let (e, p) = props.signs[s].letters[i]
+                    let land = [0.4f32 + i.to_f32() * 0.4, 3.6 + i.to_f32() * 0.08, 4.4 + i.to_f32() * 0.03][s]
+                    let left = (land - t).max(0.0)
+                    let after = (t - land).max(0.0)
+                    let y = if s == 2 { -0.8 * (left * 4.0).min(1.0) } else { 26.0 * left * left + 9.0 * left + 0.16 * (after * 15.0).sin().abs() * (after * -7.0).exp() }
+                    let turn = crimson.Quat.axis_angle(v(0.0, 0.0, 1.0), if s == 2 { 0.0 } else { (i.to_f32() * 2.3).sin() * (left * 1.5 + 0.05 * (after * 21.0).sin() * (after * -5.0).exp()) })
+                    r.set_transform(e, crimson.Mat4.trs(p.add(v(0.0, y, 0.0)), turn, crimson.Vec3.splat(1.0)))
+                    if s < 2 && after > 0.0 { jolt += (after * 40.0).sin() * (after * -9.0).exp() * [0.045f32, 0.012][s] }
+                    if s == 0 && t >= land - 0.001 && t < land + 0.9 / REEL_FPS {
+                        if props.puff is .Some(id) {
+                            r.set_emitter(id, crimson.Emitter {
+                                position: v(p.x, 0.35, 4.9), radius: 0.5, direction: v(0.0, 0.8, 0.5), spread: 0.9, rate: 0.0, lifetime: crimson.vec2(0.5, 1.2), speed: crimson.vec2(1.5, 6.0),
+                                acceleration: v(0.0, -9.8, 0.0), drag: 0.2, size: crimson.vec2(0.03, 0.012), stretch: 0.025,
+                                color: v(0.42, 0.004, 0.012), color_end: v(0.3, 0.002, 0.008), alpha: crimson.vec2(0.95, 0.7), softness: 0.02 })
+                            r.burst(id, 1200)
+                        }
+                    }
+                }
+            }
+            let line = props.signs[3].letters
+            let step = line[1].1.x - line[0].1.x
+            let n: u32 = 0
+            for (e, p) in line {
+                // Its number in the line, spaces counted.
+                let i = ((p.x - line[0].1.x) / step).round().to_u32()
+                n = i + 1
+                raise(mut r, e, p, quiet - hop_time(i))
+            }
+            // Wading in from the left when the last rocket is out.
+            let from = line[0].1.add(v(step * 0.15 - 3.2 * (1.0 - ease(-0.6, 0.75, quiet)), -0.1, 0.0))
+            props.clerk.work(mut r, quiet, from, step, n, LAST_SIZE / CLERK_LINE)
+            let wide = v(-0.8 + k * 0.8, 2.6 + jolt, 15.2 - k * 1.4)
+            let low = ease(0.0, 1.6, quiet)
+            let near = ease(DONE + 0.1, SIGH - 0.2, quiet)
+            let eye = wide.lerp(v(0.3, 2.5, 14.0), low).lerp(v(1.5, 1.4, 12.2), near)
+            let aim = v(0.0, 1.45 + jolt, 5.0).lerp(v(0.1, 0.9, 7.0), low).lerp(v(1.85, 0.72, 8.3), near)
+            let degrees = 41.0 - 1.2 * thump(t) * (1.0 - low) - low * 5.0 - near * 13.0
+            film(mut r, t, eye, aim, degrees, v(0.0, 0.8, 5.6).lerp(v(0.0, 0.6, 8.2), low), 0.02)
+        }
+        _ => {
+            // Where to find it. The fires are down to embers.
+            set_time(mut r, 21.0)
+            props.flood.slosh(mut r, 40.0 + t)
+            let glow = ease(0.1, 0.9, t)
+            scene.power(mut r, clock, |_p| 0.12 * glow)
+            props.shine(mut r, glow)
+            r.settings.exposure = -7.0 * (1.0 - ease(0.0, 0.7, t)) - 0.4
+            // Sitting on the link.
+            props.clerk.weep(mut r, v(2.0, 0.665, 7.86), crimson.Quat.axis_angle(crimson.UP, -0.35), 2.7, 1.0, 0.8, t, -1.0)
+            film(mut r, t, v(-0.4 + k * 0.4, 1.35, 14.6 - k * 0.4), v(0.0, 0.95, 7.9), 36.0, v(0.0, 0.5, 7.9), 0.02)
+        }
+    }
+}
+
+/// Render `shot` to raw RGBA on standard output, or only the moments in `o.hours` (seconds) as PNGs.
+fn reel(o: Options, shot: u64) needs { crimson.Gpu, std.sys.Fs, std.sys.Stdio } fails { crimson.GpuError, crimson.GltfError, crimson.FontError, image.Error, std.sys.IoError } {
+    let device = crimson.Device.headless(.Fastest, false)?
+    let r = crimson.Renderer.new(crimson.Config { width: o.width, height: o.height, render_scale: o.scale })?
+    let scene = build(Options { scene: shot_scene(shot), count: if shot == 5 { 1_000_000 } else { 100_000 }, hour: 21.0, ..o.clone() }, mut r)?
+    let props = stage(shot, mut r)?
+    let dt = 1.0 / REEL_FPS
+    let total = SHOTS[shot] * (BAR * REEL_FPS).round().to_u32()
+    let stills: Vec<f32> = []
+    if o.hours != "" { for s in o.hours.split(",") { stills.push((std.num.parse_f64(s) ?? 0.0).to_f32()) } }
+    // Let particles fill the air and the image settle on the first pose.
+    for i in 0u32..if shot == 5 { 100 } else { 45 } {
+        r.render(direct(shot, 0.0, mut r, scene, props), dt)
+        if i == 0 { r.cut() }
+        device.flush()
+    }
+    let saved: u32 = 0
+    for f in 0..total {
+        let t = f.to_f32() * dt
+        r.render(direct(shot, t, mut r, scene, props), dt)
+        if stills.len() == 0 {
+            std.sys.Stdio.write_out(r.read_pixels())?
+        } else {
+            for s in stills {
+                if (s - t).abs() > dt * 0.499 { continue }
+                std.sys.Fs.write("${o.out[0..o.out.len() - 4]}-$saved.png", r.screenshot()?)?
+                saved += 1
+            }
+            device.flush()
+        }
+    }
+    r.free()
+    device.close()
+}

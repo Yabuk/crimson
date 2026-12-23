@@ -23,6 +23,8 @@ priv struct Targets {
     taa: [Texture; 2]
     accum: Texture
     reveal: Texture
+    // Depth of field and motion blur take turns writing these.
+    lens: [Texture; 2]
     bloom: Texture
     output: Texture
     gbuffer_fbo: u32
@@ -72,6 +74,7 @@ priv fn new_targets(output_w: u32, output_h: u32, scale: f32) -> Targets needs {
         reflect: Texture.new_2d(GL_RGBA16F, w, h, 1),
         reflect_history: [Texture.new_2d(GL_RGBA16F, w, h, 1), Texture.new_2d(GL_RGBA16F, w, h, 1)],
         taa: [Texture.new_2d(GL_RGBA16F, output_w, output_h, 1), Texture.new_2d(GL_RGBA16F, output_w, output_h, 1)],
+        lens: [Texture.new_2d(GL_RGBA16F, output_w, output_h, 1), Texture.new_2d(GL_RGBA16F, output_w, output_h, 1)],
         accum, reveal, bloom, output,
         gbuffer_fbo: make_framebuffer([albedo, normal, material, emissive, velocity], .Some(depth))?,
         blend_fbo: make_framebuffer([accum, reveal], .Some(depth))?,
@@ -81,10 +84,10 @@ priv fn new_targets(output_w: u32, output_h: u32, scale: f32) -> Targets needs {
 }
 
 priv fn free_targets(t: Targets) needs { Gl } {
-    let all: [Texture; 21] = [
+    let all: [Texture; 23] = [
         t.depth, t.albedo, t.normal, t.material, t.emissive, t.velocity, t.hiz, t.hdr, t.indirect, t.indirect_blur,
         t.indirect_history[0], t.indirect_history[1], t.reflect, t.reflect_history[0], t.reflect_history[1],
-        t.taa[0], t.taa[1], t.accum, t.reveal, t.bloom, t.output,
+        t.taa[0], t.taa[1], t.accum, t.reveal, t.bloom, t.output, t.lens[0], t.lens[1],
     ]
     for x in all { x.free() }
     let fbos: [u32; 4] = [t.gbuffer_fbo, t.blend_fbo, t.hdr_fbo, t.output_fbo]
@@ -118,6 +121,8 @@ priv struct Programs {
     temporal: u32
     resolve: u32
     taa: u32
+    focus: u32
+    shutter: u32
     bloom_down: u32
     bloom_up: u32
     histogram: u32
@@ -172,6 +177,8 @@ priv fn new_programs() -> Programs needs { Gl } fails { GpuError } {
             GLSL_COMMON, GLSL_GBUFFER, GLSL_ATMOSPHERE, GLSL_SKY_SAMPLE, GLSL_SHADOW, GLSL_SHADING, GLSL_FOG, GLSL_AERIAL, RESOLVE_CS,
         ])?,
         taa: compute_program("taa", [GLSL_COMMON, GLSL_GBUFFER, GLSL_REPROJECT, TAA_CS])?,
+        focus: compute_program("depth of field", [GLSL_COMMON, GLSL_GBUFFER, FOCUS_CS])?,
+        shutter: compute_program("motion blur", [GLSL_COMMON, GLSL_GBUFFER, GLSL_REPROJECT, SHUTTER_CS])?,
         bloom_down: compute_program("bloom down", [GLSL_COMMON, BLOOM_DOWN_CS])?,
         bloom_up: compute_program("bloom up", [GLSL_COMMON, BLOOM_UP_CS])?,
         histogram: compute_program("histogram", [GLSL_COMMON, HISTOGRAM_CS])?,
@@ -189,10 +196,10 @@ priv fn new_programs() -> Programs needs { Gl } fails { GpuError } {
 }
 
 priv fn free_programs(p: Programs) needs { Gl } {
-    let all: [u32; 36] = [
+    let all: [u32; 38] = [
         p.scatter, p.cull, p.hiz, p.gbuffer[0], p.gbuffer[1], p.gbuffer[3], p.shadow[0], p.shadow[1], p.blend, p.blend_resolve,
         p.skin, p.cluster, p.transmittance, p.multiscatter, p.sky_view, p.sky_cube, p.prefilter, p.irradiance, p.brdf,
-        p.fog_inject, p.fog_integrate, p.indirect, p.indirect_blur, p.reflect, p.temporal, p.resolve, p.taa,
+        p.fog_inject, p.fog_integrate, p.indirect, p.indirect_blur, p.reflect, p.temporal, p.resolve, p.taa, p.focus, p.shutter,
         p.bloom_down, p.bloom_up, p.histogram, p.exposure, p.final, p.line, p.overlay,
         p.particle_step, p.particle,
     ]

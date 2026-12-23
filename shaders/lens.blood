@@ -1,0 +1,85 @@
+namespace crimson
+
+/// Depth of field: a spiral of taps, each spreading as far as its own blur circle reaches, so
+/// sharp things keep their edges and near ones melt over them.
+/// pc[0]: aperture in pixels of blur, 1 / focus distance, largest radius in pixels
+pub const FOCUS_CS: str = r#"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0, rgba16f) writeonly uniform image2D dst;
+layout(binding = 26) uniform sampler2D src;
+float view_depth(vec2 uv) { return linear_depth(textureLod(t_depth, uv, 0.0).r); }
+float circle(float z) { return min(pc[0].x * abs(pc[0].y - 1.0 / z), pc[0].z); }
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(at, ivec2(F.target.xy)))) return;
+    vec2 uv = (vec2(at) + 0.5) * F.target.zw;
+    vec4 mid = texelFetch(src, at, 0);
+    float z = view_depth(uv);
+    float own = circle(z);
+    vec3 sum = mid.rgb;
+    float total = 1.0;
+    float angle = ign(vec2(at), F.clip.z) * 2.0 * PI;
+    // Taps get sparser in step with the largest circle, which bounds the work.
+    float spread = max(pc[0].z / 14.0, 0.5);
+    for (float r = spread; r < pc[0].z; r += spread / r) {
+        angle += 2.39996323;
+        vec2 p = uv + vec2(cos(angle), sin(angle)) * r * F.target.zw;
+        vec3 c = textureLod(src, p, 0.0).rgb;
+        float d = view_depth(p);
+        float reach = circle(d);
+        if (d > z) reach = min(reach, own * 2.0);
+        sum += mix(sum / total, c, smoothstep(r - 0.5, r + 0.5, reach));
+        total += 1.0;
+    }
+    imageStore(dst, at, vec4(sum / total, mid.a));
+}
+"#
+
+/// Motion blur along the fastest motion nearby, after McGuire: a tap counts if it moved across this
+/// pixel while in front of it, or if this pixel moved and uncovered it.
+/// pc[0].x: share of the frame the shutter stays open
+pub const SHUTTER_CS: str = r#"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0, rgba16f) writeonly uniform image2D dst;
+layout(binding = 26) uniform sampler2D src;
+vec2 motion(vec2 uv) {
+    ivec2 p = clamp(ivec2(uv * F.screen.xy), ivec2(0), ivec2(F.screen.xy) - 1);
+    vec2 v = velocity_at(p) * F.target.xy * pc[0].x;
+    float len = length(v);
+    return v * (min(len, 64.0) / max(len, 1e-4));
+}
+float view_depth(vec2 uv) { return linear_depth(textureLod(t_depth, uv, 0.0).r); }
+float cone(float d, float v) { return saturate(1.0 - d / max(v, 1e-3)); }
+float cylinder(float d, float v) { return 1.0 - smoothstep(0.95 * v, 1.05 * v + 1e-3, d); }
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(at, ivec2(F.target.xy)))) return;
+    vec2 uv = (vec2(at) + 0.5) * F.target.zw;
+    vec4 mid = texelFetch(src, at, 0);
+    vec2 own = motion(uv);
+    vec2 fast = own;
+    float noise = ign(vec2(at), F.clip.z);
+    for (int i = 0; i < 8; i++) {
+        float a = (float(i) + noise) * 0.7853982;
+        vec2 v = motion(uv + vec2(cos(a), sin(a)) * (i % 2 == 0 ? 10.0 : 26.0) * F.target.zw);
+        if (dot(v, v) > dot(fast, fast)) fast = v;
+    }
+    float len = length(fast);
+    if (len < 1.0) { imageStore(dst, at, mid); return; }
+    float z = view_depth(uv), speed = length(own) * 0.5;
+    const int TAPS = 20;
+    float total = 1.0 / max(speed, 0.5);
+    vec3 sum = mid.rgb * total;
+    for (int i = 0; i < TAPS; i++) {
+        float t = (float(i) + noise) / float(TAPS) - 0.5;
+        vec2 p = uv + fast * t * F.target.zw;
+        if (any(lessThan(p, vec2(0.0))) || any(greaterThan(p, vec2(1.0)))) continue;
+        float d = view_depth(p), other = length(motion(p)) * 0.5, gap = abs(t) * len;
+        float front = saturate(1.0 - (d - z) / (0.02 * min(d, z))), back = saturate(1.0 - (z - d) / (0.02 * min(d, z)));
+        float w = front * cone(gap, other) + back * cone(gap, speed) + cylinder(gap, min(other, speed)) * 2.0;
+        sum += textureLod(src, p, 0.0).rgb * w;
+        total += w;
+    }
+    imageStore(dst, at, vec4(sum / total, mid.a));
+}
+"#

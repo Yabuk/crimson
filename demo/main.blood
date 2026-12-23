@@ -22,6 +22,10 @@ pub struct Options {
     off: str = ""
     /// Hours to render one after another, separated by commas; `out` gets a number for each.
     hours: str = ""
+    /// Shot of the trailer to render, counted from 1.
+    reel: u32 = 0
+    /// Write the trailer's music to `out` as WAV.
+    score: bool = false
     /// glTF file for the gltf scene.
     model: str = ""
     /// Stop the window after this many frames; 0 runs until closed.
@@ -36,6 +40,9 @@ priv const USAGE: str = "crimson demo
   --size WxH    --scale S          output size, internal resolution fraction
   --out FILE.png --frames N        render N frames without a window and save the last
   --bench                          print per-pass GPU times
+  --reel N                         write shot N of the trailer to stdout as raw RGBA at 30 fps;
+                                   with --hours, those seconds as PNGs instead
+  --score                          write the trailer's music to --out FILE.wav
   --window                         open a window: WASD, mouse drag, Q/E, T/G time, F1 timings
   --model FILE                     .glb or .gltf for the gltf scene
   --glide S                        strafe the headless camera, units per second
@@ -62,6 +69,7 @@ priv fn parse(args: [str]) -> Options {
             "--model" => { o.model = next.clone() }
             "--off" => { o.off = next.clone() }
             "--count" => { o.count = (std.text.parse_u64(next) ?? 100_000).to_u32() }
+            "--reel" => { o.reel = (std.text.parse_u64(next) ?? 1).to_u32() }
             "--hours" => { o.hours = next.clone() }
             "--out" => { o.out = next.clone() }
             "--size" => {
@@ -70,6 +78,10 @@ priv fn parse(args: [str]) -> Options {
                     o.width = (std.text.parse_u64(next[0..at]) ?? 1280).to_u32()
                     o.height = (std.text.parse_u64(next[at + 1..next.len()]) ?? 720).to_u32()
                 }
+            }
+            "--score" => {
+                o.score = true
+                used = 1
             }
             "--window" => {
                 o.window = true
@@ -130,7 +142,9 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdi
     }
 }
 
-priv fn show(o: Options) needs { crimson.Gpu, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { crimson.GpuError, crimson.GltfError, image.Error, std.sys.IoError } {
+priv fn show(o: Options) needs { crimson.Gpu, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { crimson.GpuError, crimson.GltfError, crimson.FontError, image.Error, std.sys.IoError } {
+    if o.score { return std.sys.Fs.write(o.out, score())? }
+    if o.reel > 0 && o.reel.to_u64() <= SHOTS.len() { return reel(o, o.reel.to_u64() - 1)? }
     let adapter: crimson.Adapter = if o.software { .Software } else { .Fastest }
     if o.window { return play(o, adapter)? }
     let device = crimson.Device.headless(adapter, o.debug)?
