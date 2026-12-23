@@ -116,6 +116,30 @@ priv fn live_particles(r: Renderer) -> u64 needs { Gl } {
     n
 }
 
+/// The surface color the G-buffer holds in the middle of a wall of this material, as stored.
+priv fn stored_albedo(color: Vec3) -> (i32, i32, i32) needs { Gl } fails { GpuError } {
+    let r = Renderer.new(Config { width: 64, height: 64, cascade_resolution: 256, local_shadow_resolution: 64 })?
+    let wall = r.add_mesh(cuboid(vec3(1.0, 1.0, 1.0), 1.0))
+    let paint = r.add_material(Material { color })
+    let _ = r.spawn(wall, paint, Mat4.trs(vec3(0.0, 1.0, 0.0), IDENTITY_QUAT, vec3(30.0, 30.0, 0.5)))
+    for _ in 0..3 { r.render(test_camera(), 1.0 / 60.0) }
+    let raw: Vec<u8> = [0 for _ in 0u64..64 * 64 * 4]
+    Gl.barrier(GL_BARRIER_TEXTURE | GL_BARRIER_FRAMEBUFFER)
+    Gl.get_texture_u8(r.targets.albedo.id, 0, GL_RGBA, GL_UNSIGNED_BYTE, raw.len().to_i32(), mut raw)
+    r.free()
+    texel(raw, 64, 32, 32)
+}
+
+test "surface colors reach the G-buffer encoded as sRGB, so lighting reads back what the material says" {
+    provide { Gl, Egl, Native, X11, std.sys.Host } {
+        let device = Device.headless(.Fastest, true) ?? return
+        let (r, g, b) = stored_albedo(vec3(0.5, 0.2, 0.02))?
+        // The sRGB curve gives 187.5, 123.6 and 38.8. Written linearly they would be 128, 51 and 5.
+        assert (r - 188).abs() <= 1 && (g - 124).abs() <= 1 && (b - 39).abs() <= 1
+        device.close()
+    }
+}
+
 test "the GPU draws, culls and survives scene changes" {
     provide { Gl, Egl, Native, X11, std.sys.Host } { exercise()? }
 }

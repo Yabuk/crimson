@@ -142,8 +142,9 @@ pub fn Renderer.render(mut r: Renderer, camera: Camera, dt: f32) needs { Gl } {
     r.history_valid = true
 }
 
-/// Block until the GPU has finished the frame `frames_in_flight` frames back.
-priv fn Renderer.wait_for_slot(mut r: Renderer) needs { Gl } {
+/// Block until the GPU has finished the frame `frames_in_flight` frames back. `render` does it by itself;
+/// calling it first tells the time spent waiting from the time spent working.
+pub fn Renderer.wait_for_slot(mut r: Renderer) needs { Gl } {
     // Fences sit in a ring of three; the next frame will be `index + 1`.
     let back = std.num.max(std.num.min(r.config.frames_in_flight, 3), 1).to_u64()
     if r.index + 1 <= back { return }
@@ -323,6 +324,8 @@ priv fn Renderer.draw_geometry(r: Renderer, view: u32, parity: u64) needs { Gl }
     Gl.depth_mask(1)
     Gl.disable(GL_BLEND)
     Gl.enable(GL_CULL_FACE)
+    // Albedo is kept as sRGB: encode it on the way in, since sampling decodes it. The other targets are linear.
+    Gl.enable(GL_FRAMEBUFFER_SRGB)
     Gl.use_program(r.programs.gbuffer[0])
     r.draw_class(view, CLASS_OPAQUE, parity)
     Gl.disable(GL_CULL_FACE)
@@ -330,6 +333,7 @@ priv fn Renderer.draw_geometry(r: Renderer, view: u32, parity: u64) needs { Gl }
     r.draw_class(view, CLASS_MASKED, parity)
     Gl.use_program(r.programs.gbuffer[3])
     r.draw_class(view, CLASS_SKINNED, parity)
+    Gl.disable(GL_FRAMEBUFFER_SRGB)
 }
 
 priv fn Renderer.build_hiz(r: Renderer) needs { Gl } {
