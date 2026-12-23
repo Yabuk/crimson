@@ -167,6 +167,7 @@ Meshes get up to five levels of detail when added, simplified with quadric error
 - `device.blood`, `window.blood`, `gl.blood`, `targets.blood`: context, input, bindings, render targets
 - `platform/`: the window, its input and the OpenGL context in C, once for Linux and once for Windows
 - `shaders/`: all GLSL
+- `direct.blood`, `gpu/`: the geometry pass a second time, through a GPU interface of our own (see below)
 - `demo/`: the scenes above, built from procedural textures and shapes
 - `docs/`: the website
 
@@ -177,6 +178,30 @@ Windows programs are built from WSL (or Linux) with the libraries of Visual Stud
 
 - `platform/gl_names.inc` lists every function `gl.blood` declares. Add new ones to both.
 - Laptops with two GPUs get the fast one. Sizes are in real pixels, whatever the scale of the screen.
+
+## The geometry pass without OpenGL
+
+An experiment, off unless a program asks for it: `Direct` in `direct.blood` draws the G-buffer of a scene through `gpu/gpu.h`, a small
+interface of memory addresses, pipelines, barriers and indirect draws. OpenGL stays the default and the reference.
+
+- `gpu/gpu_nographics.cpp` implements it with [NoGraphicsAPI](https://github.com/sebbbi/NoGraphicsAPI) (Vulkan 1.4, Windows). CMake
+  downloads a pinned commit; nothing of it is in this repository.
+- `gpu/geometry.slang` is `shaders/geometry.blood` in Slang. Change both or neither.
+- `gpu/load.c` looks for `crimson_gpu.dll` at run time, so programs link and run without it. `gpu/build.sh FOLDER` builds it from WSL and
+  needs the Vulkan SDK 1.4.357 or newer, CMake, Python and Visual Studio Build Tools on Windows.
+
+RTX 4060 Laptop, a level of Crochet Killer at 1920x1080, geometry pass only, plugged in, milliseconds, OpenGL / `gpu.h`:
+
+| Anisotropy | Frame | Upload | Drawing | Depth pyramid |
+|---|---|---|---|---|
+| 8 / 4, as the game is set | 1.15 / 0.91 | 0.23 / 0.005 | 0.68 / 0.66 | 0.09 / 0.11 |
+| none | 0.94 / 0.79 | 0.21 / 0.005 | 0.68 / 0.75 | 0.09 / 0.075 |
+
+Depth is equal to the last bit; without anisotropic filtering so are 99.9% of all pixels. The gain is in the upload, where OpenGL also
+prepares shadow views and lights, so it does not carry over to a whole frame as it stands. Drawing itself is not faster. Both rows predate
+a fix that made drawing about 4% faster. What was measured, how, and what the library lacks: `trials/geometry/README.md`.
+
+`Direct` does not draw skinned meshes, and shares no memory with OpenGL.
 
 ## Limits
 

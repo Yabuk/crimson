@@ -53,6 +53,7 @@ pub extern service Gl {
     fn bind_image(unit: u32, t: u32, level: i32, layered: u8, layer: i32, access: u32, format: u32) = "glBindImageTexture";
     fn get_texture_u8(t: u32, level: i32, format: u32, kind: u32, size: i32, @ptr mut out: [u8]) = "glGetTextureImage";
     fn get_texture_f32(t: u32, level: i32, format: u32, kind: u32, size: i32, @ptr mut out: [f32]) = "glGetTextureImage";
+    fn get_texture_u32(t: u32, level: i32, format: u32, kind: u32, size: i32, @ptr mut out: [u32]) = "glGetTextureImage";
     fn copy_image(src: u32, src_target: u32, src_level: i32, sx: i32, sy: i32, sz: i32, dst: u32, dst_target: u32, dst_level: i32, dx: i32, dy: i32, dz: i32, w: i32, h: i32, d: i32) = "glCopyImageSubData";
     fn clear_tex_f32(t: u32, level: i32, format: u32, kind: u32, @ptr data: Option<[f32]>) = "glClearTexImage";
     fn create_samplers(n: i32, @ptr mut out: [u32]) = "glCreateSamplers";
@@ -152,7 +153,9 @@ pub const GL_TRIANGLES: u32 = 4
 pub const GL_TRIANGLE_STRIP: u32 = 5
 
 pub const GL_UNSIGNED_BYTE: u32 = 0x1401
+pub const GL_UNSIGNED_SHORT: u32 = 0x1403
 pub const GL_UNSIGNED_INT: u32 = 0x1405
+pub const GL_UNSIGNED_INT_10F_11F_11F_REV: u32 = 0x8C3B
 pub const GL_FLOAT: u32 = 0x1406
 pub const GL_HALF_FLOAT: u32 = 0x140B
 pub const GL_INT_2_10_10_10_REV: u32 = 0x8D9F

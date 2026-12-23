@@ -7,7 +7,7 @@ priv fn run(program: u32, x: u32, y: u32, z: u32) needs { Gl } {
 }
 
 /// Work groups of `size` needed to cover `n` items.
-priv fn groups(n: u32, size: u32) -> u32 { (n + size - 1) / size }
+fn groups(n: u32, size: u32) -> u32 { (n + size - 1) / size }
 
 /// Run an 8x8 compute program over every pixel of `dst`, bound for writing at mip `level`.
 priv fn run_over(program: u32, dst: Texture, level: u32, access: u32) needs { Gl } {
@@ -22,6 +22,33 @@ priv fn run_over(program: u32, dst: Texture, level: u32, access: u32) needs { Gl
 pub fn Renderer.render(mut r: Renderer, camera: Camera, dt: f32) needs { Gl } {
     r.wait_for_slot()
     r.timer.begin_frame()
+    let v = r.open_frame(camera, dt)
+    r.draw_gbuffer(v)
+    r.light_frame(v, dt)
+    r.close_frame(v)
+}
+
+/// What the passes of one frame share.
+struct View {
+    camera: Camera
+    parity: u64
+    /// Without the jitter of the antialiasing.
+    steady: Mat4
+    steady_vp: Mat4
+    /// Screen height of something one unit tall at a distance of one unit, in units of the allowed error.
+    pixels: f32
+    sun: Vec3
+    /// Sunlight above the atmosphere and at the ground.
+    sun_top: Vec3
+    sun_light: Vec3
+    cascades: Vec<Cascade>
+    /// The `Frame` block, see `FrameData.pack`.
+    block: Vec<f32>
+}
+
+/// Move the clock on and work out everything that depends only on the camera and the settings.
+fn Renderer.open_frame(mut r: Renderer, camera: Camera, dt: f32) -> View needs { Gl } {
+    if r.layout_stale { r.lay_out_commands() }
     r.index += 1
     r.time += dt
     let parity = r.index % 2
@@ -57,7 +84,15 @@ pub fn Renderer.render(mut r: Renderer, camera: Camera, dt: f32) needs { Gl } {
         time: r.time, dt, index: r.index, light_count: r.lights.len().to_u32(),
         local_resolution: r.config.local_shadow_resolution, cluster_far: 300.0,
     }
-    r.frame_block.write_f32(0, frame.pack(r.settings, env, sun, sun_light))
+    let block = frame.pack(r.settings, env, sun, sun_light)
+    let pixels = steady.m[5] * 0.5 * h.to_f32() / r.settings.lod_error.max(0.05)
+    View { camera, parity, steady, steady_vp, pixels, sun, sun_top, sun_light, cascades: frame.cascades.clone(), block }
+}
+
+/// Bring the scene on the GPU up to date and fill the G-buffer.
+fn Renderer.draw_gbuffer(mut r: Renderer, v: View) needs { Gl } {
+    let parity = v.parity
+    r.frame_block.write_f32(0, v.block)
     Gl.bind_buffer_base(GL_UNIFORM_BUFFER, 0, r.frame_block.id)
 
     r.timer.mark("upload")
@@ -68,30 +103,35 @@ pub fn Renderer.render(mut r: Renderer, camera: Camera, dt: f32) needs { Gl } {
 
     // Two-phase occlusion culling: draw what was visible last frame, build a depth pyramid from
     // it, then test everything against that pyramid and draw what was missed.
-    let eye = Frustum.from_matrix(steady_vp)
-    let pixels = steady.m[5] * 0.5 * h.to_f32() / r.settings.lod_error.max(0.05)
+    let eye = Frustum.from_matrix(v.steady_vp)
     r.timer.mark("cull early")
-    r.cull(VIEW_EARLY, eye, 1, pixels, false)
+    r.cull(VIEW_EARLY, eye, 1, v.pixels, false)
     r.timer.mark("geometry early")
     r.begin_geometry()
     r.draw_geometry(VIEW_EARLY, parity)
     r.timer.mark("hi-z")
     r.build_hiz()
     r.timer.mark("cull late")
-    r.cull(VIEW_LATE, eye, 2, pixels, false)
+    r.cull(VIEW_LATE, eye, 2, v.pixels, false)
     r.timer.mark("geometry late")
     r.draw_geometry(VIEW_LATE, parity)
+}
 
+/// Shadows, light, transparency and everything done to the picture afterwards.
+fn Renderer.light_frame(mut r: Renderer, v: View, dt: f32) needs { Gl } {
+    let parity = v.parity
+    let env = r.environment
+    let sun_top = v.sun_top
     r.timer.mark("sun shadows")
-    if env.sun_shadows && sun_light.length() > 0.0 { r.draw_cascades(frame.cascades, parity) }
+    if env.sun_shadows && v.sun_light.length() > 0.0 { r.draw_cascades(v.cascades, parity) }
     r.timer.mark("local shadows")
-    r.draw_local_shadows(camera, parity)
+    r.draw_local_shadows(v.camera, parity)
     r.timer.mark("clusters")
     r.light_table.buffer.bind_storage(3)
     run(r.programs.cluster, 1, 1, 24)
     Gl.barrier(GL_BARRIER_STORAGE)
     r.timer.mark("sky")
-    r.update_sky(camera, sun, sun_top)
+    r.update_sky(v.camera, v.sun, sun_top)
 
     r.bind_gbuffer()
     let last = r.targets.taa[1 - parity]
@@ -124,7 +164,7 @@ pub fn Renderer.render(mut r: Renderer, camera: Camera, dt: f32) needs { Gl } {
     last.bind(25)
     run_over(r.programs.taa, r.targets.taa[parity], 0, GL_WRITE_ONLY)
     r.timer.mark("lens")
-    let picture = r.expose_lens(r.targets.taa[parity], steady.m[5])
+    let picture = r.expose_lens(r.targets.taa[parity], v.steady.m[5])
     r.timer.mark("bloom")
     r.bloom(picture)
     r.timer.mark("exposure")
@@ -135,10 +175,12 @@ pub fn Renderer.render(mut r: Renderer, camera: Camera, dt: f32) needs { Gl } {
     run_over(r.programs.final, r.targets.output, 0, GL_WRITE_ONLY)
     r.timer.mark("overlay")
     r.draw_overlay()
-    r.timer.end_frame()
+}
 
+fn Renderer.close_frame(mut r: Renderer, v: View) needs { Gl } {
+    r.timer.end_frame()
     r.fences[r.index % 3] = Gl.fence_sync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0)
-    r.view_proj_before = steady_vp
+    r.view_proj_before = v.steady_vp
     r.history_valid = true
 }
 
@@ -161,40 +203,51 @@ pub fn Renderer.wait_for_slot(mut r: Renderer) needs { Gl } {
 // Scene upload
 
 priv fn Renderer.upload_scene(mut r: Renderer) needs { Gl } {
-    // Entities that moved need their previous transform caught up next frame.
-    let settling: Vec<u32> = []
+    let settling = r.moved()
     for k in 0..r.instances.dirty.len() {
         let id = r.instances.dirty[k]
-        if r.entity_flags[id.to_u64()] & FLAG_ALIVE == 0 { continue }
-        let b = id.to_u64() * INSTANCE_WORDS
-        for j in 0..12 {
-            if r.instances.words[b + j] != r.instances.words[b + 12 + j] {
-                settling.push(id)
-                break
-            }
-        }
-        r.stale_shadows_near(id)
+        if r.entity_flags[id.to_u64()] & FLAG_ALIVE != 0 { r.stale_shadows_near(id) }
     }
     for k in 0..r.skinned.len() { r.stale_shadows_near(r.skinned[k].entity) }
     r.instances.flush(mut r.uploader)
-    for id in settling {
-        let b = id.to_u64() * INSTANCE_WORDS
-        let rows: [u32; 12] = [0; 12]
-        for j in 0..12 { rows[j] = r.instances.words[b + j] }
-        r.instances.set(id, 12, rows)
-    }
+    r.settle(settling)
     r.mesh_table.flush(mut r.uploader)
     r.material_table.flush(mut r.uploader)
     r.light_table.flush(mut r.uploader)
     r.joints.flush(mut r.uploader)
     r.uploader.submit(r.programs.scatter)
     let _ = r.seen.reserve(r.instances.count() * 4)
-    if r.layout_stale { r.lay_out_commands() }
     // Fresh instance counts for every view.
     Gl.buffer_copy(r.template.id, r.commands.id, 0, 0, r.commands.size.to_i64())
 }
 
-priv fn Renderer.view_slots(r: Renderer) -> u32 { CLASS_COUNT * r.bucket_room * MAX_LODS }
+/// Entities whose transform differs from last frame's.
+fn Renderer.moved(r: Renderer) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for id in r.instances.dirty {
+        if r.entity_flags[id.to_u64()] & FLAG_ALIVE == 0 { continue }
+        let b = id.to_u64() * INSTANCE_WORDS
+        for j in 0..12 {
+            if r.instances.words[b + j] != r.instances.words[b + 12 + j] {
+                out.push(id)
+                break
+            }
+        }
+    }
+    out
+}
+
+/// Once this frame has its transforms, they become the previous ones of the next.
+fn Renderer.settle(mut r: Renderer, moved: Vec<u32>) {
+    for id in moved {
+        let b = id.to_u64() * INSTANCE_WORDS
+        let rows: [u32; 12] = [0; 12]
+        for j in 0..12 { rows[j] = r.instances.words[b + j] }
+        r.instances.set(id, 12, rows)
+    }
+}
+
+fn Renderer.view_slots(r: Renderer) -> u32 { CLASS_COUNT * r.bucket_room * MAX_LODS }
 
 /// Rebuild the indirect-command template: one command per (view, class, bucket, LOD), each with
 /// its own span of the visible-instance buffer.
@@ -233,6 +286,9 @@ priv fn Renderer.lay_out_commands(mut r: Renderer) needs { Gl } {
         r.commands = Buffer.new(bytes)
     }
     r.template.write_u32(0, words)
+    r.command_words = words
+    r.visible_span = span
+    r.layouts += 1
     if r.visible.reserve(span.to_u64() * views.to_u64() * 4) { r.rebuild_vaos() }
     r.layout_stale = false
 }

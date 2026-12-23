@@ -4,8 +4,8 @@ Package {
     entry: "crimson.demo.main"
     deps: [Dep { name: "image", source: .Blood }]
     ffi: Ffi {
-        symbols: ["gl*", "desk_*"]
-        linux: Link { c_sources: ["platform/linux.c"], libs: ["crimson_native"], lib_dirs: ["link"] }
-        windows: Link { c_sources: ["platform/windows.c"], libs: ["opengl32", "gdi32", "user32"] }
+        symbols: ["gl*", "desk_*", "gpu_*"]
+        linux: Link { c_sources: ["platform/linux.c", "gpu/load.c"], libs: ["crimson_native"], lib_dirs: ["link"] }
+        windows: Link { c_sources: ["platform/windows.c", "gpu/load.c"], libs: ["opengl32", "gdi32", "user32"] }
     }
 }

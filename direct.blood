@@ -1,0 +1,482 @@
+namespace crimson
+
+// A second way to draw the G-buffer: through gpu/gpu.h instead of OpenGL. It reads the same scene and must give the same picture.
+// OpenGL stays the renderer; this one stops after the geometry pass until the other passes have moved too.
+
+/// gpu/gpu.h. Without crimson_gpu.dll next to the program, `open` returns 0 and nothing else may be called.
+pub extern service DirectGpu {
+    fn open() -> i32 = "gpu_open";
+    fn close() = "gpu_close";
+    fn error(mut out: [u8]) -> u64 = "gpu_error";
+    fn name(mut out: [u8]) -> u64 = "gpu_name";
+    fn alloc(bytes: u64, kind: u32) -> u64 = "gpu_alloc";
+    fn free(address: u64) = "gpu_free";
+    fn write(address: u64, words: [u32]) -> i32 = "gpu_write";
+    fn read(address: u64, mut words: [u32]) -> i32 = "gpu_read";
+    fn texture(format: u32, width: u32, height: u32, layers: u32, levels: u32, use: u32) -> u64 = "gpu_texture";
+    fn texture_free(t: u64) = "gpu_texture_free";
+    fn view_read(t: u64) -> u32 = "gpu_view_read";
+    fn view_write(t: u64, level: u32) -> u32 = "gpu_view_write";
+    fn sampler(anisotropic: i32) -> u32 = "gpu_sampler";
+    fn compute(code: [u8], entry: std.ffi.CStr) -> u64 = "gpu_compute";
+    fn raster(vertex: [u8], vertex_entry: std.ffi.CStr, fragment: [u8], fragment_entry: std.ffi.CStr, targets: [u32], both_sides: i32) -> u64 = "gpu_raster";
+    fn begin() -> u32 = "gpu_begin";
+    fn copy(from: u64, to: u64, bytes: u64) = "gpu_copy";
+    fn copy_to_texture(from: u64, t: u64, level: u32, bytes: u64) = "gpu_copy_to_texture";
+    fn copy_from_texture(t: u64, to: u64, bytes: u64) = "gpu_copy_from_texture";
+    fn barrier(before: u32, after: u32) = "gpu_barrier";
+    fn dispatch(pipeline: u64, root: u64, x: u32, y: u32, z: u32) = "gpu_dispatch";
+    fn pass(targets: [u64], depth: u64, clear: i32) = "gpu_pass";
+    fn draw(pipeline: u64, root: u64, indices: u64, index_bytes: u64, arguments: u64, count: u32) = "gpu_draw";
+    fn pass_end() = "gpu_pass_end";
+    fn mark() = "gpu_mark";
+    fn end() = "gpu_end";
+    fn wait() = "gpu_wait";
+    fn times(mut out: [f32]) -> u32 = "gpu_times";
+}
+
+const GPU_ALIGN: u64 = 256
+const GPU_UPLOAD: u32 = 0
+const GPU_LOCAL: u32 = 1
+const GPU_READBACK: u32 = 2
+const GPU_RGBA8: u32 = 0
+const GPU_RGBA8_SRGB: u32 = 1
+const GPU_RG16: u32 = 2
+const GPU_RG16F: u32 = 3
+const GPU_R11G11B10F: u32 = 4
+const GPU_R32F: u32 = 5
+const GPU_DEPTH32F: u32 = 6
+const GPU_SAMPLED: u32 = 1
+const GPU_STORAGE: u32 = 2
+const GPU_TARGET: u32 = 4
+const GPU_COPY: u32 = 1
+const GPU_COMPUTE: u32 = 2
+const GPU_ARGUMENTS: u32 = 4
+const GPU_DRAWING: u32 = 8
+const GPU_TARGETS: u32 = 16
+const GPU_CPU: u32 = 32
+
+/// A roomy place for the constants of one draw or dispatch.
+const ROOT_BYTES: u64 = 512
+/// Two culls, two draws and up to twelve levels of the depth pyramid.
+const ROOTS: u64 = 16
+const DIRECT_PARTS: [str; 6] = ["upload", "cull early", "geometry early", "hi-z", "cull late", "geometry late"]
+
+/// A `Mirror` of the scene in memory of the GPU, by way of memory the CPU writes, one part per frame in flight.
+@derive(Copy)
+priv struct Copied { local: u64, upload: u64, bytes: u64, changes: u64 }
+
+priv struct DirectTargets { width: u32, height: u32, colors: [u64; 5], depth: u64, pyramid: u64, pyramid_width: u32, pyramid_height: u32, levels: u32 }
+
+/// The geometry pass drawn through gpu.h, for one renderer.
+pub struct Direct {
+    pub name: str
+    pub timed: bool
+    /// Milliseconds on the GPU per part of the pass, smoothed.
+    pub passes: Vec<PassTime>
+    // How many meshes and textures the copies below were made of.
+    priv meshes_added: u64
+    priv textures_added: u64
+    priv cull: u64
+    priv pyramid: u64
+    priv solid: u64
+    priv masked: u64
+    priv positions: u64
+    priv shading: u64
+    priv indices: u64
+    priv maps: [u64; 8]
+    priv sampler: u32
+    priv targets: DirectTargets
+    priv roots: u64
+    priv instances: Copied
+    priv meshes: Copied
+    priv materials: Copied
+    // Draw commands as laid out, and those the culling fills in.
+    priv template: u64
+    priv commands: u64
+    priv visible: u64
+    priv layouts: u64
+    // What was seen last frame, as in `Renderer.seen`.
+    priv seen: u64
+    priv seen_bytes: u64
+}
+
+priv fn direct_error(stage: str) -> GpuError needs { DirectGpu } {
+    let text: [u8; 1024] = [0; 1024]
+    let n = DirectGpu.error(mut text)
+    GpuError { stage: stage.clone(), message: std.text.from_utf8_lossy(text[0..n]) }
+}
+
+priv fn direct_memory(bytes: u64, kind: u32) -> u64 needs { DirectGpu } fails { GpuError } {
+    let a = DirectGpu.alloc(std.num.max(bytes, 16), kind)
+    if a == 0 { fail direct_error("memory") }
+    a
+}
+
+priv fn direct_write(address: u64, words: [u32]) needs { DirectGpu } fails { GpuError } {
+    if DirectGpu.write(address, words) == 0 { fail direct_error("write") }
+}
+
+priv fn direct_texture(format: u32, w: u32, h: u32, layers: u32, levels: u32, use: u32) -> u64 needs { DirectGpu } fails { GpuError } {
+    let t = DirectGpu.texture(format, w, h, layers, levels, use)
+    if t == 0 { fail direct_error("texture") }
+    t
+}
+
+priv fn up_to_root(bytes: u64) -> u64 { (bytes + GPU_ALIGN - 1) / GPU_ALIGN * GPU_ALIGN }
+
+/// Memory of the GPU filled with `words` once. Submits by itself.
+priv fn direct_filled(words: [u32]) -> u64 needs { DirectGpu } fails { GpuError } {
+    let bytes = words.len() * 4
+    let staging = direct_memory(bytes, GPU_UPLOAD)?
+    direct_write(staging, words)?
+    let local = direct_memory(bytes, GPU_LOCAL)?
+    let _ = DirectGpu.begin()
+    DirectGpu.copy(staging, local, bytes)
+    DirectGpu.barrier(GPU_COPY, GPU_COMPUTE | GPU_ARGUMENTS | GPU_DRAWING)
+    DirectGpu.end()
+    DirectGpu.wait()
+    DirectGpu.free(staging)
+    local
+}
+
+/// The same texture array as OpenGL has it, with the mips OpenGL made.
+priv fn direct_array(t: Texture, color: bool) -> u64 needs { Gl, DirectGpu } fails { GpuError } {
+    let out = direct_texture(if color { GPU_RGBA8_SRGB } else { GPU_RGBA8 }, t.width, t.height, t.depth, t.levels, GPU_SAMPLED)?
+    for level in 0..t.levels {
+        let size = std.num.max(t.width >> level, 1).to_u64()
+        let texels: Vec<u32> = [0 for _ in 0..size * size * t.depth.to_u64()]
+        Gl.get_texture_u32(t.id, level.to_i32(), GL_RGBA, GL_UNSIGNED_BYTE, (texels.len() * 4).to_i32(), mut texels)
+        let staging = direct_memory(texels.len() * 4, GPU_UPLOAD)?
+        direct_write(staging, texels)?
+        let _ = DirectGpu.begin()
+        DirectGpu.copy_to_texture(staging, out, level, texels.len() * 4)
+        DirectGpu.barrier(GPU_COPY, GPU_DRAWING)
+        DirectGpu.end()
+        DirectGpu.wait()
+        DirectGpu.free(staging)
+    }
+    out
+}
+
+priv fn direct_targets(t: Targets) -> DirectTargets needs { DirectGpu } fails { GpuError } {
+    let formats: [u32; 5] = [GPU_RGBA8_SRGB, GPU_RG16, GPU_RGBA8, GPU_R11G11B10F, GPU_RG16F]
+    let colors: [u64; 5] = [0; 5]
+    for i in 0..5 { colors[i] = direct_texture(formats[i], t.render_w, t.render_h, 0, 1, GPU_TARGET | GPU_SAMPLED)? }
+    DirectTargets {
+        width: t.render_w, height: t.render_h, colors,
+        depth: direct_texture(GPU_DEPTH32F, t.render_w, t.render_h, 0, 1, GPU_TARGET | GPU_SAMPLED)?,
+        pyramid: direct_texture(GPU_R32F, t.hiz.width, t.hiz.height, 0, t.hiz.levels, GPU_SAMPLED | GPU_STORAGE)?,
+        pyramid_width: t.hiz.width, pyramid_height: t.hiz.height, levels: t.hiz.levels,
+    }
+}
+
+priv fn DirectTargets.free(t: DirectTargets) needs { DirectGpu } {
+    for c in t.colors { DirectGpu.texture_free(c) }
+    DirectGpu.texture_free(t.depth)
+    DirectGpu.texture_free(t.pyramid)
+}
+
+/// Open the GPU a second time. `shaders` is the folder gpu/build.sh made.
+pub fn Direct.new(r: Renderer, shaders: str, anisotropic: bool) -> Direct needs { Gl, DirectGpu, std.sys.Fs } fails { GpuError } {
+    if DirectGpu.open() == 0 { fail direct_error("device") }
+    let code = [std.sys.Fs.read("$shaders/$n.shader") ?? fail GpuError { stage: "shader", message: "cannot read $shaders/$n.shader" } for n in ["cullMain", "pyramidMain", "vertexMain", "solidMain", "maskedMain"]]
+    let formats: [u32; 5] = [GPU_RGBA8_SRGB, GPU_RG16, GPU_RGBA8, GPU_R11G11B10F, GPU_RG16F]
+    let cull = DirectGpu.compute(code[0], c"cullMain")
+    let pyramid = DirectGpu.compute(code[1], c"pyramidMain")
+    let solid = DirectGpu.raster(code[2], c"vertexMain", code[3], c"solidMain", formats, 0)
+    let masked = DirectGpu.raster(code[2], c"vertexMain", code[4], c"maskedMain", formats, 1)
+    if cull == 0 || pyramid == 0 || solid == 0 || masked == 0 { fail direct_error("pipeline") }
+    let text: [u8; 256] = [0; 256]
+    let n = DirectGpu.name(mut text)
+    let none = Copied { local: 0, upload: 0, bytes: 0, changes: 0 }
+    Direct {
+        name: std.text.from_utf8_lossy(text[0..n]), timed: true, passes: [], meshes_added: 0, textures_added: 0,
+        cull, pyramid, solid, masked,
+        positions: 0, shading: 0, indices: 0, maps: [0; 8], sampler: DirectGpu.sampler(if anisotropic { 1 } else { 0 }), targets: direct_targets(r.targets)?,
+        roots: direct_memory(ROOT_BYTES * ROOTS * 2, GPU_UPLOAD)?,
+        instances: none, meshes: none, materials: none,
+        template: 0, commands: 0, visible: 0, layouts: 0, seen: 0, seen_bytes: 0,
+    }
+}
+
+pub fn Direct.free(move d: Direct) needs { DirectGpu } { DirectGpu.close() }
+
+/// Fetch meshes and textures again when some were added. Everything at once, from OpenGL, which takes a moment: good enough
+/// while OpenGL owns them, and levels add nearly all of theirs before the first frame.
+priv fn Direct.fetch_assets(mut d: Direct, r: Renderer) needs { Gl, DirectGpu } fails { GpuError } {
+    if d.meshes_added != r.meshes_added {
+        DirectGpu.wait()
+        if d.positions != 0 { for a in [d.positions, d.shading, d.indices] { DirectGpu.free(a) } }
+        d.positions = direct_filled(r.positions.read_u32(0, r.vertex_space.end.to_u64() * 3))?
+        d.shading = direct_filled(r.shading.read_u32(0, r.vertex_space.end.to_u64() * 4))?
+        d.indices = direct_filled(r.indices.read_u32(0, r.index_space.end.to_u64()))?
+        d.meshes_added = r.meshes_added
+    }
+    if d.textures_added != r.textures_added || d.maps[0] == 0 {
+        DirectGpu.wait()
+        for i in 0..8 {
+            if d.maps[i] != 0 { DirectGpu.texture_free(d.maps[i]) }
+            d.maps[i] = direct_array(r.textures.arrays[i], i < 4)?
+        }
+        d.textures_added = r.textures_added
+    }
+}
+
+/// Upload the array if it changed, all of it: a few hundred kilobytes for a level. A crowd will need only what moved.
+priv fn Copied.follow(mut c: Copied, m: Mirror, slot: u64) needs { DirectGpu } fails { GpuError } {
+    if c.changes == m.changes && c.local != 0 { return }
+    let bytes = m.words.len() * 4
+    if bytes > c.bytes {
+        DirectGpu.wait()
+        if c.local != 0 {
+            DirectGpu.free(c.local)
+            DirectGpu.free(c.upload)
+        }
+        c.bytes = up_to_root(bytes * 2)
+        c.local = direct_memory(c.bytes, GPU_LOCAL)?
+        c.upload = direct_memory(c.bytes * 2, GPU_UPLOAD)?
+    }
+    direct_write(c.upload + slot * c.bytes, m.words)?
+    DirectGpu.copy(c.upload + slot * c.bytes, c.local, bytes)
+    c.changes = m.changes
+}
+
+// ---------------------------------------------------------------------------------------------
+// The constants of a draw, see the roots in gpu/geometry.slang
+
+priv struct Root { words: Vec<u32> }
+
+priv fn Root.floats(mut w: Root, values: [f32]) { for v in values { w.words.push(v.to_bits()) } }
+priv fn Root.address(mut w: Root, a: u64) {
+    w.words.push((a & 0xFFFF_FFFF).to_u32())
+    w.words.push((a >> 32).to_u32())
+}
+
+priv fn Direct.cull_root(d: Direct, r: Renderer, v: View, f: Frustum, late: bool) -> Vec<u32> needs { DirectGpu } {
+    let w = Root { words: [] }
+    let p = v.camera.position
+    w.floats(v.camera.view.m)
+    w.floats(f.planes)
+    w.floats([p.x, p.y, p.z, v.camera.near])
+    w.floats([1.0 / d.targets.width.to_f32(), 1.0 / d.targets.height.to_f32(), v.steady.m[0], v.steady.m[5]])
+    let levels = if r.settings.occlusion_culling { d.targets.levels.to_f32() } else { 0.0 }
+    w.floats([d.targets.pyramid_width.to_f32(), d.targets.pyramid_height.to_f32(), levels, v.pixels])
+    for a in [d.instances.local, d.meshes.local, d.commands, d.visible, d.seen] { w.address(a) }
+    for n in [r.instances.count().to_u32(), if late { r.view_slots() } else { 0 }, if late { 1 } else { 0 }, DirectGpu.view_read(d.targets.pyramid), 0, 0] { w.words.push(n) }
+    w.words
+}
+
+priv fn Direct.draw_root(d: Direct, r: Renderer, v: View) -> Vec<u32> needs { DirectGpu } {
+    let w = Root { words: [] }
+    // `view_proj`, `view_proj_nj` and `prev_view_proj` of the frame block.
+    w.floats(v.block.view_of()[32..48])
+    w.floats(v.block.view_of()[96..112])
+    w.floats(v.block.view_of()[80..96])
+    for a in [d.positions, d.shading, d.instances.local, d.materials.local, d.visible] { w.address(a) }
+    w.floats([if r.settings.antialiasing { r.config.render_scale * 0.7 } else { 1.0 }])
+    w.words.push(d.sampler)
+    for m in d.maps { w.words.push(DirectGpu.view_read(m)) }
+    w.words
+}
+
+priv fn Direct.mark(d: Direct) needs { DirectGpu } { if d.timed { DirectGpu.mark() } }
+
+/// Draw the G-buffer of the frame `v`, whose changes to the scene have not been taken away yet.
+priv fn Direct.draw(mut d: Direct, r: Renderer, v: View) needs { Gl, DirectGpu } fails { GpuError } {
+    d.fetch_assets(r)?
+    if d.targets.width != r.targets.render_w || d.targets.height != r.targets.render_h {
+        DirectGpu.wait()
+        d.targets.free()
+        d.targets = direct_targets(r.targets)?
+    }
+    if d.layouts != r.layouts {
+        DirectGpu.wait()
+        if d.template != 0 { for a in [d.template, d.commands, d.visible] { DirectGpu.free(a) } }
+        // Only the two views of the camera; the shadows stay with OpenGL.
+        let words = r.command_words.view_of()[0..r.view_slots().to_u64() * 5 * 2]
+        d.template = direct_filled(words)?
+        d.commands = direct_memory(words.len() * 4, GPU_LOCAL)?
+        d.visible = direct_memory(r.visible_span.to_u64() * 2 * 4, GPU_LOCAL)?
+        d.layouts = r.layouts
+    }
+    if r.instances.count() * 4 > d.seen_bytes {
+        DirectGpu.wait()
+        if d.seen != 0 { DirectGpu.free(d.seen) }
+        // Nothing was seen: the late pass will find it all.
+        let none: Vec<u32> = [0 for _ in 0..r.instances.count() * 2]
+        d.seen_bytes = none.len() * 4
+        d.seen = direct_filled(none)?
+    }
+
+    let slot = DirectGpu.begin().to_u64()
+    d.record()
+    let roots = d.roots + slot * ROOT_BYTES * ROOTS
+    d.mark()
+    // The frame before may still be drawing from these.
+    DirectGpu.barrier(GPU_DRAWING | GPU_ARGUMENTS | GPU_COMPUTE | GPU_TARGETS, GPU_COPY)
+    d.instances.follow(r.instances, slot)?
+    d.meshes.follow(r.mesh_table, slot)?
+    d.materials.follow(r.material_table, slot)?
+    DirectGpu.copy(d.template, d.commands, r.view_slots().to_u64() * 5 * 2 * 4)
+    DirectGpu.barrier(GPU_COPY, GPU_COMPUTE | GPU_ARGUMENTS | GPU_DRAWING)
+
+    let eye = Frustum.from_matrix(v.steady_vp)
+    direct_write(roots, d.cull_root(r, v, eye, false))?
+    direct_write(roots + ROOT_BYTES, d.cull_root(r, v, eye, true))?
+    direct_write(roots + 2 * ROOT_BYTES, d.draw_root(r, v))?
+    let groups_needed = groups(r.instances.count().to_u32(), 64)
+    d.mark()
+    DirectGpu.dispatch(d.cull, roots, groups_needed, 1, 1)
+    DirectGpu.barrier(GPU_COMPUTE, GPU_COMPUTE | GPU_ARGUMENTS | GPU_DRAWING)
+    d.mark()
+    d.draw_view(r, roots + 2 * ROOT_BYTES, VIEW_EARLY)
+    d.mark()
+    if r.settings.occlusion_culling { d.build_pyramid(roots + 3 * ROOT_BYTES)? }
+    d.mark()
+    DirectGpu.dispatch(d.cull, roots + ROOT_BYTES, groups_needed, 1, 1)
+    DirectGpu.barrier(GPU_COMPUTE, GPU_COMPUTE | GPU_ARGUMENTS | GPU_DRAWING)
+    d.mark()
+    d.draw_view(r, roots + 2 * ROOT_BYTES, VIEW_LATE)
+    d.mark()
+    DirectGpu.end()
+}
+
+priv fn Direct.draw_view(d: Direct, r: Renderer, root: u64, view: u32) needs { DirectGpu } {
+    DirectGpu.pass(d.targets.colors, d.targets.depth, if view == VIEW_EARLY { 1 } else { 0 })
+    for class in [CLASS_OPAQUE, CLASS_MASKED] {
+        let n = r.buckets[class.to_u64()].len().to_u32() * MAX_LODS
+        if n == 0 { continue }
+        let first = (view * r.view_slots() + class * r.bucket_room * MAX_LODS).to_u64()
+        DirectGpu.draw(if class == CLASS_OPAQUE { d.solid } else { d.masked }, root, d.indices, r.index_space.end.to_u64() * 4, d.commands + first * 20, n)
+    }
+    DirectGpu.pass_end()
+    DirectGpu.barrier(GPU_TARGETS, GPU_TARGETS | GPU_COMPUTE)
+}
+
+priv fn Direct.build_pyramid(d: Direct, roots: u64) needs { DirectGpu } fails { GpuError } {
+    let t = d.targets
+    for level in 0..t.levels {
+        let up = if level == 0 { 0 } else { level - 1 }
+        let from_w = if level == 0 { t.width } else { std.num.max(t.pyramid_width >> up, 1) }
+        let from_h = if level == 0 { t.height } else { std.num.max(t.pyramid_height >> up, 1) }
+        let w = std.num.max(t.pyramid_width >> level, 1)
+        let h = std.num.max(t.pyramid_height >> level, 1)
+        let source = DirectGpu.view_read(if level == 0 { t.depth } else { t.pyramid })
+        let root = roots + level.to_u64() * ROOT_BYTES
+        direct_write(root, [from_w, from_h, w, h, source, up, DirectGpu.view_write(t.pyramid, level), 0])?
+        DirectGpu.dispatch(d.pyramid, root, groups(w, 8), groups(h, 8), 1)
+        DirectGpu.barrier(GPU_COMPUTE, GPU_COMPUTE)
+    }
+}
+
+/// Blend in the times of the newest finished frame.
+priv fn Direct.record(mut d: Direct) needs { DirectGpu } {
+    let ms: [f32; 8] = [0.0; 8]
+    let n = DirectGpu.times(mut ms).to_u64()
+    if !d.timed || n != DIRECT_PARTS.len() { return }
+    for i in 0..n {
+        if i < d.passes.len() { d.passes[i].ms = d.passes[i].ms * 0.9 + ms[i] * 0.1 } else { d.passes.push(PassTime { name: DIRECT_PARTS[i].clone(), ms: ms[i] }) }
+    }
+}
+
+pub fn Direct.finish(_d: Direct) needs { DirectGpu } { DirectGpu.wait() }
+
+// ---------------------------------------------------------------------------------------------
+// Side by side
+
+/// One frame drawn both ways: the whole picture by OpenGL, and its G-buffer again by `d`.
+pub fn Direct.render_both(mut d: Direct, mut r: Renderer, camera: Camera, dt: f32) needs { Gl, DirectGpu } fails { GpuError } {
+    r.wait_for_slot()
+    r.timer.begin_frame()
+    let v = r.open_frame(camera, dt)
+    d.draw(r, v)?
+    r.draw_gbuffer(v)
+    r.light_frame(v, dt)
+    r.close_frame(v)
+}
+
+/// Only the geometry pass, by `d`. OpenGL gets nothing to do.
+pub fn Direct.render_geometry(mut d: Direct, mut r: Renderer, camera: Camera, dt: f32) needs { Gl, DirectGpu } fails { GpuError } {
+    let v = r.open_frame(camera, dt)
+    d.draw(r, v)?
+    let moved = r.moved()
+    r.instances.forget()
+    r.instances.behind = true
+    r.settle(moved)
+    r.view_proj_before = v.steady_vp
+}
+
+/// Only the geometry pass, by OpenGL: the other half of the comparison.
+pub fn Renderer.render_geometry(mut r: Renderer, camera: Camera, dt: f32) needs { Gl } {
+    r.wait_for_slot()
+    r.timer.begin_frame()
+    let v = r.open_frame(camera, dt)
+    r.draw_gbuffer(v)
+    r.close_frame(v)
+}
+
+/// Every texel of a G-buffer as it lies in memory, four bytes each, the lowest row first.
+pub struct GBuffer {
+    pub width: u32
+    pub height: u32
+    /// sRGB color and occlusion, eight bits each.
+    pub albedo: Vec<u32>
+    /// Octahedral, twice sixteen bits.
+    pub normal: Vec<u32>
+    /// Roughness, metallic, extension and model, eight bits each.
+    pub material: Vec<u32>
+    pub emissive: Vec<u32>
+    /// Two half floats.
+    pub velocity: Vec<u32>
+    /// Floats, reversed: near / distance.
+    pub depth: Vec<u32>
+}
+
+priv fn read_texels(t: Texture, format: u32, kind: u32) -> Vec<u32> needs { Gl } {
+    let texels: Vec<u32> = [0 for _ in 0..t.width.to_u64() * t.height.to_u64()]
+    Gl.get_texture_u32(t.id, 0, format, kind, (texels.len() * 4).to_i32(), mut texels)
+    texels
+}
+
+pub fn Renderer.read_gbuffer(r: Renderer) -> GBuffer needs { Gl } {
+    let t = r.targets
+    GBuffer {
+        width: t.render_w, height: t.render_h,
+        albedo: read_texels(t.albedo, GL_RGBA, GL_UNSIGNED_BYTE),
+        normal: read_texels(t.normal, GL_RG, GL_UNSIGNED_SHORT),
+        material: read_texels(t.material, GL_RGBA, GL_UNSIGNED_BYTE),
+        emissive: read_texels(t.emissive, GL_RGB, GL_UNSIGNED_INT_10F_11F_11F_REV),
+        velocity: read_texels(t.velocity, GL_RG, GL_HALF_FLOAT),
+        depth: read_texels(t.depth, GL_DEPTH_COMPONENT, GL_FLOAT),
+    }
+}
+
+pub fn Direct.read_gbuffer(d: Direct) -> GBuffer needs { DirectGpu } fails { GpuError } {
+    let n = d.targets.width.to_u64() * d.targets.height.to_u64()
+    let bytes = up_to_root(n * 4)
+    let memory = direct_memory(bytes * 6, GPU_READBACK)?
+    let _ = DirectGpu.begin()
+    DirectGpu.barrier(GPU_TARGETS, GPU_COPY)
+    for i in 0..5 { DirectGpu.copy_from_texture(d.targets.colors[i], memory + i * bytes, n * 4) }
+    DirectGpu.copy_from_texture(d.targets.depth, memory + 5 * bytes, n * 4)
+    DirectGpu.barrier(GPU_COPY, GPU_CPU)
+    DirectGpu.end()
+    DirectGpu.wait()
+    let parts: Vec<Vec<u32>> = []
+    for i in 0..6 {
+        let texels: Vec<u32> = [0 for _ in 0..n]
+        if DirectGpu.read(memory + i * bytes, mut texels) == 0 { fail direct_error("read") }
+        parts.push(texels)
+    }
+    DirectGpu.free(memory)
+    GBuffer {
+        width: d.targets.width, height: d.targets.height, albedo: parts[0].clone(), normal: parts[1].clone(), material: parts[2].clone(),
+        emissive: parts[3].clone(), velocity: parts[4].clone(), depth: parts[5].clone(),
+    }
+}
+
+/// How much detail materials keep at a slant, 1 to 16. Crimson uses 8. `Direct` has 4 or none.
+pub fn Renderer.set_anisotropy(r: Renderer, most: i32) needs { Gl } {
+    for t in r.textures.arrays { Gl.texture_param_i(t.id, GL_TEXTURE_MAX_ANISOTROPY, most) }
+}

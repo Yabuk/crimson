@@ -91,6 +91,13 @@ pub struct Renderer {
     priv free_buckets: Vec<Vec<u32>>
     priv bucket_room: u32
     priv layout_stale: bool
+    // The template as last laid out, how much of `visible` one view takes, and how often that has changed.
+    priv command_words: Vec<u32>
+    priv visible_span: u32
+    priv layouts: u64
+    // How many meshes and textures were ever added.
+    priv meshes_added: u64
+    priv textures_added: u64
     priv template: Buffer
     priv commands: Buffer
     priv visible: Buffer
@@ -251,6 +258,7 @@ pub fn Renderer.new(config: Config) -> Renderer needs { Gl } fails { GpuError } 
         buckets, free_buckets,
         bucket_room: 16,
         layout_stale: true,
+        command_words: [], visible_span: 0, layouts: 0, meshes_added: 0, textures_added: 0,
         template: Buffer.new(16),
         commands: Buffer.new(16),
         visible,
@@ -365,6 +373,7 @@ pub fn Renderer.size(r: Renderer) -> (u32, u32) { (r.config.width, r.config.heig
 /// Upload a mesh and its automatically generated levels of detail.
 pub fn Renderer.add_mesh(mut r: Renderer, move data: MeshData) -> MeshId needs { Gl } {
     data.complete()
+    r.meshes_added += 1
     let skinned = data.joints.len() == data.positions.len() && data.joints.len() > 0
     let vertex_count = data.positions.len().to_u32()
     let first_vertex = r.vertex_space.alloc(vertex_count)
@@ -463,6 +472,7 @@ pub fn Renderer.mesh_bounds(r: Renderer, id: MeshId) -> Sphere { r.meshes[id.ind
 
 /// Upload a texture, resized to the nearest power of two between 256 and 2048.
 pub fn Renderer.add_texture(mut r: Renderer, data: TextureData, kind: TextureKind) -> TextureId needs { Gl } fails { image.Error } {
+    r.textures_added += 1
     pool_add(mut r.textures, data, kind)?
 }
 

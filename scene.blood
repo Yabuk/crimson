@@ -190,10 +190,14 @@ struct Mirror {
     buffer: Buffer
     dirty: Vec<u32>
     marked: Vec<bool>
+    /// Goes up with every change.
+    changes: u64
+    /// Something else took the changes, so the buffer needs all of it next time.
+    behind: bool
 }
 
 priv fn new_mirror(stride: u64, capacity: u64) -> Mirror needs { Gl } {
-    Mirror { words: [], stride, buffer: Buffer.new(stride * 4 * capacity), dirty: [], marked: [] }
+    Mirror { words: [], stride, buffer: Buffer.new(stride * 4 * capacity), dirty: [], marked: [], changes: 0, behind: false }
 }
 
 fn Mirror.count(m: Mirror) -> u64 { m.marked.len() }
@@ -207,6 +211,7 @@ fn Mirror.grow(mut m: Mirror) -> u32 {
 }
 
 fn Mirror.touch(mut m: Mirror, i: u32) {
+    m.changes += 1
     if !m.marked[i.to_u64()] {
         m.marked[i.to_u64()] = true
         m.dirty.push(i)
@@ -223,9 +228,9 @@ fn Mirror.get(m: Mirror, i: u32, at: u64) -> u32 { m.words[i.to_u64() * m.stride
 
 /// Queue dirty elements for upload. Past a quarter of the array one big copy wins.
 fn Mirror.flush(mut m: Mirror, mut up: Uploader) needs { Gl } {
-    if m.dirty.len() == 0 { return }
+    if m.dirty.len() == 0 && !m.behind { return }
     let _ = m.buffer.reserve(m.words.len() * 4)
-    if m.dirty.len() * 4 > m.marked.len() {
+    if m.behind || m.dirty.len() * 4 > m.marked.len() {
         m.buffer.write_u32(0, m.words)
     } else {
         up.jobs.push(ScatterJob { target: m.buffer.id, at: up.words.len(), count: m.dirty.len(), stride: m.stride })
@@ -235,6 +240,12 @@ fn Mirror.flush(mut m: Mirror, mut up: Uploader) needs { Gl } {
             for k in 0..m.stride { up.words.push(m.words[base + k]) }
         }
     }
+    m.forget()
+    m.behind = false
+}
+
+/// Every change so far has been taken care of.
+fn Mirror.forget(mut m: Mirror) {
     for i in m.dirty { m.marked[i.to_u64()] = false }
     m.dirty.clear()
 }
