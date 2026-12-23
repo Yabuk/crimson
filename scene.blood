@@ -1,0 +1,287 @@
+namespace crimson
+
+@derive(Copy, Eq)
+pub struct MeshId { pub index: u32 }
+
+@derive(Copy, Eq)
+pub struct MaterialId { pub index: u32 }
+
+/// A placed mesh. The generation catches handles kept past `despawn`.
+@derive(Copy, Eq)
+pub struct EntityId {
+    pub index: u32
+    pub generation: u32
+}
+
+@derive(Copy, Eq)
+pub struct LightId {
+    pub index: u32
+    pub generation: u32
+}
+
+@derive(Copy, Eq)
+pub enum Blend {
+    Opaque
+    /// Alpha-tested against `cutoff`, drawn double-sided: foliage, fences.
+    Masked { cutoff: f32 }
+    /// Order-independent transparency: glass, water, holograms.
+    Transparent
+}
+
+@derive(Copy, Eq)
+pub enum Model {
+    Standard
+    /// A second, glossy lacquer layer of the given strength: car paint, varnish.
+    Clearcoat { strength: f32 }
+    /// Thin translucent surfaces lit from behind: leaves, cloth, wax.
+    Foliage { translucency: f32 }
+}
+
+/// Metallic-roughness PBR material, a superset of glTF's core model.
+@derive(Copy)
+pub struct Material {
+    pub color: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    pub alpha: f32 = 1.0
+    pub metallic: f32 = 0.0
+    pub roughness: f32 = 0.5
+    pub emissive: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub normal_strength: f32 = 1.0
+    pub occlusion_strength: f32 = 1.0
+    pub uv_scale: Vec2 = Vec2 { x: 1.0, y: 1.0 }
+    pub blend: Blend = Blend.Opaque
+    pub model: Model = Model.Standard
+    pub double_sided: bool = false
+    /// sRGB color, alpha in A. `TextureKind.Color`.
+    pub color_map: TextureId = NO_TEXTURE
+    /// Roughness in G, metalness in B. `TextureKind.Data`.
+    pub surface_map: TextureId = NO_TEXTURE
+    /// Tangent-space normals, +Y up. `TextureKind.Data`.
+    pub normal_map: TextureId = NO_TEXTURE
+    pub emissive_map: TextureId = NO_TEXTURE
+    /// Occlusion in R. `TextureKind.Data`.
+    pub occlusion_map: TextureId = NO_TEXTURE
+}
+
+@derive(Copy, Eq)
+pub enum LightShape {
+    Point
+    /// Full-intensity and cutoff half-angles in degrees around `direction`.
+    Spot { direction: Vec3, inner: f32, outer: f32 }
+}
+
+@derive(Copy, Eq)
+pub struct Light {
+    pub position: Vec3
+    pub color: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    pub intensity: f32 = 10.0
+    /// Distance at which the light has faded to nothing.
+    pub range: f32 = 10.0
+    /// Size of the emitter: softens shadows and highlights.
+    pub radius: f32 = 0.05
+    pub shape: LightShape = LightShape.Point
+    pub shadows: bool = false
+}
+
+// Draw classes. Each owns a contiguous run of indirect commands.
+const CLASS_OPAQUE: u32 = 0
+const CLASS_MASKED: u32 = 1
+const CLASS_BLEND: u32 = 2
+const CLASS_SKINNED: u32 = 3
+const CLASS_COUNT: u32 = 4
+const MAX_LODS: u32 = 5
+const NO_BUCKET: u32 = 0xFFFF_FFFF
+
+fn Material.draw_class(m: Material) -> u32 {
+    match m.blend {
+        .Transparent => CLASS_BLEND,
+        .Masked(_) => CLASS_MASKED,
+        .Opaque => if m.double_sided { CLASS_MASKED } else { CLASS_OPAQUE },
+    }
+}
+
+const MATERIAL_WORDS: u64 = 24
+
+/// The std430 `Material` struct as words.
+fn Material.pack(m: Material) -> [u32; 24] {
+    let cutoff: f32 = match m.blend { .Masked(c) => c, _ => 0.0 }
+    let model: f32 = 0.0
+    let ext: f32 = 0.0
+    if m.model is .Clearcoat(k) {
+        model = 1.0
+        ext = k
+    }
+    if m.model is .Foliage(k) {
+        model = 2.0
+        ext = k
+    }
+    [
+        m.color.x.to_bits(), m.color.y.to_bits(), m.color.z.to_bits(), m.alpha.to_bits(),
+        m.emissive.x.to_bits(), m.emissive.y.to_bits(), m.emissive.z.to_bits(), cutoff.to_bits(),
+        m.metallic.to_bits(), m.roughness.to_bits(), m.normal_strength.to_bits(), m.occlusion_strength.to_bits(),
+        ext.to_bits(), model.to_bits(), m.uv_scale.x.to_bits(), m.uv_scale.y.to_bits(),
+        m.color_map.bits, m.surface_map.bits, m.normal_map.bits, m.emissive_map.bits,
+        m.occlusion_map.bits, 0, 0, 0,
+    ]
+}
+
+priv struct MeshRecord {
+    first_vertex: u32
+    vertex_count: u32
+    first_index: u32
+    index_count: u32
+    // Per level: first index, index count, error.
+    lods: Vec<(u32, u32, f32)>
+    bounds: Sphere
+    // Command bucket per draw class, or NO_BUCKET.
+    buckets: [u32; 4]
+    skin_first: u32
+    skin_count: u32
+    alive: bool
+}
+
+/// One indirect-draw bucket: every instance of a mesh within one draw class.
+@derive(Copy)
+priv struct Bucket {
+    mesh: u32
+    users: u32
+    // Instances the remap buffer has room for.
+    room: u32
+}
+
+const INSTANCE_WORDS: u64 = 28
+
+/// Gathers this frame's changes to every mirrored array.
+struct Uploader {
+    words: Vec<u32>
+    jobs: Vec<ScatterJob>
+    staging: Buffer
+}
+
+@derive(Copy)
+struct ScatterJob {
+    target: u32
+    at: u64
+    count: u64
+    stride: u64
+}
+
+/// Send every queued element with one buffer write, then scatter them into place on the GPU.
+/// Hundreds of small buffer updates per frame would stall some drivers for good.
+fn Uploader.submit(mut up: Uploader, scatter: u32) needs { Gl } {
+    if up.jobs.len() == 0 { return }
+    let _ = up.staging.reserve(up.words.len() * 4)
+    up.staging.write_u32(0, up.words)
+    up.staging.bind_storage(0)
+    for j in up.jobs {
+        Gl.bind_buffer_base(GL_SHADER_STORAGE_BUFFER, 1, j.target)
+        let p: [f32; 4] = [j.at.to_f32(), j.count.to_f32(), j.stride.to_f32(), 0.0]
+        set_params(scatter, p)
+        run(scatter, groups(j.count.to_u32(), 64), 1, 1)
+    }
+    Gl.barrier(GL_BARRIER_STORAGE | GL_BARRIER_UPDATE)
+    up.words.clear()
+    up.jobs.clear()
+}
+
+/// Growable word mirror of a GPU array, uploading only what changed.
+struct Mirror {
+    words: Vec<u32>
+    stride: u64
+    buffer: Buffer
+    dirty: Vec<u32>
+    marked: Vec<bool>
+}
+
+priv fn new_mirror(stride: u64, capacity: u64) -> Mirror needs { Gl } {
+    Mirror { words: [], stride, buffer: Buffer.new(stride * 4 * capacity), dirty: [], marked: [] }
+}
+
+fn Mirror.count(m: Mirror) -> u64 { m.marked.len() }
+
+/// Append a zeroed element and return its index.
+fn Mirror.grow(mut m: Mirror) -> u32 {
+    let i = m.marked.len().to_u32()
+    for _ in 0..m.stride { m.words.push(0) }
+    m.marked.push(false)
+    i
+}
+
+fn Mirror.touch(mut m: Mirror, i: u32) {
+    if !m.marked[i.to_u64()] {
+        m.marked[i.to_u64()] = true
+        m.dirty.push(i)
+    }
+}
+
+fn Mirror.set(mut m: Mirror, i: u32, at: u64, values: [u32]) {
+    let base = i.to_u64() * m.stride + at
+    for k in 0..values.len() { m.words[base + k] = values[k] }
+    m.touch(i)
+}
+
+fn Mirror.get(m: Mirror, i: u32, at: u64) -> u32 { m.words[i.to_u64() * m.stride + at] }
+
+/// Queue dirty elements for upload. Past a quarter of the array one big copy wins.
+fn Mirror.flush(mut m: Mirror, mut up: Uploader) needs { Gl } {
+    if m.dirty.len() == 0 { return }
+    let _ = m.buffer.reserve(m.words.len() * 4)
+    if m.dirty.len() * 4 > m.marked.len() {
+        m.buffer.write_u32(0, m.words)
+    } else {
+        up.jobs.push(ScatterJob { target: m.buffer.id, at: up.words.len(), count: m.dirty.len(), stride: m.stride })
+        for i in m.dirty { up.words.push(i) }
+        for i in m.dirty {
+            let base = i.to_u64() * m.stride
+            for k in 0..m.stride { up.words.push(m.words[base + k]) }
+        }
+    }
+    for i in m.dirty { m.marked[i.to_u64()] = false }
+    m.dirty.clear()
+}
+
+/// Rows of an object-to-world matrix as words.
+priv fn row_words(m: Mat4) -> [u32; 12] {
+    let a = m.m
+    [
+        a[0].to_bits(), a[4].to_bits(), a[8].to_bits(), a[12].to_bits(),
+        a[1].to_bits(), a[5].to_bits(), a[9].to_bits(), a[13].to_bits(),
+        a[2].to_bits(), a[6].to_bits(), a[10].to_bits(), a[14].to_bits(),
+    ]
+}
+
+priv struct LightRecord {
+    light: Light
+    generation: u32
+    alive: bool
+    shadow_first: u32
+    shadow_faces: u32
+    // Bit per face whose map is out of date.
+    stale: u32
+}
+
+const NO_SHADOW: u32 = 0xFFFF_FFFF
+
+/// The std430 `Light` struct as floats. A negative source radius marks a free slot.
+priv fn pack_light(r: LightRecord) -> [u32; 16] {
+    let l = r.light
+    let dir = ZERO3
+    let cos_outer: f32 = -2.0
+    let scale: f32 = 0.0
+    let offset: f32 = 1.0
+    if l.shape is .Spot { direction, inner, outer } {
+        dir = direction.normalize()
+        cos_outer = radians(outer).cos()
+        scale = 1.0 / (radians(inner).cos() - cos_outer).max(1.0e-3)
+        offset = -cos_outer * scale
+    }
+    let c = l.color.scale(l.intensity)
+    let radius = if r.alive { l.radius.max(0.0) } else { -1.0 }
+    let layer: f32 = if r.shadow_first == NO_SHADOW { -1.0 } else { r.shadow_first.to_f32() }
+    let point: f32 = if cos_outer < -1.5 { 1.0 } else { 0.0 }
+    [
+        l.position.x.to_bits(), l.position.y.to_bits(), l.position.z.to_bits(), l.range.to_bits(),
+        c.x.to_bits(), c.y.to_bits(), c.z.to_bits(), radius.to_bits(),
+        dir.x.to_bits(), dir.y.to_bits(), dir.z.to_bits(), cos_outer.to_bits(),
+        scale.to_bits(), offset.to_bits(), layer.to_bits(), point.to_bits(),
+    ]
+}

@@ -1,0 +1,142 @@
+namespace crimson
+
+/// Immediate-mode 2D: queued during a frame, drawn over the finished image, then forgotten.
+/// Coordinates are output pixels from the top left. Colors are RGBA in 0..1.
+pub struct Overlay {
+    priv quads: Vec<u32>
+    priv lines: Vec<u32>
+}
+
+pub fn Overlay.new() -> Overlay { Overlay { quads: [], lines: [] } }
+
+/// Pack a color for the overlay and debug lines.
+pub fn rgba(r: f32, g: f32, b: f32, a: f32) -> u32 {
+    let q: [f32; 4] = [r, g, b, a]
+    let out: u32 = 0
+    for i in 0u32..4 { out |= (q[i.to_u64()].max(0.0).min(1.0) * 255.0 + 0.5).to_u32() << (i * 8) }
+    out
+}
+
+pub const WHITE: u32 = 0xFFFF_FFFF
+
+priv fn Overlay.quad(mut o: Overlay, x: f32, y: f32, w: f32, h: f32, uv: [f32; 4], color: u32, kind: u32) {
+    let v: [f32; 4] = [x, y, w, h]
+    for k in v { o.quads.push(k.to_bits()) }
+    for k in uv { o.quads.push(k.to_bits()) }
+    o.quads.push(color)
+    o.quads.push(kind)
+    o.quads.push(0)
+    o.quads.push(0)
+}
+
+pub fn Overlay.rect(mut o: Overlay, x: f32, y: f32, w: f32, h: f32, color: u32) {
+    o.quad(x, y, w, h, [0.0, 0.0, 1.0, 1.0], color, 0)
+}
+
+/// A textured rectangle, tinted by `color`. The texture must be `TextureKind.Color`.
+pub fn Overlay.sprite(mut o: Overlay, x: f32, y: f32, w: f32, h: f32, texture: TextureId, color: u32) {
+    o.quad(x, y, w, h, [0.0, 0.0, 1.0, 1.0], color, texture.bits)
+}
+
+/// Monospaced text; one character advances `6 * scale` pixels, one line `9 * scale`.
+pub fn Overlay.text(mut o: Overlay, x: f32, y: f32, scale: f32, color: u32, text: str) {
+    let cx = x
+    let cy = y
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '\n' {
+            cx = x
+            cy += 9.0 * scale
+            continue
+        }
+        if c > ' ' && c < 127 {
+            let g = (c - 32).to_f32()
+            let col = g % 16.0
+            let row = (g / 16.0).floor()
+            o.quad(cx, cy, 5.0 * scale, 7.0 * scale, [col / 16.0, row / 6.0, (col + 5.0 / 6.0) / 16.0, (row + 7.0 / 8.0) / 6.0], color, 1)
+        }
+        cx += 6.0 * scale
+    }
+}
+
+/// World-space debug line.
+pub fn Overlay.line(mut o: Overlay, a: Vec3, b: Vec3, color: u32) {
+    let ends: [Vec3; 2] = [a, b]
+    for p in ends {
+        o.lines.push(p.x.to_bits())
+        o.lines.push(p.y.to_bits())
+        o.lines.push(p.z.to_bits())
+        o.lines.push(color)
+    }
+}
+
+/// Wireframe box spanning `lo`..`hi`, transformed by `xf`.
+pub fn Overlay.wire_box(mut o: Overlay, xf: Mat4, lo: Vec3, hi: Vec3, color: u32) {
+    let corner: [Vec3; 8] = [ZERO3; 8]
+    for i in 0..8 {
+        corner[i] = xf.point(vec3(if i % 2 == 0 { lo.x } else { hi.x }, if i / 2 % 2 == 0 { lo.y } else { hi.y }, if i / 4 == 0 { lo.z } else { hi.z }))
+    }
+    for i in 0..8 {
+        if i % 2 == 0 { o.line(corner[i], corner[i + 1], color) }
+        if i / 2 % 2 == 0 { o.line(corner[i], corner[i + 2], color) }
+        if i / 4 == 0 { o.line(corner[i], corner[i + 4], color) }
+    }
+}
+
+pub fn Overlay.wire_sphere(mut o: Overlay, s: Sphere, color: u32) {
+    let steps: u64 = 32
+    for i in 0..steps {
+        let (s0, c0) = (i.to_f32() / steps.to_f32() * std.f32.TAU).sin_cos()
+        let (s1, c1) = ((i + 1).to_f32() / steps.to_f32() * std.f32.TAU).sin_cos()
+        let r = s.radius
+        o.line(s.center.add(vec3(c0 * r, s0 * r, 0.0)), s.center.add(vec3(c1 * r, s1 * r, 0.0)), color)
+        o.line(s.center.add(vec3(c0 * r, 0.0, s0 * r)), s.center.add(vec3(c1 * r, 0.0, s1 * r)), color)
+        o.line(s.center.add(vec3(0.0, c0 * r, s0 * r)), s.center.add(vec3(0.0, c1 * r, s1 * r)), color)
+    }
+}
+
+pub fn Overlay.axes(mut o: Overlay, xf: Mat4, size: f32) {
+    let p = xf.position()
+    o.line(p, xf.point(vec3(size, 0.0, 0.0)), rgba(1.0, 0.2, 0.2, 1.0))
+    o.line(p, xf.point(vec3(0.0, size, 0.0)), rgba(0.2, 1.0, 0.2, 1.0))
+    o.line(p, xf.point(vec3(0.0, 0.0, size)), rgba(0.3, 0.4, 1.0, 1.0))
+}
+
+// The classic 5x7 ASCII font, space to tilde: five column bytes per glyph, low bit on top.
+const FONT_5X7: str = "0000000000 00005F0000 0007000700 147F147F14 242A7F2A12 2313086462 3649562050 0008070300 001C224100 0041221C00 2A1C7F1C2A 08083E0808 0080703000 0808080808 0000606000 2010080402 3E5149453E 00427F4000 7249494946 2141494D33 1814127F10 2745454539 3C4A494931 4121110907 3649494936 464949291E 0000140000 0040340000 0008142241 1414141414 0041221408 0201590906 3E415D594E 7C1211127C 7F49494936 3E41414122 7F4141413E 7F49494941 7F09090901 3E41415173 7F0808087F 00417F4100 2040413F01 7F08142241 7F40404040 7F021C027F 7F0408107F 3E4141413E 7F09090906 3E4151215E 7F09192946 2649494932 03017F0103 3F4040403F 1F2040201F 3F4038403F 6314081463 0304780403 6159494D43 007F414141 0204081020 004141417F 0402010204 4040404040 0003070800 2054547840 7F28444438 3844444428 384444287F 3854545418 00087E0902 18A4A49C78 7F08040478 00447D4000 2040403D00 7F10284400 00417F4000 7C04780478 7C08040478 3844444438 FC18242418 18242418FC 7C08040408 4854545424 04043F4424 3C4040207C 1C2040201C 3C4030403C 4428102844 4C9090907C 4464544C44 0008364100 0000770000 0041360800 0201020402"
+
+priv fn hex_digit(c: u8) -> u8 { if c <= '9' { c - '0' } else { c - 'A' + 10 } }
+
+/// A 96x48 coverage atlas: 16 glyphs per row in 6x8 cells.
+priv fn font_atlas() -> Vec<u8> {
+    let out: Vec<u8> = [0 for _ in 0u64..96 * 48]
+    let src: [u8] = FONT_5X7
+    for g in 0..95 {
+        for col in 0..5 {
+            let at = g * 11 + col * 2
+            let bits = hex_digit(src[at]) * 16 + hex_digit(src[at + 1])
+            for row in 0..8 {
+                if (bits >> row.to_u8()) & 1 == 1 {
+                    out[(g / 16 * 8 + row) * 96 + g % 16 * 6 + col] = 255
+                }
+            }
+        }
+    }
+    out
+}
+
+test "the font atlas draws a recognizable glyph" {
+    assert FONT_5X7.len() == 95 * 11 - 1
+    let atlas = font_atlas()
+    // 'T' is 0x34 past space: row 3, column 4. Its bar fills the top, its stem the middle.
+    let x: u64 = 4 * 6
+    let y: u64 = 3 * 8
+    for i in 0..5 { assert atlas[y * 96 + x + i] == 255 }
+    assert atlas[(y + 5) * 96 + x + 2] == 255
+    assert atlas[(y + 5) * 96 + x] == 0
+}
+
+test "colors pack little-endian and clamp" {
+    assert rgba(1.0, 0.0, 0.0, 1.0) == 0xFF00_00FF
+    assert rgba(2.0, -1.0, 0.5, 0.0) == 0x0080_00FF
+}

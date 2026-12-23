@@ -1,0 +1,428 @@
+namespace crimson.demo
+
+/// A built scene: where the camera stands and what moves.
+pub struct Scene {
+    pub camera: crimson.Camera
+    movers: Vec<Mover> = []
+    banners: Vec<(crimson.EntityId, f32)> = []
+    flames: Vec<(crimson.LightId, crimson.Light)> = []
+    actors: Vec<Performer> = []
+    prefab: Option<crimson.Prefab> = .None
+}
+
+/// An animated glTF actor and where it stands.
+pub struct Performer {
+    actor: crimson.Actor
+    place: crimson.Mat4
+    phase: f32
+}
+
+/// Something that spins and bobs around its rest position.
+@derive(Copy)
+pub struct Mover {
+    entity: crimson.EntityId
+    position: crimson.Vec3
+    scale: f32 = 1.0
+    spin: f32 = 0.0
+    bob: f32 = 0.0
+    phase: f32 = 0.0
+}
+
+const BANNER_JOINTS: u32 = 8
+const BANNER_HEIGHT: f32 = 3.4
+
+/// Pose everything that moves for time `t` in seconds.
+pub fn Scene.animate(s: Scene, mut r: crimson.Renderer, t: f32) {
+    for m in s.movers {
+        let p = m.position.add(crimson.vec3(0.0, (t * 1.3 + m.phase).sin() * m.bob, 0.0))
+        r.set_transform(m.entity, crimson.Mat4.trs(p, crimson.Quat.axis_angle(crimson.UP, t * m.spin + m.phase), crimson.Vec3.splat(m.scale)))
+    }
+    if s.prefab is .Some(prefab) {
+        for a in s.actors {
+            let pose = prefab.asset.rest_pose()
+            if prefab.asset.clips.len() > 0 { prefab.asset.clips[0].sample(t + a.phase, mut pose) }
+            r.pose_actor(a.actor, prefab, a.place, pose)
+        }
+    }
+    for (e, phase) in s.banners { r.set_joints(e, sway(BANNER_JOINTS, BANNER_HEIGHT, t, phase)) }
+    for k in 0..s.flames.len() {
+        let (id, light) = s.flames[k]
+        let f = k.to_f32() * 7.3
+        let flicker = 1.0 + 0.16 * (t * 11.0 + f).sin() * (t * 7.3 + f * 2.0).sin() + 0.07 * (t * 23.0 + f).sin()
+        r.set_light(id, crimson.Light { intensity: light.intensity * flicker, ..light })
+    }
+}
+
+/// The sun's direction at `hour`, on a path that favors long shadows.
+pub fn sun_at(hour: f32) -> crimson.Vec3 {
+    let a = (hour - 6.0) / 12.0 * std.f32.PI
+    crimson.vec3(a.cos() * -1.0, a.sin() * 0.9, 0.42).normalize()
+}
+
+/// Point the sun, or once it has set, a moon a few thousand times dimmer.
+pub fn set_time(mut r: crimson.Renderer, hour: f32) {
+    let sun = sun_at(hour)
+    let night = sun.y < -0.12
+    r.environment.sun = if night { crimson.vec3(-0.5, 0.42, 0.62) } else { sun }
+    r.environment.sun_illuminance = if night { 0.1 } else { 20.0 }
+    r.environment.sun_tint = if night { crimson.vec3(0.62, 0.78, 1.0) } else { crimson.vec3(1.0, 1.0, 1.0) }
+}
+
+pub fn build(o: Options, mut r: crimson.Renderer) -> Scene needs { crimson.Gl, std.sys.Fs } fails { image.Error, crimson.GltfError, std.sys.IoError } {
+    set_time(mut r, o.hour)
+    match o.scene {
+        "materials" => materials(o, mut r)?,
+        "gltf" => gltf(o, mut r)?,
+        "crowd" => crowd(o, mut r)?,
+        "grid" => grid(o, mut r),
+        "sparks" => sparks(o, mut r)?,
+        _ => temple(o, mut r)?,
+    }
+}
+
+priv fn at(x: f32, y: f32, z: f32) -> crimson.Mat4 { crimson.Mat4.translation(crimson.vec3(x, y, z)) }
+
+priv fn turned(p: crimson.Vec3, yaw: f32, s: f32) -> crimson.Mat4 {
+    crimson.Mat4.trs(p, crimson.Quat.axis_angle(crimson.UP, yaw), crimson.Vec3.splat(s))
+}
+
+priv fn look(eye: crimson.Vec3, target: crimson.Vec3, degrees: f32) -> crimson.Camera {
+    crimson.Camera.look_at(eye, target, crimson.radians(degrees))
+}
+
+/// Rows sweeping roughness across metals, plastic, lacquer and glass.
+pub fn materials(o: Options, mut r: crimson.Renderer) -> Scene needs { crimson.Gl } fails { image.Error } {
+    let ball = r.add_mesh(crimson.sphere(0.5, 96))
+    let floor = r.add_mesh(crimson.plane(80.0, 80.0, 8, 0.25))
+    let slab = r.add_material(add_surface(mut r, slabs(), 1.0)?)
+    let _ = r.spawn(floor, slab, crimson.IDENTITY)
+    for row in 0u32..5 {
+        for i in 0u32..9 {
+            let k = i.to_f32() / 8.0
+            let x = (k - 0.5) * 10.4
+            let rough = 0.02 + k * 0.96
+            let m = match row {
+                0 => crimson.Material { color: crimson.vec3(1.0, 0.78, 0.34), metallic: 1.0, roughness: rough },
+                1 => crimson.Material { color: crimson.vec3(0.95, 0.93, 0.9), metallic: 1.0, roughness: rough },
+                2 => crimson.Material { color: crimson.vec3(0.6, 0.03, 0.025), roughness: rough },
+                3 => crimson.Material { color: crimson.vec3(0.02, 0.09, 0.3), metallic: 0.6, roughness: 0.45, model: .Clearcoat(k) },
+                _ => crimson.Material { color: crimson.vec3(0.35 + k * 0.6, 0.85, 1.0 - k * 0.5), alpha: 0.12 + k * 0.5, roughness: 0.03, blend: .Transparent },
+            }
+            let id = r.add_material(m)
+            let _ = r.spawn(ball, id, at(x, 0.5, 1.6 - row.to_f32() * 1.35))
+        }
+    }
+    let cam = if o.view == 1 {
+        look(crimson.vec3(-3.2, 1.0, 3.9), crimson.vec3(-2.2, 0.45, 0.0), 38.0)
+    } else {
+        look(crimson.vec3(0.0, 4.2, 8.6), crimson.vec3(0.0, 0.1, -0.9), 46.0)
+    }
+    Scene { camera: cam }
+}
+
+/// Flames, embers and smoke over a bowl of coals.
+fn fire(mut r: crimson.Renderer, at: crimson.Vec3) needs { crimson.Gl } {
+    let _ = r.add_emitter(crimson.Emitter {
+        position: at, radius: 0.24, spread: 0.25, rate: 90.0, lifetime: crimson.vec2(0.35, 0.8), speed: crimson.vec2(0.5, 1.0),
+        acceleration: crimson.vec3(0.0, 1.2, 0.0), turbulence: 1.4, size: crimson.vec2(0.15, 0.03), stretch: 0.09,
+        color: crimson.vec3(11.0, 3.4, 0.6), color_end: crimson.vec3(6.0, 0.7, 0.05), alpha: crimson.vec2(0.55, 0.0), glow: true, softness: 0.08,
+    }, 0)
+    let _ = r.add_emitter(crimson.Emitter {
+        position: at, radius: 0.25, spread: 0.5, rate: 14.0, lifetime: crimson.vec2(1.0, 2.8), speed: crimson.vec2(0.6, 1.8),
+        acceleration: crimson.vec3(0.15, 0.5, 0.0), drag: 0.5, turbulence: 5.0, size: crimson.vec2(0.007, 0.004), stretch: 0.02,
+        color: crimson.vec3(120.0, 38.0, 7.0), color_end: crimson.vec3(60.0, 8.0, 0.8), alpha: crimson.vec2(1.0, 0.2), glow: true, softness: 0.02,
+    }, 0)
+    let _ = r.add_emitter(crimson.Emitter {
+        position: at.add(crimson.vec3(0.0, 0.6, 0.0)), radius: 0.12, spread: 0.25, rate: 9.0, lifetime: crimson.vec2(2.5, 4.5), speed: crimson.vec2(0.5, 0.9),
+        acceleration: crimson.vec3(0.12, 0.05, 0.0), drag: 0.25, turbulence: 0.5, size: crimson.vec2(0.12, 0.75),
+        color: crimson.vec3(0.35, 0.33, 0.32), color_end: crimson.vec3(0.5, 0.49, 0.48), alpha: crimson.vec2(0.22, 0.0), softness: 0.4,
+    }, 0)
+}
+
+/// Three fountains of sparks over a wet floor, `--count` particles in all.
+pub fn sparks(o: Options, mut r: crimson.Renderer) -> Scene needs { crimson.Gl } fails { image.Error } {
+    let slab = r.add_material(add_surface(mut r, slabs(), 1.0)?)
+    let iron = r.add_material(add_surface(mut r, rusty_iron(), 1.0)?)
+    let _ = r.spawn(r.add_mesh(crimson.plane(40.0, 40.0, 4, 0.25)), slab, crimson.IDENTITY)
+    let ball = r.add_mesh(crimson.sphere(0.8, 48))
+    for i in 0u32..3 {
+        let x = i.to_f32() * 3.4 - 3.4
+        let _ = r.spawn(ball, iron, crimson.Mat4.translation(crimson.vec3(x, 0.8, 0.0)))
+        let color = if i == 0 { crimson.vec3(70.0, 24.0, 5.0) } else if i == 1 { crimson.vec3(14.0, 34.0, 70.0) } else { crimson.vec3(60.0, 12.0, 30.0) }
+        let share = std.num.max(o.count / 3, 100)
+        let _ = r.add_emitter(crimson.Emitter {
+            position: crimson.vec3(x, 3.6, 0.0), radius: 0.08, spread: 0.7, rate: share.to_f32() / 2.5, lifetime: crimson.vec2(2.0, 3.0),
+            speed: crimson.vec2(1.0, 3.2), acceleration: crimson.vec3(0.0, -9.8, 0.0), drag: 0.1, bounce: 0.45,
+            size: crimson.vec2(0.008, 0.004), stretch: 0.02, color, color_end: color.scale(0.2), alpha: crimson.vec2(1.0, 0.3), glow: true, softness: 0.01,
+        }, 0)
+        let _ = r.add_light(crimson.Light { position: crimson.vec3(x, 3.2, 0.3), color: color.scale(1.0 / 70.0), intensity: 40.0, range: 9.0, radius: 0.2, shadows: true })
+    }
+    Scene { camera: crimson.Camera.look_at(crimson.vec3(0.0, 2.3, 7.5), crimson.vec3(0.0, 1.7, 0.0), 0.85) }
+}
+
+/// A ruined temple at golden hour: columns, braziers, banners, cypresses and boulders.
+pub fn temple(o: Options, mut r: crimson.Renderer) -> Scene needs { crimson.Gl } fails { image.Error } {
+    let slab = r.add_material(add_surface(mut r, slabs(), 1.0)?)
+    let stone = add_surface(mut r, limestone(), 1.0)?
+    let lime = r.add_material(stone)
+    let iron = r.add_material(add_surface(mut r, rusty_iron(), 1.0)?)
+    let veined = r.add_material(add_surface(mut r, marble(), 1.0)?)
+    let gold = r.add_material(add_surface(mut r, hammered(), 3.0)?)
+    let ground = r.add_material(add_surface(mut r, soil(), 1.0)?)
+    let rock = r.add_material(crimson.Material { color: crimson.vec3(0.75, 0.72, 0.7), uv_scale: crimson.vec2(2.0, 1.0), ..stone })
+    let leaves = r.add_material(crimson.Material {
+        color: crimson.vec3(0.8, 0.9, 0.7), roughness: 0.62,
+        color_map: r.add_texture(leaf_card(), .Color)?,
+        blend: .Masked(0.4), model: .Foliage(0.7),
+    })
+    let bark = r.add_material(crimson.Material { color: crimson.vec3(0.14, 0.09, 0.06), roughness: 0.95 })
+    let cloth = r.add_material(crimson.Material { color: crimson.vec3(0.42, 0.018, 0.022), roughness: 0.78, double_sided: true, model: .Foliage(0.45) })
+    let ember = r.add_material(crimson.Material { color: crimson.vec3(0.05, 0.02, 0.01), emissive: crimson.vec3(60.0, 17.0, 3.2), roughness: 1.0 })
+    let glass = r.add_material(crimson.Material { color: crimson.vec3(0.55, 0.9, 0.95), alpha: 0.18, roughness: 0.02, blend: .Transparent })
+    let scene = Scene { camera: temple_camera(o.view) }
+
+    // Floor, steps and terrain.
+    let floor = r.add_mesh(crimson.plane(14.0, 40.0, 4, 0.25))
+    let _ = r.spawn(floor, slab, at(0.0, 0.0, -6.0))
+    for i in 0u32..3 {
+        let k = i.to_f32()
+        let step = r.add_mesh(crimson.cuboid(crimson.vec3(14.8 + k * 1.2, 0.3, 40.8 + k * 1.2), 0.25))
+        let _ = r.spawn(step, lime, at(0.0, -0.152 - k * 0.3, -6.0))
+    }
+    let hills = r.add_mesh(crimson.heightfield(500.0, 500.0, 256, 0.16, ground_height))
+    let _ = r.spawn(hills, ground, crimson.IDENTITY)
+
+    // Colonnades with architraves and cross beams, so the sun falls in as shafts.
+    let base = r.add_mesh(crimson.cuboid(crimson.vec3(1.5, 0.35, 1.5), 0.4))
+    let ring = r.add_mesh(crimson.torus(0.58, 0.12, 48, 16))
+    let column = r.add_mesh(shaft(0.56, 5.0))
+    let cap = r.add_mesh(crimson.cylinder(0.5, 0.78, 0.35, 48))
+    let plate = r.add_mesh(crimson.cuboid(crimson.vec3(1.6, 0.25, 1.6), 0.4))
+    let beam = r.add_mesh(crimson.cuboid(crimson.vec3(1.2, 0.8, 4.0), 0.35))
+    let cross = r.add_mesh(crimson.cuboid(crimson.vec3(11.4, 0.55, 0.7), 0.35))
+    for i in 0u32..9 {
+        let z = 10.0 - i.to_f32() * 4.0
+        for side in [-1.0f32, 1.0] {
+            let x = side * 5.0
+            let _ = r.spawn(base, lime, at(x, 0.175, z))
+            let _ = r.spawn(ring, lime, at(x, 0.44, z))
+            // One column has fallen.
+            if side > 0.0 && i == 3 {
+                let _ = r.spawn(column, lime, crimson.Mat4.trs(crimson.vec3(8.4, -0.35, z + 2.6), crimson.Quat.axis_angle(crimson.vec3(0.25, 0.1, 1.0).normalize(), 1.45), crimson.Vec3.splat(1.0)))
+                continue
+            }
+            let _ = r.spawn(column, lime, turned(crimson.vec3(x, 0.45, z), i.to_f32(), 1.0))
+            let _ = r.spawn(cap, lime, at(x, 5.6, z))
+            let _ = r.spawn(plate, lime, at(x, 5.9, z))
+            if i < 8 && !(side > 0.0 && (i == 2 || i == 3)) { let _ = r.spawn(beam, lime, at(x, 6.42, z - 2.0)) }
+        }
+        if i != 3 && i != 6 { let _ = r.spawn(cross, lime, at(0.0, 7.1, z)) }
+    }
+    let wall = r.add_mesh(crimson.cuboid(crimson.vec3(13.0, 7.4, 0.9), 0.35))
+    let _ = r.spawn(wall, lime, at(0.0, 3.7, -25.0))
+
+    // The altar: a golden ring around a marble sphere, with glass orbs in orbit.
+    let dais = r.add_mesh(crimson.cylinder(2.7, 2.6, 0.3, 96))
+    let _ = r.spawn(dais, veined, at(0.0, 0.15, -14.0))
+    let dais2 = r.add_mesh(crimson.cylinder(1.9, 1.8, 0.3, 96))
+    let _ = r.spawn(dais2, veined, at(0.0, 0.45, -14.0))
+    let plinth = r.add_mesh(crimson.cuboid(crimson.vec3(1.1, 1.0, 1.1), 0.5))
+    let _ = r.spawn(plinth, veined, at(0.0, 1.1, -14.0))
+    let orb = r.add_mesh(crimson.sphere(0.72, 96))
+    scene.movers.push(Mover { entity: r.spawn(orb, veined, at(0.0, 2.7, -14.0)), position: crimson.vec3(0.0, 2.75, -14.0), spin: 0.4, bob: 0.08 })
+    let halo = crimson.torus(1.35, 0.13, 128, 32)
+    let upright = crimson.MeshData.empty()
+    upright.append(halo, crimson.Mat4.trs(crimson.ZERO3, crimson.Quat.axis_angle(crimson.vec3(1.0, 0.0, 0.0), 1.25), crimson.Vec3.splat(1.0)))
+    let halo_id = r.add_mesh(upright)
+    scene.movers.push(Mover { entity: r.spawn(halo_id, gold, crimson.IDENTITY), position: crimson.vec3(0.0, 2.75, -14.0), spin: -0.7, bob: 0.08 })
+    let bead = r.add_mesh(crimson.sphere(0.3, 48))
+    for i in 0u32..5 {
+        let (s, c) = (i.to_f32() * 1.2566).sin_cos()
+        let p = crimson.vec3(s * 2.2, 1.55, c * 2.2 - 14.0)
+        scene.movers.push(Mover { entity: r.spawn(bead, glass, crimson.IDENTITY), position: p, bob: 0.18, phase: i.to_f32() * 1.7 })
+    }
+
+    // Braziers: an iron bowl on a stem, glowing coals and a flickering shadowed light.
+    let stem = r.add_mesh(crimson.cylinder(0.16, 0.07, 1.2, 24))
+    let bowl = r.add_mesh(crimson.cylinder(0.14, 0.46, 0.34, 40))
+    let coals = r.add_mesh(boulder(5, 24))
+    for i in 0u32..3 {
+        for side in [-1.0f32, 1.0] {
+            let x = side * 3.0
+            let z = 4.0 - i.to_f32() * 8.0
+            let _ = r.spawn(stem, iron, at(x, 0.6, z))
+            let _ = r.spawn(bowl, iron, at(x, 1.33, z))
+            let _ = r.spawn(coals, ember, crimson.Mat4.trs(crimson.vec3(x, 1.5, z), crimson.Quat.axis_angle(crimson.UP, x + z), crimson.vec3(0.36, 0.2, 0.36)))
+            let light = crimson.Light {
+                position: crimson.vec3(x, 1.95, z), color: crimson.vec3(1.0, 0.42, 0.12),
+                intensity: 13.0, range: 11.0, radius: 0.16, shadows: i < 2,
+            }
+            scene.flames.push((r.add_light(light), light))
+            fire(mut r, crimson.vec3(x, 1.56, z))
+        }
+    }
+    // A cool spot light picks out the altar.
+    let _ = r.add_light(crimson.Light {
+        position: crimson.vec3(0.0, 6.6, -9.5), color: crimson.vec3(0.55, 0.75, 1.0), intensity: 60.0, range: 16.0, radius: 0.08,
+        shape: .Spot { direction: crimson.vec3(0.0, -0.75, -0.8), inner: 14.0, outer: 24.0 }, shadows: true,
+    })
+
+    // Banners between the columns.
+    let sheet = r.add_mesh(banner(1.7, BANNER_HEIGHT, BANNER_JOINTS))
+    let bar = r.add_mesh(crimson.cylinder(0.05, 0.05, 2.0, 16))
+    for i in 0u32..4 {
+        for side in [-1.0f32, 1.0] {
+            if side > 0.0 && i == 1 { continue }
+            let p = crimson.vec3(side * 4.7, 5.55, 8.0 - i.to_f32() * 8.0)
+            let turn = crimson.Quat.axis_angle(crimson.UP, side * -std.f32.HALF_PI)
+            let e = r.spawn_skinned(sheet, cloth, crimson.Mat4.trs(p, turn, crimson.Vec3.splat(1.0)), BANNER_JOINTS)
+            scene.banners.push((e, i.to_f32() * 1.9 + side))
+            let _ = r.spawn(bar, iron, crimson.Mat4.trs(p, crimson.Quat.axis_angle(crimson.vec3(1.0, 0.0, 0.0), std.f32.HALF_PI), crimson.Vec3.splat(1.0)))
+        }
+    }
+
+    // Vegetation and boulders on the slopes.
+    let dice = Dice { state: 77 }
+    let trees: Vec<crimson.MeshId> = []
+    for k in 0u32..3 { trees.push(r.add_mesh(cypress(6.5 + k.to_f32() * 1.2, 1.15, 420, 9 + k))) }
+    let trunk = r.add_mesh(crimson.cylinder(0.22, 0.08, 4.0, 12))
+    for i in 0u32..220 {
+        let (s, c) = (dice.roll() * std.f32.TAU).sin_cos()
+        let d = dice.between(14.0, 130.0)
+        let x = s * d
+        let z = c * d - 6.0
+        if x.abs() < 11.5 && z > -32.0 && z < 40.0 { continue }
+        let k = dice.between(0.8, 1.5)
+        let p = crimson.vec3(x, ground_height(x, z) - 0.1, z)
+        let _ = r.spawn(trees[(i % 3).to_u64()], leaves, turned(p, dice.roll() * 6.28, k))
+        let _ = r.spawn(trunk, bark, turned(p.add(crimson.vec3(0.0, 1.8 * k, 0.0)), 0.0, k))
+    }
+    let rocks: Vec<crimson.MeshId> = []
+    for k in 0u32..4 { rocks.push(r.add_mesh(boulder(100 + k, 48))) }
+    for i in 0u32..2600 {
+        let (s, c) = (dice.roll() * std.f32.TAU).sin_cos()
+        let d = 9.0 + dice.roll().pow(1.6) * 150.0
+        let x = s * d
+        let z = c * d - 6.0
+        if x.abs() < 9.0 && z > -29.0 && z < 17.0 { continue }
+        let size = 0.12 + dice.roll().pow(7.0) * 3.2
+        let turn = crimson.Quat.axis_angle(dice.direction(), dice.roll() * 6.28)
+        let _ = r.spawn(rocks[(i % 4).to_u64()], rock, crimson.Mat4.trs(crimson.vec3(x, ground_height(x, z) + size * 0.2, z), turn, crimson.vec3(size, size, size)))
+    }
+
+    r.environment.fog_density = 0.012
+    r.environment.fog_falloff = 0.12
+    r.environment.fog_color = crimson.vec3(1.0, 0.97, 0.92)
+    r.environment.fog_anisotropy = 0.7
+    r.environment.sun_radius = 0.5
+    scene
+}
+
+/// Hills that flatten towards the temple.
+priv fn ground_height(x: f32, z: f32) -> f32 {
+    let dx = (x.abs() - 9.5).max(0.0)
+    let dz = ((z + 6.0).abs() - 23.0).max(0.0)
+    let away = ((dx * dx + dz * dz).sqrt() / 60.0).min(1.0)
+    let rise = away * away * (3.0 - 2.0 * away)
+    let u = x / 256.0 + 0.5
+    let v = z / 256.0 + 0.5
+    (fbm(u, v, 6, 5, 400) - 0.32) * 34.0 * rise + (fbm(u, v, 40, 3, 401) - 0.5) * 1.1 * (0.35 + rise) - 1.15
+}
+
+priv fn temple_camera(view: u32) -> crimson.Camera {
+    match view {
+        1 => look(crimson.vec3(-1.6, 1.25, -8.4), crimson.vec3(0.35, 2.2, -14.0), 52.0),
+        2 => look(crimson.vec3(-24.0, 6.0, 17.0), crimson.vec3(0.0, 2.6, -5.0), 45.0),
+        3 => look(crimson.vec3(3.4, 0.55, 8.4), crimson.vec3(-1.2, 2.6, -8.0), 62.0),
+        4 => look(crimson.vec3(2.1, 1.55, 5.4), crimson.vec3(3.2, 1.5, 3.8), 50.0),
+        _ => look(crimson.vec3(-1.1, 1.75, 12.6), crimson.vec3(0.25, 2.7, -14.0), 58.0),
+    }
+}
+
+/// A stress test: many instances of many meshes and materials, a share of them moving.
+pub fn crowd(o: Options, mut r: crimson.Renderer) -> Scene needs { crimson.Gl } fails { image.Error } {
+    let scene = Scene { camera: look(crimson.vec3(0.0, 14.0, 42.0), crimson.vec3(0.0, 0.0, -30.0), 60.0) }
+    let slab = r.add_material(add_surface(mut r, slabs(), 1.0)?)
+    let side = (o.count.to_f32().sqrt()).ceil().to_u32()
+    let span = side.to_f32() * 1.7
+    let floor = r.add_mesh(crimson.plane(span + 40.0, span + 40.0, 16, 0.12))
+    let _ = r.spawn(floor, slab, at(0.0, 0.0, -span * 0.35))
+    let meshes: Vec<crimson.MeshId> = [
+        r.add_mesh(crimson.sphere(0.5, 64)), r.add_mesh(crimson.torus(0.4, 0.17, 64, 24)), r.add_mesh(boulder(3, 64)),
+        r.add_mesh(crimson.capsule(0.3, 0.6, 48)), r.add_mesh(crimson.cuboid(crimson.vec3(0.8, 0.8, 0.8), 1.0)), r.add_mesh(shaft(0.4, 1.6)),
+    ]
+    let dice = Dice { state: 11 }
+    let mats: Vec<crimson.MaterialId> = []
+    for _ in 0..64 {
+        let c = crimson.vec3(dice.between(0.05, 0.9), dice.between(0.05, 0.8), dice.between(0.05, 0.9))
+        mats.push(r.add_material(crimson.Material { color: c, roughness: dice.between(0.08, 0.9), metallic: if dice.roll() > 0.6 { 1.0 } else { 0.0 } }))
+    }
+    for i in 0..o.count {
+        let x = ((i % side).to_f32() - side.to_f32() * 0.5) * 1.7 + dice.between(-0.3, 0.3)
+        let z = 30.0 - (i / side).to_f32() * 1.7 + dice.between(-0.3, 0.3)
+        let k = dice.between(0.6, 1.3)
+        let e = r.spawn(meshes[(i % 6).to_u64()], mats[(dice.roll() * 63.9).to_u64()], turned(crimson.vec3(x, 0.55 * k, z), dice.roll() * 6.28, k))
+        if i % 100 == 0 {
+            scene.movers.push(Mover { entity: e, position: crimson.vec3(x, 1.1 * k, z), scale: k, spin: 1.5, bob: 0.5, phase: dice.roll() * 6.0 })
+        }
+    }
+    for i in 0u32..400 {
+        let c = crimson.vec3(dice.between(0.1, 1.0), dice.between(0.1, 1.0), dice.between(0.1, 1.0))
+        let _ = r.add_light(crimson.Light {
+            position: crimson.vec3(dice.between(-0.5, 0.5) * span, dice.between(1.0, 2.4), 28.0 - dice.roll() * span.min(150.0)),
+            color: c, intensity: 9.0, range: 7.0, shadows: i < 3,
+        })
+    }
+    scene
+}
+
+/// A plain benchmark that is easy to rebuild in another renderer: `--count` spheres of 4,096
+/// triangles in a square grid, plain materials, 8 lights without shadows.
+pub fn grid(o: Options, mut r: crimson.Renderer) -> Scene needs { crimson.Gl } {
+    let side = (o.count.to_f32().sqrt()).ceil().to_u32()
+    let span = side.to_f32() * 1.7
+    let slab = r.add_material(crimson.Material { color: crimson.vec3(0.5, 0.5, 0.5), roughness: 0.6 })
+    let floor = r.add_mesh(crimson.cuboid(crimson.vec3(span + 40.0, 0.5, span + 40.0), 1.0))
+    let _ = r.spawn(floor, slab, at(0.0, -0.25, -span * 0.35))
+    let ball = r.add_mesh(crimson.sphere(0.5, 64))
+    let mats: Vec<crimson.MaterialId> = []
+    for i in 0u32..192 {
+        let k = (i % 64).to_f32() / 63.0
+        mats.push(r.add_material(crimson.Material {
+            color: crimson.vec3(0.2 + 0.7 * k, 0.5, 0.9 - 0.7 * k), metallic: if i % 3 == 0 { 1.0 } else { 0.0 }, roughness: 0.1 + 0.8 * k,
+        }))
+    }
+    for i in 0..o.count {
+        let x = ((i % side).to_f32() - side.to_f32() * 0.5) * 1.7
+        let z = 30.0 - (i / side).to_f32() * 1.7
+        let _ = r.spawn(ball, mats[(i % 192).to_u64()], at(x, 0.5, z))
+    }
+    for i in 0u32..8 {
+        let _ = r.add_light(crimson.Light {
+            position: crimson.vec3(i.to_f32() * 6.0 - 21.0, 2.0, 20.0), color: crimson.vec3(1.0, 0.6, 0.3), intensity: 9.0, range: 7.0,
+        })
+    }
+    Scene { camera: look(crimson.vec3(0.0, 14.0, 42.0), crimson.vec3(0.0, 0.0, -30.0), 60.0) }
+}
+
+/// A model on a studio floor, scaled to a common size; animated ones form a small crowd.
+pub fn gltf(o: Options, mut r: crimson.Renderer) -> Scene needs { crimson.Gl, std.sys.Fs } fails { image.Error, crimson.GltfError, std.sys.IoError } {
+    let prefab = r.add_asset(crimson.Asset.load(o.model)?)?
+    let slab = r.add_material(add_surface(mut r, slabs(), 1.0)?)
+    let floor = r.add_mesh(crimson.plane(60.0, 60.0, 8, 0.25))
+    let _ = r.spawn(floor, slab, crimson.IDENTITY)
+    let (lo, hi) = prefab.asset.extent(prefab.asset.rest_pose())
+    let foot = crimson.vec3((lo.x + hi.x) * 0.5, lo.y, (lo.z + hi.z) * 0.5)
+    let k = 2.0 / (hi.y - lo.y).max(hi.x - lo.x).max(1.0e-3)
+    let animated = prefab.asset.clips.len() > 0
+    let scene = Scene { camera: look(crimson.vec3(-1.6, 1.7, 3.6), crimson.vec3(0.0, 1.05, 0.0), 44.0) }
+    let n: u32 = if animated { 9 } else { 1 }
+    for i in 0..n {
+        let x = ((i % 3).to_f32() - if animated { 1.0 } else { 0.0 }) * 1.5
+        let z = (i / 3).to_f32() * -1.7
+        let place = turned(crimson.vec3(x, 0.0, z), if animated { -0.5 } else { -0.35 }, k).mul(crimson.Mat4.translation(foot.neg()))
+        scene.actors.push(Performer { actor: r.spawn_actor(prefab, place), place, phase: i.to_f32() * 0.23 })
+    }
+    scene.prefab = .Some(prefab)
+    scene
+}

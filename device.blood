@@ -1,0 +1,504 @@
+namespace crimson
+
+/// Anything that can go wrong while talking to the GPU: what was being done, and the driver's words.
+pub struct GpuError {
+    pub stage: str
+    pub message: str
+}
+
+/// The few libc calls needed before Mesa loads its driver.
+pub extern service Native {
+    fn setenv(name: std.ffi.CStr, value: std.ffi.CStr, overwrite: i32) -> i32 = "setenv";
+    fn getenv(name: std.ffi.CStr) -> Option<std.ffi.CStr> = "getenv";
+}
+
+/// Everything a renderer needs from the outside. `provide { crimson.Gl, crimson.Egl, crimson.Native, crimson.X11 }`
+/// at the root of a program.
+pub bundle Gpu = { Gl, Egl, Native, X11 }
+
+/// Which adapter to render on when several are present (WSL and hybrid laptops).
+@derive(Copy, Eq)
+pub enum Adapter {
+    /// Prefer the discrete GPU, then whatever the platform offers.
+    Fastest
+    /// Leave the choice to the driver.
+    System
+    /// The CPU rasterizer (llvmpipe): slow, but identical output, for CI.
+    Software
+}
+
+/// An OpenGL 4.6 context, headless or attached to a window.
+pub struct Device {
+    priv display: u64
+    priv config: u64
+    priv context: u64
+    priv surface: u64
+    pub name: str
+    pub version: str
+    pub window: Option<Window>
+}
+
+const EGL_NONE: i32 = 0x3038
+const EGL_PLATFORM_SURFACELESS: u32 = 0x31DD
+const EGL_PLATFORM_X11: u32 = 0x31D5
+
+/// Pick a Mesa driver. Environment variables the user already set always win.
+priv fn choose_adapter(adapter: Adapter) needs { Native, std.sys.Fs } {
+    if adapter is .Software {
+        Native.setenv(c"LIBGL_ALWAYS_SOFTWARE", c"1", 0)
+        Native.setenv(c"GALLIUM_DRIVER", c"llvmpipe", 0)
+        return
+    }
+    // WSL exposes the GPU as /dev/dxg; Mesa reaches it through its Direct3D 12 driver.
+    if std.sys.Fs.exists("/dev/dxg") ?? false {
+        Native.setenv(c"GALLIUM_DRIVER", c"d3d12", 0)
+        if adapter is .Fastest && (std.sys.Fs.exists("/usr/lib/wsl/lib/libcuda.so.1") ?? false) {
+            Native.setenv(c"MESA_D3D12_DEFAULT_ADAPTER_NAME", c"NVIDIA", 0)
+        }
+    }
+    if adapter is .Fastest {
+        Native.setenv(c"DRI_PRIME", c"1", 0)
+        Native.setenv(c"__NV_PRIME_RENDER_OFFLOAD", c"1", 0)
+        Native.setenv(c"__GLX_VENDOR_LIBRARY_NAME", c"nvidia", 0)
+    }
+    ()
+}
+
+priv fn gl_text(name: u32) -> str needs { Gl } {
+    if Gl.get_string(name) is .Some(s) { s.to_str() ?? "" } else { "" }
+}
+
+priv fn open_context(display: u64, window_bit: i32, debug: bool) -> (u64, u64) needs { Egl } fails { GpuError } {
+    let major: [i32; 1] = [0]
+    let minor: [i32; 1] = [0]
+    if display == 0 || Egl.initialize(display, mut major, mut minor) == 0 {
+        fail GpuError { stage: "EGL initialize", message: "no usable EGL display" }
+    }
+    Egl.bind_api(0x30A2)
+    let attribs: [i32; 13] = [
+        0x3040, 0x0008, 0x3033, window_bit, 0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3025, 0, EGL_NONE,
+    ]
+    let configs: [u64; 1] = [0]
+    let count: [i32; 1] = [0]
+    if Egl.choose_config(display, attribs, mut configs, 1, mut count) == 0 || count[0] == 0 {
+        fail GpuError { stage: "EGL config", message: "no OpenGL config with 8-bit RGB" }
+    }
+    let context_attribs: [i32; 9] = [
+        0x3098, 4, 0x30FB, 6, 0x30FD, 1, 0x31B0, if debug { 1 } else { 0 }, EGL_NONE,
+    ]
+    let context = Egl.create_context(display, configs[0], 0, context_attribs)
+    if context == 0 {
+        fail GpuError { stage: "EGL context", message: "the driver has no OpenGL 4.6 core context" }
+    }
+    (configs[0], context)
+}
+
+/// State every pass relies on and none changes.
+priv fn set_baseline_state(debug: bool) needs { Gl } {
+    Gl.clip_control(GL_LOWER_LEFT, GL_ZERO_TO_ONE)
+    Gl.enable(GL_TEXTURE_CUBE_MAP_SEAMLESS)
+    Gl.front_face(GL_CCW)
+    Gl.cull_face(GL_BACK)
+    if debug {
+        Gl.enable(GL_DEBUG_OUTPUT)
+        Gl.enable(GL_DEBUG_OUTPUT_SYNCHRONOUS)
+        Gl.debug_control(GL_DONT_CARE, GL_DONT_CARE, GL_DEBUG_SEVERITY_NOTIFICATION, 0, .None, 0)
+        Gl.debug_control(GL_DONT_CARE, GL_DONT_CARE, GL_DEBUG_SEVERITY_LOW, 0, .None, 0)
+    }
+}
+
+/// A device with no window: tests, servers, thumbnail baking, offline capture.
+pub fn Device.headless(adapter: Adapter, debug: bool) -> Device needs { Gl, Egl, Native, std.sys.Fs } fails { GpuError } {
+    choose_adapter(adapter)
+    let display = Egl.get_platform_display(EGL_PLATFORM_SURFACELESS, 0, .None)
+    let (config, context) = open_context(display, 0x0001, debug)?
+    if Egl.make_current(display, 0, 0, context) == 0 {
+        fail GpuError { stage: "EGL make current", message: "surfaceless contexts are not supported" }
+    }
+    set_baseline_state(debug)
+    Device { display, config, context, surface: 0, name: gl_text(GL_RENDERER), version: gl_text(GL_VERSION), window: .None }
+}
+
+/// A device presenting into a new window.
+pub fn Device.windowed(title: str, width: u32, height: u32, vsync: bool, adapter: Adapter, debug: bool) -> Device needs { Gpu, std.sys.Fs } fails { GpuError } {
+    choose_adapter(adapter)
+    let x = X11.open_display(.None)
+    if x == 0 {
+        fail GpuError { stage: "X11 display", message: "cannot reach an X server; is DISPLAY set?" }
+    }
+    let display = Egl.get_platform_display(EGL_PLATFORM_X11, x, .None)
+    let (config, context) = open_context(display, 0x0004, debug)?
+    let window = open_window(x, title, width, height)?
+    let surface = Egl.create_window_surface(display, config, window.id, .None)
+    if surface == 0 || Egl.make_current(display, surface, surface, context) == 0 {
+        fail GpuError { stage: "EGL surface", message: "cannot present to the window" }
+    }
+    Egl.swap_interval(display, if vsync { 1 } else { 0 })
+    set_baseline_state(debug)
+    Device { display, config, context, surface, name: gl_text(GL_RENDERER), version: gl_text(GL_VERSION), window: .Some(window) }
+}
+
+/// Show the back buffer. A no-op without a window.
+pub fn Device.present(d: Device) needs { Egl } {
+    if d.surface != 0 { let _ = Egl.swap_buffers(d.display, d.surface) }
+}
+
+/// Collect window input since the last call. Does nothing without a window.
+pub fn Device.poll(mut d: Device, mut out: Vec<InputEvent>) needs { X11 } {
+    if d.window is .Some(w) {
+        let next = w
+        next.poll(mut out)
+        d.window = .Some(next)
+    }
+}
+
+/// Hand queued work to the GPU without waiting. `present` already does this for windows.
+pub fn Device.flush(_d: Device) needs { Gl } { Gl.flush() }
+
+/// Wait until the GPU has finished everything. For measurements and shutdown.
+pub fn Device.finish(_d: Device) needs { Gl } { Gl.finish() }
+
+pub fn Device.close(move d: Device) needs { Egl, X11 } {
+    Egl.make_current(d.display, 0, 0, 0)
+    if d.surface != 0 { Egl.destroy_surface(d.display, d.surface) }
+    Egl.destroy_context(d.display, d.context)
+    Egl.terminate(d.display)
+    if d.window is .Some(w) { w.close() }
+}
+
+/// Driver messages since the last call, newest last. Empty unless the device was opened with `debug`.
+pub fn Device.messages(_d: Device) -> Vec<str> needs { Gl } {
+    let out: Vec<str> = []
+    let one: [u32; 1] = [0]
+    let two: [u32; 1] = [0]
+    let three: [u32; 1] = [0]
+    let four: [u32; 1] = [0]
+    let len: [i32; 1] = [0]
+    let log: [u8; 2048] = [0; 2048]
+    while out.len() < 64 && Gl.get_debug_log(1, 2048, mut one, mut two, mut three, mut four, mut len, mut log) == 1 {
+        let n = std.num.max(len[0], 1).to_u64() - 1
+        out.push(std.text.from_utf8_lossy(log[0..n]))
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Buffers
+
+/// A GPU buffer that remembers its size.
+@derive(Copy)
+pub struct Buffer {
+    pub id: u32
+    pub size: u64
+}
+
+/// An uninitialized-to-zero buffer of `size` bytes.
+pub fn Buffer.new(size: u64) -> Buffer needs { Gl } {
+    let ids: [u32; 1] = [0]
+    Gl.create_buffers(1, mut ids)
+    let bytes = std.num.max(size, 16)
+    Gl.buffer_storage(ids[0], bytes.to_i64(), .None, GL_DYNAMIC_STORAGE_BIT)
+    Gl.buffer_clear(ids[0], GL_R32UI, 0, (bytes & ~3).to_i64(), GL_RED_INTEGER, GL_UNSIGNED_INT, .None)
+    Buffer { id: ids[0], size: bytes }
+}
+
+pub fn Buffer.free(b: Buffer) needs { Gl } {
+    let ids: [u32; 1] = [b.id]
+    Gl.delete_buffers(1, ids)
+}
+
+/// Make room for `need` bytes, keeping the contents. Returns true if the buffer moved, which means
+/// its bindings (VAOs) must be refreshed.
+pub fn Buffer.reserve(mut b: Buffer, need: u64) -> bool needs { Gl } {
+    if need <= b.size { return false }
+    let bigger = Buffer.new(std.num.max(b.size * 2, need))
+    Gl.buffer_copy(b.id, bigger.id, 0, 0, b.size.to_i64())
+    b.free()
+    b = bigger
+    true
+}
+
+pub fn Buffer.write_u32(b: Buffer, byte_offset: u64, data: [u32]) needs { Gl } {
+    if data.len() > 0 { Gl.buffer_sub_u32(b.id, byte_offset.to_i64(), (data.len() * 4).to_i64(), data) }
+}
+
+pub fn Buffer.write_f32(b: Buffer, byte_offset: u64, data: [f32]) needs { Gl } {
+    if data.len() > 0 { Gl.buffer_sub_f32(b.id, byte_offset.to_i64(), (data.len() * 4).to_i64(), data) }
+}
+
+/// Synchronous read-back; for tests and tools, not for the frame loop.
+pub fn Buffer.read_u32(b: Buffer, byte_offset: u64, count: u64) -> Vec<u32> needs { Gl } {
+    let out: Vec<u32> = [0 for _ in 0..count]
+    Gl.buffer_get_u32(b.id, byte_offset.to_i64(), (count * 4).to_i64(), mut out)
+    out
+}
+
+pub fn Buffer.bind_storage(b: Buffer, slot: u32) needs { Gl } {
+    Gl.bind_buffer_base(GL_SHADER_STORAGE_BUFFER, slot, b.id)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Textures
+
+@derive(Copy)
+pub struct Texture {
+    pub id: u32
+    pub format: u32
+    pub width: u32
+    pub height: u32
+    pub depth: u32
+    pub levels: u32
+}
+
+priv fn default_sampling(id: u32, levels: u32) needs { Gl } {
+    let min = if levels > 1 { GL_LINEAR_MIPMAP_LINEAR } else { GL_LINEAR }
+    Gl.texture_param_i(id, GL_TEXTURE_MIN_FILTER, min.to_i32())
+    Gl.texture_param_i(id, GL_TEXTURE_MAG_FILTER, GL_LINEAR.to_i32())
+    Gl.texture_param_i(id, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE.to_i32())
+    Gl.texture_param_i(id, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE.to_i32())
+    Gl.texture_param_i(id, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE.to_i32())
+}
+
+/// Linear-filtered, edge-clamped 2D texture.
+pub fn Texture.new_2d(format: u32, width: u32, height: u32, levels: u32) -> Texture needs { Gl } {
+    let ids: [u32; 1] = [0]
+    Gl.create_textures(GL_TEXTURE_2D, 1, mut ids)
+    Gl.texture_storage_2d(ids[0], levels.to_i32(), format, width.to_i32(), height.to_i32())
+    default_sampling(ids[0], levels)
+    Texture { id: ids[0], format, width, height, depth: 1, levels }
+}
+
+pub fn Texture.new_cube(format: u32, size: u32, levels: u32) -> Texture needs { Gl } {
+    let ids: [u32; 1] = [0]
+    Gl.create_textures(GL_TEXTURE_CUBE_MAP, 1, mut ids)
+    Gl.texture_storage_2d(ids[0], levels.to_i32(), format, size.to_i32(), size.to_i32())
+    default_sampling(ids[0], levels)
+    Texture { id: ids[0], format, width: size, height: size, depth: 6, levels }
+}
+
+/// A 2D array or 3D texture, by `target`.
+pub fn Texture.new_layers(target: u32, format: u32, width: u32, height: u32, depth: u32, levels: u32) -> Texture needs { Gl } {
+    let ids: [u32; 1] = [0]
+    Gl.create_textures(target, 1, mut ids)
+    Gl.texture_storage_3d(ids[0], levels.to_i32(), format, width.to_i32(), height.to_i32(), depth.to_i32())
+    default_sampling(ids[0], levels)
+    Texture { id: ids[0], format, width, height, depth, levels }
+}
+
+pub fn Texture.free(t: Texture) needs { Gl } {
+    let ids: [u32; 1] = [t.id]
+    Gl.delete_textures(1, ids)
+}
+
+pub fn Texture.nearest(t: Texture) needs { Gl } {
+    let min = if t.levels > 1 { GL_NEAREST_MIPMAP_NEAREST } else { GL_NEAREST }
+    Gl.texture_param_i(t.id, GL_TEXTURE_MIN_FILTER, min.to_i32())
+    Gl.texture_param_i(t.id, GL_TEXTURE_MAG_FILTER, GL_NEAREST.to_i32())
+}
+
+pub fn Texture.bind(t: Texture, unit: u32) needs { Gl } { Gl.bind_texture_unit(unit, t.id) }
+
+/// Bind mip `level` (all layers) as a storage image.
+pub fn Texture.bind_image(t: Texture, unit: u32, level: u32, access: u32) needs { Gl } {
+    Gl.bind_image(unit, t.id, level.to_i32(), 1, 0, access, t.format)
+}
+
+pub fn Texture.clear(t: Texture) needs { Gl } {
+    for level in 0..t.levels {
+        Gl.clear_tex_f32(t.id, level.to_i32(), GL_RGBA, GL_FLOAT, .None)
+    }
+}
+
+/// Mip count of a full chain for a `width` x `height` image.
+pub fn mip_count(width: u32, height: u32) -> u32 {
+    let size = std.num.max(width, height)
+    let n: u32 = 1
+    while size > 1 {
+        size /= 2
+        n += 1
+    }
+    n
+}
+
+// ---------------------------------------------------------------------------------------------
+// Framebuffers
+
+/// A render target set. `colors` are attached in order.
+pub fn make_framebuffer(colors: [Texture], depth: Option<Texture>) -> u32 needs { Gl } fails { GpuError } {
+    let ids: [u32; 1] = [0]
+    Gl.create_framebuffers(1, mut ids)
+    let targets: Vec<u32> = []
+    for i in 0..colors.len() {
+        let slot = GL_COLOR_ATTACHMENT0 + i.to_u32()
+        Gl.framebuffer_texture(ids[0], slot, colors[i].id, 0)
+        targets.push(slot)
+    }
+    Gl.framebuffer_draw_buffers(ids[0], targets.len().to_i32(), targets)
+    if depth is .Some(d) { Gl.framebuffer_texture(ids[0], GL_DEPTH_ATTACHMENT, d.id, 0) }
+    if Gl.framebuffer_status(ids[0], GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE {
+        fail GpuError { stage: "framebuffer", message: "incomplete framebuffer" }
+    }
+    ids[0]
+}
+
+pub fn free_framebuffer(id: u32) needs { Gl } {
+    let ids: [u32; 1] = [id]
+    Gl.delete_framebuffers(1, ids)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Programs
+
+priv fn compile_stage(kind: u32, label: str, source: str) -> u32 needs { Gl } fails { GpuError } {
+    let shader = Gl.create_shader(kind)
+    let bytes: [u8] = source
+    provide { std.mem.Arena } {
+        let text = std.ffi.CStr.from_bytes(bytes) ?? c""
+        let ptrs: [u64; 1] = [text.as_ptr()]
+        let lens: [i32; 1] = [bytes.len().to_i32()]
+        Gl.shader_source(shader, 1, ptrs, lens)
+    }
+    Gl.compile_shader(shader)
+    let ok: [i32; 1] = [0]
+    Gl.get_shader_iv(shader, GL_COMPILE_STATUS, mut ok)
+    if ok[0] == 0 {
+        let len: [i32; 1] = [0]
+        let log: Vec<u8> = [0 for _ in 0..16384]
+        Gl.get_shader_log(shader, 16384, mut len, mut log)
+        Gl.delete_shader(shader)
+        fail GpuError { stage: "compile $label", message: std.text.from_utf8_lossy(log.view_of()[0..len[0].to_u64()]) }
+    }
+    shader
+}
+
+priv fn link(label: str, shaders: [u32]) -> u32 needs { Gl } fails { GpuError } {
+    let program = Gl.create_program()
+    for s in shaders { Gl.attach_shader(program, s) }
+    Gl.link_program(program)
+    for s in shaders { Gl.delete_shader(s) }
+    let ok: [i32; 1] = [0]
+    Gl.get_program_iv(program, GL_LINK_STATUS, mut ok)
+    if ok[0] == 0 {
+        let len: [i32; 1] = [0]
+        let log: Vec<u8> = [0 for _ in 0..16384]
+        Gl.get_program_log(program, 16384, mut len, mut log)
+        Gl.delete_program(program)
+        fail GpuError { stage: "link $label", message: std.text.from_utf8_lossy(log.view_of()[0..len[0].to_u64()]) }
+    }
+    program
+}
+
+/// Compute program from the shared GLSL prelude plus `chunks`, in order.
+pub fn compute_program(label: str, chunks: [view str]) -> u32 needs { Gl } fails { GpuError } {
+    let source = GLSL_PRELUDE.clone()
+    for c in chunks { source.push(c) }
+    let shaders: [u32; 1] = [compile_stage(GL_COMPUTE_SHADER, label, source)?]
+    link(label, shaders)?
+}
+
+/// Vertex + fragment program. `defines` is inserted right after the prelude in both stages.
+pub fn raster_program(label: str, defines: str, vertex: [view str], fragment: [view str]) -> u32 needs { Gl } fails { GpuError } {
+    let vs = GLSL_PRELUDE.clone()
+    vs.push(defines)
+    for c in vertex { vs.push(c) }
+    let fs = GLSL_PRELUDE.clone()
+    fs.push(defines)
+    for c in fragment { fs.push(c) }
+    let a = compile_stage(GL_VERTEX_SHADER, "$label (vertex)", vs)?
+    let b = compile_stage(GL_FRAGMENT_SHADER, "$label (fragment)", fs)?
+    let shaders: [u32; 2] = [a, b]
+    link(label, shaders)?
+}
+
+/// Per-pass parameters: every shader sees `uniform vec4 pc[8]` at location 0.
+pub fn set_params(program: u32, values: [f32]) needs { Gl } {
+    Gl.program_uniform_4fv(program, 0, (values.len() / 4).to_i32(), values)
+}
+
+// ---------------------------------------------------------------------------------------------
+// GPU timing
+
+const TIMER_FRAMES: u64 = 4
+const TIMER_SLOTS: u64 = 32
+
+/// GPU time per named pass, read back a few frames late so it never stalls the pipeline. Uses
+/// elapsed-time queries: Mesa's Direct3D 12 driver gives every timestamp in a batch one value.
+pub struct GpuTimer {
+    priv queries: Vec<u32>
+    priv labels: Vec<Vec<str>>
+    priv frame: u64
+    priv running: bool
+    /// Smoothed milliseconds per pass, in submission order.
+    pub passes: Vec<PassTime>
+    pub enabled: bool
+}
+
+pub struct PassTime {
+    pub name: str
+    pub ms: f32
+}
+
+pub fn GpuTimer.new() -> GpuTimer needs { Gl } {
+    let queries: Vec<u32> = [0 for _ in 0..TIMER_FRAMES * TIMER_SLOTS]
+    Gl.create_queries(GL_TIME_ELAPSED, (TIMER_FRAMES * TIMER_SLOTS).to_i32(), mut queries)
+    let labels: Vec<Vec<str>> = []
+    for _ in 0..TIMER_FRAMES { labels.push([]) }
+    GpuTimer { queries, labels, frame: 0, running: false, passes: [], enabled: true }
+}
+
+/// Start a frame: collect the oldest results and reuse their queries.
+pub fn GpuTimer.begin_frame(mut t: GpuTimer) needs { Gl } {
+    t.end_frame()
+    t.frame += 1
+    let slot = t.frame % TIMER_FRAMES
+    let n = t.labels[slot].len()
+    if n > 0 {
+        let ready: [i32; 1] = [0]
+        Gl.get_query_iv(t.queries[slot * TIMER_SLOTS + n - 1], GL_QUERY_RESULT_AVAILABLE, mut ready)
+        if ready[0] != 0 {
+            for i in 0..n {
+                let ns: [u64; 1] = [0]
+                Gl.get_query_u64(t.queries[slot * TIMER_SLOTS + i], GL_QUERY_RESULT, mut ns)
+                t.record(i, t.labels[slot][i].clone(), (ns[0].to_f64() * 1.0e-6).to_f32())
+            }
+            t.passes.truncate(n)
+        }
+    }
+    t.labels[slot].clear()
+}
+
+/// Blend a measurement into pass `k`, starting over when the list of passes changed.
+priv fn GpuTimer.record(mut t: GpuTimer, k: u64, name: str, ms: f32) {
+    if k < t.passes.len() && t.passes[k].name == name {
+        t.passes[k].ms = t.passes[k].ms * 0.9 + ms * 0.1
+    } else {
+        t.passes.truncate(k)
+        t.passes.push(PassTime { name: name.clone(), ms })
+    }
+}
+
+/// Everything submitted from here until the next mark is charged to `name`.
+pub fn GpuTimer.mark(mut t: GpuTimer, name: str) needs { Gl } {
+    if !t.enabled { return }
+    t.end_frame()
+    let slot = t.frame % TIMER_FRAMES
+    let first = slot * TIMER_SLOTS
+    let at = first + t.labels[slot].len()
+    if at < first + TIMER_SLOTS && at < t.queries.len() {
+        Gl.begin_query(GL_TIME_ELAPSED, t.queries[at])
+        t.running = true
+        t.labels[slot].push(name.clone())
+    }
+}
+
+/// Close the pass being timed, if any.
+pub fn GpuTimer.end_frame(mut t: GpuTimer) needs { Gl } {
+    if t.running { Gl.end_query(GL_TIME_ELAPSED) }
+    t.running = false
+}
+
+pub fn GpuTimer.total_ms(t: GpuTimer) -> f32 {
+    let sum: f32 = 0.0
+    for p in t.passes { sum += p.ms }
+    sum
+}

@@ -1,0 +1,414 @@
+namespace crimson
+
+// Single-precision math for the renderer. Conventions: right-handed world, +Y up, cameras look
+// down -Z, matrices are column-major, clip space is reversed-Z with depth in [0, 1].
+
+@derive(Copy, Eq)
+pub struct Vec2 {
+    pub x: f32
+    pub y: f32
+}
+
+pub fn vec2(x: f32, y: f32) -> Vec2 { Vec2 { x, y } }
+
+@derive(Copy, Eq)
+pub struct Vec3 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+pub fn vec3(x: f32, y: f32, z: f32) -> Vec3 { Vec3 { x, y, z } }
+
+pub const ZERO3: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+pub const ONE3: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+pub const UP: Vec3 = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+
+pub fn Vec3.splat(v: f32) -> Vec3 { Vec3 { x: v, y: v, z: v } }
+pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+pub fn Vec3.mul(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z } }
+pub fn Vec3.scale(a: Vec3, s: f32) -> Vec3 { Vec3 { x: a.x * s, y: a.y * s, z: a.z * s } }
+pub fn Vec3.neg(a: Vec3) -> Vec3 { Vec3 { x: -a.x, y: -a.y, z: -a.z } }
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+
+pub fn Vec3.length(a: Vec3) -> f32 { a.dot(a).sqrt() }
+
+/// Unit vector along `a`, or zero for a degenerate input.
+pub fn Vec3.normalize(a: Vec3) -> Vec3 {
+    let len = a.length()
+    if len > 1.0e-20 { a.scale(1.0 / len) } else { ZERO3 }
+}
+
+pub fn Vec3.lerp(a: Vec3, b: Vec3, t: f32) -> Vec3 { a.add(b.sub(a).scale(t)) }
+pub fn Vec3.min(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x.min(b.x), y: a.y.min(b.y), z: a.z.min(b.z) } }
+pub fn Vec3.max(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x.max(b.x), y: a.y.max(b.y), z: a.z.max(b.z) } }
+
+/// Some unit vector perpendicular to unit `n`.
+pub fn Vec3.any_perpendicular(n: Vec3) -> Vec3 {
+    let helper = if n.y.abs() < 0.9 { UP } else { Vec3 { x: 1.0, y: 0.0, z: 0.0 } }
+    helper.cross(n).normalize()
+}
+
+/// Rotation quaternion (x, y, z, w).
+@derive(Copy, Eq)
+pub struct Quat {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub w: f32
+}
+
+pub const IDENTITY_QUAT: Quat = Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+
+pub fn Quat.axis_angle(axis: Vec3, radians: f32) -> Quat {
+    let a = axis.normalize()
+    let (s, c) = (radians * 0.5).sin_cos()
+    Quat { x: a.x * s, y: a.y * s, z: a.z * s, w: c }
+}
+
+/// `a` applied after `b`.
+pub fn Quat.mul(a: Quat, b: Quat) -> Quat {
+    Quat {
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+    }
+}
+
+/// The rotation whose matrix has these orthonormal columns.
+pub fn Quat.from_axes(x: Vec3, y: Vec3, z: Vec3) -> Quat {
+    let trace = x.x + y.y + z.z
+    let q = if trace > 0.0 {
+        Quat { x: y.z - z.y, y: z.x - x.z, z: x.y - y.x, w: 1.0 + trace }
+    } else if x.x > y.y && x.x > z.z {
+        Quat { x: 1.0 + x.x - y.y - z.z, y: x.y + y.x, z: x.z + z.x, w: y.z - z.y }
+    } else if y.y > z.z {
+        Quat { x: x.y + y.x, y: 1.0 + y.y - x.x - z.z, z: y.z + z.y, w: z.x - x.z }
+    } else {
+        Quat { x: z.x + x.z, y: y.z + z.y, z: 1.0 + z.z - x.x - y.y, w: x.y - y.x }
+    }
+    q.normalize()
+}
+
+pub fn Quat.normalize(q: Quat) -> Quat {
+    let len = (q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w).sqrt()
+    if len < 1.0e-20 { return IDENTITY_QUAT }
+    let s = 1.0 / len
+    Quat { x: q.x * s, y: q.y * s, z: q.z * s, w: q.w * s }
+}
+
+/// Shortest-arc spherical interpolation, falling back to a normalized lerp for close rotations.
+pub fn Quat.slerp(a: Quat, b0: Quat, t: f32) -> Quat {
+    let d0 = a.x * b0.x + a.y * b0.y + a.z * b0.z + a.w * b0.w
+    let sign: f32 = if d0 < 0.0 { -1.0 } else { 1.0 }
+    let d = d0 * sign
+    let wa: f32 = 1.0 - t
+    let wb: f32 = t * sign
+    if d < 0.9995 {
+        let theta = d.acos()
+        let inv = 1.0 / theta.sin()
+        wa = ((1.0 - t) * theta).sin() * inv
+        wb = (t * theta).sin() * inv * sign
+    }
+    Quat {
+        x: a.x * wa + b0.x * wb,
+        y: a.y * wa + b0.y * wb,
+        z: a.z * wa + b0.z * wb,
+        w: a.w * wa + b0.w * wb,
+    }.normalize()
+}
+
+pub fn Quat.rotate(q: Quat, v: Vec3) -> Vec3 {
+    let u = Vec3 { x: q.x, y: q.y, z: q.z }
+    let t = u.cross(v).scale(2.0)
+    v.add(t.scale(q.w)).add(u.cross(t))
+}
+
+/// Column-major 4x4 matrix: element (row r, column c) lives at `m[c * 4 + r]`.
+@derive(Copy)
+pub struct Mat4 {
+    pub m: [f32; 16]
+}
+
+pub const IDENTITY: Mat4 = Mat4 { m: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0] }
+
+pub fn Mat4.mul(a: Mat4, b: Mat4) -> Mat4 {
+    let out: [f32; 16] = [0.0; 16]
+    for c in 0..4 {
+        let b0 = b.m[c * 4]
+        let b1 = b.m[c * 4 + 1]
+        let b2 = b.m[c * 4 + 2]
+        let b3 = b.m[c * 4 + 3]
+        for r in 0..4 {
+            out[c * 4 + r] = a.m[r] * b0 + a.m[4 + r] * b1 + a.m[8 + r] * b2 + a.m[12 + r] * b3
+        }
+    }
+    Mat4 { m: out }
+}
+
+pub fn Mat4.translation(t: Vec3) -> Mat4 {
+    Mat4 { m: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, t.x, t.y, t.z, 1.0] }
+}
+
+/// Translate * rotate * scale: the usual node transform of a scene graph.
+pub fn Mat4.trs(t: Vec3, q: Quat, s: Vec3) -> Mat4 {
+    let x2 = q.x + q.x
+    let y2 = q.y + q.y
+    let z2 = q.z + q.z
+    let xx = q.x * x2
+    let xy = q.x * y2
+    let xz = q.x * z2
+    let yy = q.y * y2
+    let yz = q.y * z2
+    let zz = q.z * z2
+    let wx = q.w * x2
+    let wy = q.w * y2
+    let wz = q.w * z2
+    Mat4 {
+        m: [
+            (1.0 - (yy + zz)) * s.x, (xy + wz) * s.x, (xz - wy) * s.x, 0.0,
+            (xy - wz) * s.y, (1.0 - (xx + zz)) * s.y, (yz + wx) * s.y, 0.0,
+            (xz + wy) * s.z, (yz - wx) * s.z, (1.0 - (xx + yy)) * s.z, 0.0,
+            t.x, t.y, t.z, 1.0,
+        ],
+    }
+}
+
+/// World-to-view matrix for an eye at `eye` looking at `target`.
+pub fn Mat4.look_at(eye: Vec3, target: Vec3, up: Vec3) -> Mat4 {
+    let f = target.sub(eye).normalize()
+    let r0 = f.cross(up).normalize()
+    let r = if r0.dot(r0) < 0.5 { f.any_perpendicular() } else { r0 }
+    let u = r.cross(f)
+    Mat4 {
+        m: [
+            r.x, u.x, -f.x, 0.0,
+            r.y, u.y, -f.y, 0.0,
+            r.z, u.z, -f.z, 0.0,
+            -r.dot(eye), -u.dot(eye), f.dot(eye), 1.0,
+        ],
+    }
+}
+
+/// Reversed-Z perspective with an infinite far plane: depth 1 at `near`, 0 at infinity.
+pub fn Mat4.perspective(fov_y: f32, aspect: f32, near: f32) -> Mat4 {
+    let f = 1.0 / (fov_y * 0.5).tan()
+    Mat4 { m: [f / aspect, 0.0, 0.0, 0.0, 0.0, f, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, near, 0.0] }
+}
+
+/// Reversed-Z perspective with a finite far plane, used by local-light shadow views.
+pub fn Mat4.perspective_far(fov_y: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
+    let f = 1.0 / (fov_y * 0.5).tan()
+    let a = near / (far - near)
+    Mat4 { m: [f / aspect, 0.0, 0.0, 0.0, 0.0, f, 0.0, 0.0, 0.0, 0.0, a, -1.0, 0.0, 0.0, a * far, 0.0] }
+}
+
+/// Reversed-Z orthographic box: view z = -near maps to 1, z = -far maps to 0.
+pub fn Mat4.ortho(half_w: f32, half_h: f32, near: f32, far: f32) -> Mat4 {
+    let d = 1.0 / (far - near)
+    Mat4 { m: [1.0 / half_w, 0.0, 0.0, 0.0, 0.0, 1.0 / half_h, 0.0, 0.0, 0.0, 0.0, d, 0.0, 0.0, 0.0, far * d, 1.0] }
+}
+
+pub fn Mat4.point(a: Mat4, p: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.m[0] * p.x + a.m[4] * p.y + a.m[8] * p.z + a.m[12],
+        y: a.m[1] * p.x + a.m[5] * p.y + a.m[9] * p.z + a.m[13],
+        z: a.m[2] * p.x + a.m[6] * p.y + a.m[10] * p.z + a.m[14],
+    }
+}
+
+pub fn Mat4.dir(a: Mat4, d: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.m[0] * d.x + a.m[4] * d.y + a.m[8] * d.z,
+        y: a.m[1] * d.x + a.m[5] * d.y + a.m[9] * d.z,
+        z: a.m[2] * d.x + a.m[6] * d.y + a.m[10] * d.z,
+    }
+}
+
+/// Transform a point and divide by w.
+pub fn Mat4.project(a: Mat4, p: Vec3) -> Vec3 {
+    let q = a.point(p)
+    let w = a.m[3] * p.x + a.m[7] * p.y + a.m[11] * p.z + a.m[15]
+    q.scale(1.0 / w)
+}
+
+pub fn Mat4.position(a: Mat4) -> Vec3 { Vec3 { x: a.m[12], y: a.m[13], z: a.m[14] } }
+
+/// The largest axis scale, used to grow bounding spheres.
+pub fn Mat4.max_scale(a: Mat4) -> f32 {
+    let x = Vec3 { x: a.m[0], y: a.m[1], z: a.m[2] }.length()
+    let y = Vec3 { x: a.m[4], y: a.m[5], z: a.m[6] }.length()
+    let z = Vec3 { x: a.m[8], y: a.m[9], z: a.m[10] }.length()
+    x.max(y).max(z)
+}
+
+/// General inverse by cofactors; a singular matrix returns identity.
+pub fn Mat4.inverse(a: Mat4) -> Mat4 {
+    let m = a.m
+    let s0 = m[0] * m[5] - m[4] * m[1]
+    let s1 = m[0] * m[6] - m[4] * m[2]
+    let s2 = m[0] * m[7] - m[4] * m[3]
+    let s3 = m[1] * m[6] - m[5] * m[2]
+    let s4 = m[1] * m[7] - m[5] * m[3]
+    let s5 = m[2] * m[7] - m[6] * m[3]
+    let c5 = m[10] * m[15] - m[14] * m[11]
+    let c4 = m[9] * m[15] - m[13] * m[11]
+    let c3 = m[9] * m[14] - m[13] * m[10]
+    let c2 = m[8] * m[15] - m[12] * m[11]
+    let c1 = m[8] * m[14] - m[12] * m[10]
+    let c0 = m[8] * m[13] - m[12] * m[9]
+    let det = s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0
+    if det == 0.0 || det.is_nan() { return IDENTITY }
+    let d = 1.0 / det
+    Mat4 {
+        m: [
+            (m[5] * c5 - m[6] * c4 + m[7] * c3) * d,
+            (m[2] * c4 - m[1] * c5 - m[3] * c3) * d,
+            (m[13] * s5 - m[14] * s4 + m[15] * s3) * d,
+            (m[10] * s4 - m[9] * s5 - m[11] * s3) * d,
+            (m[6] * c2 - m[4] * c5 - m[7] * c1) * d,
+            (m[0] * c5 - m[2] * c2 + m[3] * c1) * d,
+            (m[14] * s2 - m[12] * s5 - m[15] * s1) * d,
+            (m[8] * s5 - m[10] * s2 + m[11] * s1) * d,
+            (m[4] * c4 - m[5] * c2 + m[7] * c0) * d,
+            (m[1] * c2 - m[0] * c4 - m[3] * c0) * d,
+            (m[12] * s4 - m[13] * s2 + m[15] * s0) * d,
+            (m[9] * s2 - m[8] * s4 - m[11] * s0) * d,
+            (m[5] * c1 - m[4] * c3 - m[6] * c0) * d,
+            (m[0] * c3 - m[1] * c1 + m[2] * c0) * d,
+            (m[13] * s1 - m[12] * s3 - m[14] * s0) * d,
+            (m[8] * s3 - m[9] * s1 + m[10] * s0) * d,
+        ],
+    }
+}
+
+pub fn radians(degrees: f32) -> f32 { degrees * (std.f32.PI / 180.0) }
+
+/// Bounding sphere.
+@derive(Copy)
+pub struct Sphere {
+    pub center: Vec3
+    pub radius: f32
+}
+
+/// Six inward-facing planes (n.xyz, d), packed as 24 floats: left, right, bottom, top, near, far.
+@derive(Copy)
+pub struct Frustum {
+    pub planes: [f32; 24]
+}
+
+/// Gribb-Hartmann plane extraction for a [0, 1] depth clip space. With an infinite projection the
+/// far plane degenerates to (0, 0, 0, d >= 0) and never rejects anything.
+pub fn Frustum.from_matrix(vp: Mat4) -> Frustum {
+    let out: [f32; 24] = [0.0; 24]
+    for i in 0..6 {
+        let axis = i / 2
+        let sign: f32 = if i % 2 == 0 { 1.0 } else { -1.0 }
+        let p: [f32; 4] = [0.0; 4]
+        for c in 0..4 {
+            let w = vp.m[c * 4 + 3]
+            let a = vp.m[c * 4 + axis]
+            // Reversed depth: near is z <= w, far is z >= 0.
+            p[c] = if i == 4 { w - a } else if i == 5 { a } else { w + sign * a }
+        }
+        let len = vec3(p[0], p[1], p[2]).length()
+        let inv = if len > 1.0e-12 { 1.0 / len } else { 1.0 }
+        for c in 0..4 {
+            out[i * 4 + c] = p[c] * inv
+        }
+    }
+    Frustum { planes: out }
+}
+
+pub fn Frustum.sees(f: Frustum, s: Sphere) -> bool {
+    for i in 0..6 {
+        let d = f.planes[i * 4] * s.center.x + f.planes[i * 4 + 1] * s.center.y + f.planes[i * 4 + 2] * s.center.z + f.planes[i * 4 + 3]
+        if d < -s.radius { return false }
+    }
+    true
+}
+
+/// Element `i` of the base-`base` Halton sequence, in [0, 1). Drives the TAA jitter.
+pub fn halton(i: u64, base: u64) -> f32 {
+    let f: f64 = 1.0
+    let r: f64 = 0.0
+    let n = i
+    while n > 0 {
+        f /= base.to_f64()
+        r += f * (n % base).to_f64()
+        n /= base
+    }
+    r.to_f32()
+}
+
+test "Mat4 inverse undoes a full transform" {
+    let q = Quat.axis_angle(vec3(1.0, 2.0, -0.5), 0.9)
+    let m = Mat4.trs(vec3(3.0, -2.0, 7.0), q, vec3(2.0, 0.5, 1.5))
+    let id = m.mul(m.inverse())
+    for i in 0..16 {
+        assert (id.m[i] - IDENTITY.m[i]).abs() < 1.0e-5
+    }
+    let p = Mat4.perspective(1.1, 1.7, 0.1)
+    let ip = p.mul(p.inverse())
+    for i in 0..16 {
+        assert (ip.m[i] - IDENTITY.m[i]).abs() < 1.0e-5
+    }
+}
+
+test "Mat4 rotation agrees with Quat.rotate" {
+    let q = Quat.axis_angle(vec3(0.3, 1.0, 0.2), 1.3)
+    let v = vec3(1.0, 2.0, 3.0)
+    let a = Mat4.trs(ZERO3, q, ONE3).point(v)
+    assert a.sub(q.rotate(v)).length() < 1.0e-5
+    let h = Quat.slerp(IDENTITY_QUAT, q, 0.5)
+    assert h.mul(h).rotate(v).sub(q.rotate(v)).length() < 1.0e-4
+}
+
+test "perspective is reversed: near is 1, far away tends to 0" {
+    let p = Mat4.perspective(1.0, 1.0, 0.1)
+    assert (p.project(vec3(0.0, 0.0, -0.1)).z - 1.0).abs() < 1.0e-6
+    assert p.project(vec3(0.0, 0.0, -1.0e6)).z < 1.0e-6
+    let q = Mat4.perspective_far(1.0, 1.0, 0.1, 50.0)
+    assert (q.project(vec3(0.0, 0.0, -0.1)).z - 1.0).abs() < 1.0e-5
+    assert q.project(vec3(0.0, 0.0, -50.0)).z.abs() < 1.0e-5
+    let o = Mat4.ortho(2.0, 2.0, 1.0, 11.0)
+    assert (o.project(vec3(0.0, 0.0, -1.0)).z - 1.0).abs() < 1.0e-5
+    assert o.project(vec3(0.0, 0.0, -11.0)).z.abs() < 1.0e-5
+}
+
+test "look_at puts the target on the -Z axis" {
+    let v = Mat4.look_at(vec3(4.0, 3.0, 2.0), vec3(-1.0, 0.0, 5.0), UP)
+    let t = v.point(vec3(-1.0, 0.0, 5.0))
+    assert t.x.abs() < 1.0e-5 && t.y.abs() < 1.0e-5 && t.z < -6.0
+}
+
+test "frustum keeps visible spheres and rejects the rest" {
+    let vp = Mat4.perspective(1.2, 1.5, 0.1).mul(Mat4.look_at(ZERO3, vec3(0.0, 0.0, -1.0), UP))
+    let f = Frustum.from_matrix(vp)
+    assert f.sees(Sphere { center: vec3(0.0, 0.0, -5.0), radius: 0.5 })
+    assert f.sees(Sphere { center: vec3(0.0, 0.0, -90000.0), radius: 0.5 })
+    assert !f.sees(Sphere { center: vec3(0.0, 0.0, 5.0), radius: 0.5 })
+    assert !f.sees(Sphere { center: vec3(60.0, 0.0, -5.0), radius: 0.5 })
+    assert f.sees(Sphere { center: vec3(6.0, 0.0, -5.0), radius: 3.0 })
+}
+
+test "halton is the radical inverse" {
+    assert halton(1, 2) == 0.5
+    assert halton(3, 2) == 0.75
+    assert (halton(1, 3) - 1.0 / 3.0).abs() < 1.0e-6
+}
+
+test "a quaternion survives the trip through its axes" {
+    for i in 0u32..40 {
+        let k = i.to_f32()
+        let q = Quat.axis_angle(vec3((k * 1.3).sin(), (k * 2.1).cos(), (k * 0.7).sin()), k * 0.31 - 6.0)
+        let r = Quat.from_axes(q.rotate(vec3(1.0, 0.0, 0.0)), q.rotate(vec3(0.0, 1.0, 0.0)), q.rotate(vec3(0.0, 0.0, 1.0)))
+        assert (q.x * r.x + q.y * r.y + q.z * r.z + q.w * r.w).abs() > 0.9999
+    }
+}

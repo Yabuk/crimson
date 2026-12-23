@@ -1,0 +1,253 @@
+namespace crimson
+
+/// Local transforms for every node of an asset: what animation produces and rendering consumes.
+pub struct Pose {
+    pub positions: Vec<Vec3>
+    pub rotations: Vec<Quat>
+    pub scales: Vec<Vec3>
+}
+
+/// The pose the file was saved in.
+pub fn Asset.rest_pose(a: Asset) -> Pose {
+    let p = Pose { positions: [], rotations: [], scales: [] }
+    for n in a.nodes {
+        p.positions.push(n.position)
+        p.rotations.push(n.rotation)
+        p.scales.push(n.scale)
+    }
+    p
+}
+
+/// Index of the clip called `name`.
+pub fn Asset.find_clip(a: Asset, name: str) -> Option<u64> {
+    for i in 0..a.clips.len() { if a.clips[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// The key at or before `t` and how far `t` is towards the next one.
+priv fn key_at(times: [f32], t: f32) -> (u64, f32) {
+    let lo: u64 = 0
+    let hi = times.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if times[mid] <= t { lo = mid } else { hi = mid }
+    }
+    if lo + 1 >= times.len() { return (lo, 0.0) }
+    let span = times[lo + 1] - times[lo]
+    (lo, if span > 0.0 { ((t - times[lo]) / span).max(0.0).min(1.0) } else { 0.0 })
+}
+
+/// Overwrite the channels a clip animates with their values at `time` seconds, looping.
+pub fn Clip.sample(c: Clip, time: f32, mut pose: Pose) {
+    let t = if c.duration > 0.0 { time - (time / c.duration).floor() * c.duration } else { 0.0 }
+    for ch in c.channels {
+        if ch.node >= pose.positions.len() { continue }
+        let (i, blend) = key_at(ch.times, t)
+        let f = if ch.stepped { 0.0 } else { blend }
+        let j = if f > 0.0 { i + 1 } else { i }
+        let v = ch.values.view_of()
+        if ch.track == Track.Rotation {
+            let a = Quat { x: v[i * 4], y: v[i * 4 + 1], z: v[i * 4 + 2], w: v[i * 4 + 3] }
+            let b = Quat { x: v[j * 4], y: v[j * 4 + 1], z: v[j * 4 + 2], w: v[j * 4 + 3] }
+            pose.rotations[ch.node] = a.slerp(b, f)
+        } else {
+            let a = vec3(v[i * 3], v[i * 3 + 1], v[i * 3 + 2])
+            let b = vec3(v[j * 3], v[j * 3 + 1], v[j * 3 + 2])
+            if ch.track == Track.Position { pose.positions[ch.node] = a.lerp(b, f) } else { pose.scales[ch.node] = a.lerp(b, f) }
+        }
+    }
+}
+
+/// Move this pose towards `other` by `weight` in [0, 1]: cross-fades and layered animation.
+pub fn Pose.blend(mut p: Pose, other: Pose, weight: f32) {
+    for i in 0..std.num.min(p.positions.len(), other.positions.len()) {
+        p.positions[i] = p.positions[i].lerp(other.positions[i], weight)
+        p.rotations[i] = p.rotations[i].slerp(other.rotations[i], weight)
+        p.scales[i] = p.scales[i].lerp(other.scales[i], weight)
+    }
+}
+
+/// Node-to-model matrices for a pose.
+pub fn Asset.globals(a: Asset, pose: Pose) -> Vec<Mat4> {
+    let out: Vec<Mat4> = Vec.with_capacity(a.nodes.len())
+    for i in 0..a.nodes.len() {
+        let local = Mat4.trs(pose.positions[i], pose.rotations[i], pose.scales[i])
+        // Parents come first, so theirs is already done.
+        out.push(if a.nodes[i].parent is .Some(p) { out[p].mul(local) } else { local })
+    }
+    out
+}
+
+priv fn AssetSkin.matrices(s: AssetSkin, globals: [Mat4]) -> Vec<Mat4> {
+    let out: Vec<Mat4> = Vec.with_capacity(s.joints.len())
+    for j in 0..s.joints.len() { out.push(globals[s.joints[j]].mul(s.inverse_bind[j])) }
+    out
+}
+
+@derive(Copy)
+priv struct PrefabPart { node: u64, mesh: MeshId, material: MaterialId, skin: Option<u64> }
+
+/// An asset uploaded to the GPU, ready to be placed any number of times.
+pub struct Prefab {
+    pub asset: Asset
+    priv parts: Vec<PrefabPart>
+}
+
+/// One placed prefab.
+pub struct Actor {
+    /// Entity per part, for materials, picking and shadow flags.
+    pub entities: Vec<EntityId>
+}
+
+/// Upload an asset's textures, materials and meshes.
+pub fn Renderer.add_asset(mut r: Renderer, move asset: Asset) -> Prefab needs { Gl } fails { image.Error } {
+    // The same image may serve as color in one place and data in another.
+    let color: Vec<TextureId> = [NO_TEXTURE for _ in 0..asset.images.len()]
+    let data: Vec<TextureId> = [NO_TEXTURE for _ in 0..asset.images.len()]
+    let materials: Vec<MaterialId> = []
+    for m in asset.materials {
+        let out = m.base
+        out.color_map = r.asset_texture(asset.images, m.color_image, .Color, mut color)?
+        out.emissive_map = r.asset_texture(asset.images, m.emissive_image, .Color, mut color)?
+        out.surface_map = r.asset_texture(asset.images, m.surface_image, .Data, mut data)?
+        out.normal_map = r.asset_texture(asset.images, m.normal_image, .Data, mut data)?
+        out.occlusion_map = r.asset_texture(asset.images, m.occlusion_image, .Data, mut data)?
+        materials.push(r.add_material(out))
+    }
+    let fallback = r.add_material(Material {})
+    let globals = asset.globals(asset.rest_pose())
+    let parts: Vec<PrefabPart> = []
+    // Skinned bounds depend on the skin, so a mesh is uploaded once per (mesh, skin) in use.
+    let done: Vec<(u64, Option<u64>, Vec<PrefabPart>)> = []
+    for node in 0..asset.nodes.len() {
+        let mesh = asset.nodes[node].mesh ?? NO_VIEW
+        if mesh >= asset.meshes.len() { continue }
+        let skin = asset.nodes[node].skin
+        let known = false
+        for (m, s, ready) in done {
+            if m == mesh && s == skin {
+                for p in ready { parts.push(PrefabPart { node, mesh: p.mesh, material: p.material, skin }) }
+                known = true
+            }
+        }
+        if known { continue }
+        let made: Vec<PrefabPart> = []
+        for k in 0..asset.meshes[mesh].len() {
+            let geometry = asset.meshes[mesh][k].geometry.clone()
+            let skinned = skin is .Some(_) && geometry.joints.len() > 0
+            let rest = if skin is .Some(s) && skinned { skinned_bounds(geometry, asset.skins[s].matrices(globals)) } else { geometry.bounds() }
+            let id = r.add_mesh(geometry)
+            if skinned { r.override_bounds(id, rest) }
+            let mat = asset.meshes[mesh][k].material ?? NO_VIEW
+            made.push(PrefabPart { node, mesh: id, material: if mat < materials.len() { materials[mat] } else { fallback }, skin: if skinned { skin } else { .None } })
+        }
+        for p in made { parts.push(p) }
+        done.push((mesh, skin, made))
+    }
+    Prefab { asset, parts }
+}
+
+priv fn Renderer.asset_texture(mut r: Renderer, images: Vec<TextureData>, index: Option<u64>, kind: TextureKind, mut done: Vec<TextureId>) -> TextureId needs { Gl } fails { image.Error } {
+    let i = index ?? NO_VIEW
+    if i >= images.len() { return NO_TEXTURE }
+    if done[i] == NO_TEXTURE { done[i] = r.add_texture(images[i], kind)? }
+    done[i]
+}
+
+/// Tight axis-aligned bounds of the whole asset in a pose, as (lowest, highest) corners.
+pub fn Asset.extent(a: Asset, pose: Pose) -> (Vec3, Vec3) {
+    let globals = a.globals(pose)
+    let lo = vec3(1.0e30, 1.0e30, 1.0e30)
+    let hi = lo.neg()
+    for node in 0..a.nodes.len() {
+        let mesh = a.nodes[node].mesh ?? NO_VIEW
+        if mesh >= a.meshes.len() { continue }
+        for part in a.meshes[mesh] {
+            let points: Vec<Vec3> = []
+            if a.nodes[node].skin is .Some(s) && part.geometry.joints.len() > 0 {
+                points = skinned_positions(part.geometry, a.skins[s].matrices(globals))
+            } else {
+                for p in part.geometry.positions { points.push(globals[node].point(p)) }
+            }
+            for p in points {
+                lo = lo.min(p)
+                hi = hi.max(p)
+            }
+        }
+    }
+    if hi.x < lo.x { (ZERO3, ZERO3) } else { (lo, hi) }
+}
+
+/// Where skinning puts a mesh in its rest pose. Bind-pose units and axes are often quite different.
+priv fn skinned_bounds(m: MeshData, joints: [Mat4]) -> Sphere {
+    MeshData { positions: skinned_positions(m, joints), indices: [] }.bounds()
+}
+
+priv fn skinned_positions(m: MeshData, joints: [Mat4]) -> Vec<Vec3> {
+    let moved: Vec<Vec3> = Vec.with_capacity(m.positions.len())
+    for i in 0..m.positions.len() {
+        let p = ZERO3
+        for k in 0u32..4 {
+            let w = ((m.weights[i] >> (k * 8)) & 255).to_f32() / 255.0
+            let j = ((m.joints[i] >> (k * 8)) & 255).to_u64()
+            if w > 0.0 && j < joints.len() { p = p.add(joints[j].point(m.positions[i]).scale(w)) }
+        }
+        moved.push(p)
+    }
+    moved
+}
+
+/// Place a prefab in its rest pose.
+pub fn Renderer.spawn_actor(mut r: Renderer, prefab: Prefab, xf: Mat4) -> Actor needs { Gl } {
+    let entities: Vec<EntityId> = []
+    let globals = prefab.asset.globals(prefab.asset.rest_pose())
+    for p in prefab.parts {
+        entities.push(if p.skin is .Some(s) {
+            let e = r.spawn_skinned(p.mesh, p.material, xf, prefab.asset.skins[s].joints.len().to_u32())
+            r.set_joints(e, prefab.asset.skins[s].matrices(globals))
+            e
+        } else {
+            r.spawn(p.mesh, p.material, xf.mul(globals[p.node]))
+        })
+    }
+    Actor { entities }
+}
+
+/// Move an actor and pose it for this frame.
+pub fn Renderer.pose_actor(mut r: Renderer, actor: Actor, prefab: Prefab, xf: Mat4, pose: Pose) {
+    let globals = prefab.asset.globals(pose)
+    for i in 0..prefab.parts.len() {
+        let p = prefab.parts[i]
+        if p.skin is .Some(s) {
+            r.set_transform(actor.entities[i], xf)
+            r.set_joints(actor.entities[i], prefab.asset.skins[s].matrices(globals))
+        } else {
+            r.set_transform(actor.entities[i], xf.mul(globals[p.node]))
+        }
+    }
+}
+
+pub fn Renderer.despawn_actor(mut r: Renderer, move actor: Actor) {
+    for e in actor.entities { r.despawn(e) }
+}
+
+test "key search brackets the time and clamps at the ends" {
+    let times: [f32; 4] = [0.0, 1.0, 1.5, 4.0]
+    assert key_at(times, -1.0) == (0, 0.0)
+    assert key_at(times, 0.25) == (0, 0.25)
+    assert key_at(times, 1.25) == (1, 0.5)
+    assert key_at(times, 9.0) == (3, 0.0)
+}
+
+test "clips loop, interpolate and respect steps" {
+    let clip = Clip { name: "a", duration: 2.0, channels: [
+        Channel { node: 0, track: .Position, stepped: false, times: [0.0, 2.0], values: [0.0, 0.0, 0.0, 4.0, 0.0, 0.0] },
+        Channel { node: 1, track: .Scale, stepped: true, times: [0.0, 1.0], values: [1.0, 1.0, 1.0, 3.0, 3.0, 3.0] },
+    ] }
+    let pose = Pose { positions: [ZERO3, ZERO3], rotations: [IDENTITY_QUAT, IDENTITY_QUAT], scales: [ZERO3, ZERO3] }
+    clip.sample(2.5, mut pose)
+    assert (pose.positions[0].x - 1.0).abs() < 1.0e-5
+    assert pose.scales[1].x == 1.0
+    clip.sample(1.5, mut pose)
+    assert pose.scales[1].x == 3.0
+}

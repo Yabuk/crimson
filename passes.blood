@@ -1,0 +1,671 @@
+namespace crimson
+
+/// Dispatch `program` over a grid of work groups.
+priv fn run(program: u32, x: u32, y: u32, z: u32) needs { Gl } {
+    Gl.use_program(program)
+    Gl.dispatch(x, y, z)
+}
+
+/// Work groups of `size` needed to cover `n` items.
+priv fn groups(n: u32, size: u32) -> u32 { (n + size - 1) / size }
+
+/// Run an 8x8 compute program over every pixel of `dst`, bound for writing at mip `level`.
+priv fn run_over(program: u32, dst: Texture, level: u32, access: u32) needs { Gl } {
+    dst.bind_image(0, level, access)
+    run(program, groups(std.num.max(dst.width >> level, 1), 8), groups(std.num.max(dst.height >> level, 1), 8), 1)
+    Gl.barrier(GL_BARRIER_TEXTURE | GL_BARRIER_IMAGE | GL_BARRIER_FRAMEBUFFER)
+}
+
+/// Draw one frame of the scene from `camera`. `dt` is the seconds since the previous frame; it
+/// drives exposure adaptation and animation. The result stays in the renderer until `present`
+/// or `read_pixels`.
+pub fn Renderer.render(mut r: Renderer, camera: Camera, dt: f32) needs { Gl } {
+    r.wait_for_slot()
+    r.timer.begin_frame()
+    r.index += 1
+    r.time += dt
+    let parity = r.index % 2
+    let w = r.targets.render_w
+    let h = r.targets.render_h
+    let aspect = w.to_f32() / h.to_f32()
+
+    // Camera, jitter and cascades.
+    let steady = Mat4.perspective(camera.fov_y, aspect, camera.near)
+    let jitter_before = r.jitter
+    r.jitter = vec2(0.0, 0.0)
+    if r.settings.antialiasing {
+        // More phases when upsampling, so every output pixel gets its own samples.
+        let phases = (8.0 / (r.config.render_scale * r.config.render_scale)).ceil().to_u64()
+        let k = r.index % phases + 1
+        r.jitter = vec2((halton(k, 2) - 0.5) / w.to_f32(), (halton(k, 3) - 0.5) / h.to_f32())
+    }
+    let proj = steady
+    proj.m[8] = r.jitter.x * -2.0
+    proj.m[9] = r.jitter.y * -2.0
+    let steady_vp = steady.mul(camera.view)
+    if !r.history_valid { r.view_proj_before = steady_vp }
+    let env = r.environment
+    let sun = env.sun.normalize()
+    let sun_top = env.sun_tint.scale(env.sun_illuminance)
+    let sun_light = sun_top.mul(sun_transmittance(sun))
+    let cascades = fit_cascades(camera, aspect, sun, r.settings.shadow_distance, r.config.cascade_resolution)
+    let frame = FrameData {
+        view: camera.view, proj, proj_steady: steady, before: r.view_proj_before, cascades, camera,
+        jitter: r.jitter, jitter_before,
+        render_size: vec2(w.to_f32(), h.to_f32()),
+        output_size: vec2(r.config.width.to_f32(), r.config.height.to_f32()),
+        time: r.time, dt, index: r.index, light_count: r.lights.len().to_u32(),
+        local_resolution: r.config.local_shadow_resolution, cluster_far: 300.0,
+    }
+    r.frame_block.write_f32(0, frame.pack(r.settings, env, sun, sun_light))
+    Gl.bind_buffer_base(GL_UNIFORM_BUFFER, 0, r.frame_block.id)
+
+    r.timer.mark("upload")
+    r.upload_scene()
+    r.timer.mark("skinning")
+    r.skin_entities(parity)
+    r.bind_scene()
+
+    // Two-phase occlusion culling: draw what was visible last frame, build a depth pyramid from
+    // it, then test everything against that pyramid and draw what was missed.
+    let eye = Frustum.from_matrix(steady_vp)
+    let pixels = steady.m[5] * 0.5 * h.to_f32() / r.settings.lod_error.max(0.05)
+    r.timer.mark("cull early")
+    r.cull(VIEW_EARLY, eye, 1, pixels, false)
+    r.timer.mark("geometry early")
+    r.begin_geometry()
+    r.draw_geometry(VIEW_EARLY, parity)
+    r.timer.mark("hi-z")
+    r.build_hiz()
+    r.timer.mark("cull late")
+    r.cull(VIEW_LATE, eye, 2, pixels, false)
+    r.timer.mark("geometry late")
+    r.draw_geometry(VIEW_LATE, parity)
+
+    r.timer.mark("sun shadows")
+    if env.sun_shadows && sun_light.length() > 0.0 { r.draw_cascades(frame.cascades, parity) }
+    r.timer.mark("local shadows")
+    r.draw_local_shadows(camera, parity)
+    r.timer.mark("clusters")
+    r.light_table.buffer.bind_storage(3)
+    run(r.programs.cluster, 1, 1, 24)
+    Gl.barrier(GL_BARRIER_STORAGE)
+    r.timer.mark("sky")
+    r.update_sky(camera, sun, sun_top)
+
+    r.bind_gbuffer()
+    let last = r.targets.taa[1 - parity]
+    last.bind(25)
+    r.timer.mark("indirect")
+    r.trace_indirect(parity)
+    r.timer.mark("reflections")
+    r.trace_reflections(parity)
+    r.timer.mark("fog")
+    r.scatter_fog(parity)
+
+    r.timer.mark("resolve")
+    let radians_sun = radians(env.sun_radius)
+    let disc = env.sun_illuminance / (std.f32.PI * radians_sun * radians_sun).max(1.0e-6)
+    let disc_color = env.sun_tint.scale(disc.min(6.0e4))
+    let lights: [f32; 8] = [sun_top.x, sun_top.y, sun_top.z, 0.0, disc_color.x, disc_color.y, disc_color.z, 0.0]
+    set_params(r.programs.resolve, lights)
+    r.targets.indirect_history[parity].bind(23)
+    r.targets.reflect_history[parity].bind(24)
+    run_over(r.programs.resolve, r.targets.hdr, 0, GL_WRITE_ONLY)
+    r.timer.mark("particles")
+    r.simulate_particles(dt)
+    r.timer.mark("transparent")
+    r.draw_transparent()
+
+    r.timer.mark("antialiasing")
+    let keep: [f32; 4] = [if r.history_valid && r.settings.antialiasing { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0]
+    set_params(r.programs.taa, keep)
+    r.targets.hdr.bind(26)
+    last.bind(25)
+    run_over(r.programs.taa, r.targets.taa[parity], 0, GL_WRITE_ONLY)
+    r.timer.mark("bloom")
+    r.bloom(r.targets.taa[parity])
+    r.timer.mark("exposure")
+    r.meter()
+    r.timer.mark("final")
+    r.targets.taa[parity].bind(26)
+    r.targets.bloom.bind(28)
+    run_over(r.programs.final, r.targets.output, 0, GL_WRITE_ONLY)
+    r.timer.mark("overlay")
+    r.draw_overlay()
+    r.timer.end_frame()
+
+    r.fences[r.index % 3] = Gl.fence_sync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0)
+    r.view_proj_before = steady_vp
+    r.history_valid = true
+}
+
+/// Block until the GPU has finished the frame `frames_in_flight` frames back.
+priv fn Renderer.wait_for_slot(mut r: Renderer) needs { Gl } {
+    // Fences sit in a ring of three; the next frame will be `index + 1`.
+    let back = std.num.max(std.num.min(r.config.frames_in_flight, 3), 1).to_u64()
+    if r.index + 1 <= back { return }
+    let slot = (r.index + 1 - back) % 3
+    let fence = r.fences[slot]
+    if fence == 0 { return }
+    // One second is far beyond any frame: a lost device must not hang the game.
+    let _ = Gl.client_wait_sync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, 1_000_000_000)
+    Gl.delete_sync(fence)
+    r.fences[slot] = 0
+}
+
+// ---------------------------------------------------------------------------------------------
+// Scene upload
+
+priv fn Renderer.upload_scene(mut r: Renderer) needs { Gl } {
+    // Entities that moved need their previous transform caught up next frame.
+    let settling: Vec<u32> = []
+    for k in 0..r.instances.dirty.len() {
+        let id = r.instances.dirty[k]
+        if r.entity_flags[id.to_u64()] & FLAG_ALIVE == 0 { continue }
+        let b = id.to_u64() * INSTANCE_WORDS
+        for j in 0..12 {
+            if r.instances.words[b + j] != r.instances.words[b + 12 + j] {
+                settling.push(id)
+                break
+            }
+        }
+        r.stale_shadows_near(id)
+    }
+    for k in 0..r.skinned.len() { r.stale_shadows_near(r.skinned[k].entity) }
+    r.instances.flush(mut r.uploader)
+    for id in settling {
+        let b = id.to_u64() * INSTANCE_WORDS
+        let rows: [u32; 12] = [0; 12]
+        for j in 0..12 { rows[j] = r.instances.words[b + j] }
+        r.instances.set(id, 12, rows)
+    }
+    r.mesh_table.flush(mut r.uploader)
+    r.material_table.flush(mut r.uploader)
+    r.light_table.flush(mut r.uploader)
+    r.joints.flush(mut r.uploader)
+    r.uploader.submit(r.programs.scatter)
+    let _ = r.seen.reserve(r.instances.count() * 4)
+    if r.layout_stale { r.lay_out_commands() }
+    // Fresh instance counts for every view.
+    Gl.buffer_copy(r.template.id, r.commands.id, 0, 0, r.commands.size.to_i64())
+}
+
+priv fn Renderer.view_slots(r: Renderer) -> u32 { CLASS_COUNT * r.bucket_room * MAX_LODS }
+
+/// Rebuild the indirect-command template: one command per (view, class, bucket, LOD), each with
+/// its own span of the visible-instance buffer.
+priv fn Renderer.lay_out_commands(mut r: Renderer) needs { Gl } {
+    let slots = r.view_slots()
+    let one: Vec<u32> = [0 for _ in 0..slots.to_u64() * 5]
+    let span: u32 = 0
+    for class in 0..CLASS_COUNT {
+        for b in 0..r.buckets[class.to_u64()].len() {
+            let bucket = r.buckets[class.to_u64()][b]
+            if bucket.users == 0 && !r.meshes[bucket.mesh.to_u64()].alive { continue }
+            let mesh = bucket.mesh.to_u64()
+            for l in 0..r.meshes[mesh].lods.len() {
+                let (first, count, _) = r.meshes[mesh].lods[l]
+                let at = ((class * r.bucket_room + b.to_u32()) * MAX_LODS + l.to_u32()).to_u64() * 5
+                one[at] = count
+                one[at + 2] = first
+                one[at + 3] = r.meshes[mesh].first_vertex
+                one[at + 4] = span
+                span += bucket.room
+            }
+        }
+    }
+    let views = VIEW_LOCAL + r.config.shadow_faces_per_frame
+    let words: Vec<u32> = Vec.with_capacity(one.len() * views.to_u64())
+    for v in 0..views {
+        for i in 0..one.len() {
+            words.push(if i % 5 == 4 { one[i] + v * span } else { one[i] })
+        }
+    }
+    let bytes = words.len() * 4
+    if r.template.size != bytes {
+        r.template.free()
+        r.commands.free()
+        r.template = Buffer.new(bytes)
+        r.commands = Buffer.new(bytes)
+    }
+    r.template.write_u32(0, words)
+    if r.visible.reserve(span.to_u64() * views.to_u64() * 4) { r.rebuild_vaos() }
+    r.layout_stale = false
+}
+
+priv fn Renderer.bind_scene(r: Renderer) needs { Gl } {
+    r.instances.buffer.bind_storage(0)
+    r.mesh_table.buffer.bind_storage(1)
+    r.material_table.buffer.bind_storage(2)
+    r.light_table.buffer.bind_storage(3)
+    r.clusters.bind_storage(4)
+    r.commands.bind_storage(5)
+    r.visible.bind_storage(6)
+    r.seen.bind_storage(7)
+    r.local_matrices.bind_storage(9)
+    r.exposure.bind_storage(10)
+    r.irradiance.bind_storage(11)
+    Gl.bind_buffer(GL_DRAW_INDIRECT_BUFFER, r.commands.id)
+    bind_texture_pool(r.textures)
+}
+
+priv fn Renderer.skin_entities(r: Renderer, parity: u64) needs { Gl } {
+    if r.skinned.len() == 0 { return }
+    r.positions.bind_storage(0)
+    r.shading.bind_storage(1)
+    r.skin_data.bind_storage(2)
+    r.joints.buffer.bind_storage(3)
+    r.skinned_positions[parity].bind_storage(5)
+    r.skinned_shading.bind_storage(6)
+    for s in r.skinned {
+        let src = s.source.to_u64()
+        let count = r.meshes[src].vertex_count
+        let p: [f32; 8] = [
+            count.to_f32(), r.meshes[src].first_vertex.to_f32(), s.first_vertex.to_f32(), s.joint_first.to_f32(),
+            r.meshes[src].skin_first.to_f32(), 0.0, 0.0, 0.0,
+        ]
+        set_params(r.programs.skin, p)
+        run(r.programs.skin, groups(count, 64), 1, 1)
+    }
+    Gl.barrier(GL_BARRIER_VERTEX | GL_BARRIER_STORAGE)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Culling and geometry
+
+priv fn Renderer.cull(r: Renderer, view: u32, f: Frustum, mode: u32, pixels_per_unit: f32, ortho: bool) needs { Gl } {
+    let p: [f32; 32] = [0.0; 32]
+    for i in 0..24 { p[i] = f.planes[i] }
+    p[24] = r.instances.count().to_f32()
+    p[25] = (view * r.view_slots()).to_f32()
+    p[26] = mode.to_f32()
+    p[27] = pixels_per_unit
+    p[28] = r.targets.hiz.width.to_f32()
+    p[29] = r.targets.hiz.height.to_f32()
+    p[30] = if r.settings.occlusion_culling { r.targets.hiz.levels.to_f32() } else { 0.0 }
+    p[31] = if ortho { 1.0 } else { 0.0 }
+    set_params(r.programs.cull, p)
+    r.targets.hiz.bind(14)
+    run(r.programs.cull, groups(r.instances.count().to_u32(), 64), 1, 1)
+    Gl.barrier(GL_BARRIER_COMMAND | GL_BARRIER_VERTEX | GL_BARRIER_STORAGE)
+}
+
+/// One multi-draw covering every mesh and LOD of a class in a view.
+priv fn Renderer.draw_class(r: Renderer, view: u32, class: u32, parity: u64) needs { Gl } {
+    let n = r.buckets[class.to_u64()].len().to_u32() * MAX_LODS
+    if n == 0 { return }
+    Gl.bind_vertex_array(if class == CLASS_SKINNED { r.skinned_vao[parity] } else { r.vao })
+    let first = (view * r.view_slots() + class * r.bucket_room * MAX_LODS).to_u64()
+    Gl.multi_draw_indirect(GL_TRIANGLES, GL_UNSIGNED_INT, first * 20, n.to_i32(), 20)
+}
+
+priv fn Renderer.begin_geometry(r: Renderer) needs { Gl } {
+    let fbo = r.targets.gbuffer_fbo
+    let zero: [f32; 4] = [0.0; 4]
+    Gl.depth_mask(1)
+    for i in 0i32..5 { Gl.clear_framebuffer_fv(fbo, GL_COLOR, i, zero) }
+    Gl.clear_framebuffer_fv(fbo, GL_DEPTH, 0, zero)
+    let bias: [f32; 4] = [if r.settings.antialiasing { r.config.render_scale * 0.7 } else { 1.0 }, 0.0, 0.0, 0.0]
+    for class in 0..4 {
+        if class != 2 { set_params(r.programs.gbuffer[class], bias) }
+    }
+    set_params(r.programs.blend, bias)
+}
+
+priv fn Renderer.draw_geometry(r: Renderer, view: u32, parity: u64) needs { Gl } {
+    Gl.bind_framebuffer(GL_FRAMEBUFFER, r.targets.gbuffer_fbo)
+    Gl.viewport(0, 0, r.targets.render_w.to_i32(), r.targets.render_h.to_i32())
+    Gl.enable(GL_DEPTH_TEST)
+    Gl.depth_func(GL_GREATER)
+    Gl.depth_mask(1)
+    Gl.disable(GL_BLEND)
+    Gl.enable(GL_CULL_FACE)
+    Gl.use_program(r.programs.gbuffer[0])
+    r.draw_class(view, CLASS_OPAQUE, parity)
+    Gl.disable(GL_CULL_FACE)
+    Gl.use_program(r.programs.gbuffer[1])
+    r.draw_class(view, CLASS_MASKED, parity)
+    Gl.use_program(r.programs.gbuffer[3])
+    r.draw_class(view, CLASS_SKINNED, parity)
+}
+
+priv fn Renderer.build_hiz(r: Renderer) needs { Gl } {
+    if !r.settings.occlusion_culling { return }
+    let hiz = r.targets.hiz
+    for level in 0..hiz.levels {
+        let p: [f32; 4] = [if level == 0 { 0.0 } else { (level - 1).to_f32() }, 0.0, 0.0, 0.0]
+        set_params(r.programs.hiz, p)
+        if level == 0 { r.targets.depth.bind(26) } else { hiz.bind(26) }
+        run_over(r.programs.hiz, hiz, level, GL_WRITE_ONLY)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shadows
+
+priv fn Renderer.draw_depth(r: Renderer, view: u32, vp: Mat4, fbo: u32, size: u32, parity: u64) needs { Gl } {
+    let zero: [f32; 1] = [0.0]
+    Gl.depth_mask(1)
+    Gl.clear_framebuffer_fv(fbo, GL_DEPTH, 0, zero)
+    Gl.bind_framebuffer(GL_FRAMEBUFFER, fbo)
+    Gl.viewport(0, 0, size.to_i32(), size.to_i32())
+    Gl.enable(GL_CULL_FACE)
+    set_params(r.programs.shadow[0], vp.m)
+    Gl.use_program(r.programs.shadow[0])
+    r.draw_class(view, CLASS_OPAQUE, parity)
+    r.draw_class(view, CLASS_SKINNED, parity)
+    if r.buckets[CLASS_MASKED.to_u64()].len() > 0 {
+        Gl.disable(GL_CULL_FACE)
+        set_params(r.programs.shadow[1], vp.m)
+        Gl.use_program(r.programs.shadow[1])
+        r.draw_class(view, CLASS_MASKED, parity)
+    }
+}
+
+priv fn Renderer.draw_cascades(r: Renderer, cascades: [Cascade], parity: u64) needs { Gl } {
+    for i in 0..4 {
+        let f = Frustum.from_matrix(cascades[i].view_proj)
+        // Casters between the sun and the cascade still count; depth clamping flattens them.
+        for c in 0..3 { f.planes[16 + c] = 0.0 }
+        f.planes[19] = 1.0
+        let texels = 1.0 / cascades[i].texel
+        r.cull(VIEW_CASCADE + i.to_u32(), f, 0, texels / 0.7, true)
+    }
+    Gl.enable(GL_DEPTH_TEST)
+    Gl.depth_func(GL_GREATER)
+    Gl.disable(GL_BLEND)
+    Gl.enable(GL_DEPTH_CLAMP)
+    for i in 0..4 {
+        r.draw_depth(VIEW_CASCADE + i.to_u32(), cascades[i].view_proj, r.cascade_fbo[i], r.config.cascade_resolution, parity)
+    }
+    Gl.disable(GL_DEPTH_CLAMP)
+    r.cascade_map.bind(15)
+    r.cascade_map.bind(29)
+    Gl.bind_sampler(29, r.raw_sampler)
+}
+
+/// Refresh out-of-date local shadow faces, a bounded number per frame, round-robin over lights.
+priv fn Renderer.draw_local_shadows(mut r: Renderer, camera: Camera, parity: u64) needs { Gl } {
+    let n = r.lights.len().to_u32()
+    r.stats.shadow_faces = 0
+    r.local_map.bind(16)
+    r.cascade_map.bind(15)
+    r.cascade_map.bind(29)
+    Gl.bind_sampler(29, r.raw_sampler)
+    if n == 0 || r.local_space.end == 0 { return }
+    let layers: Vec<u32> = []
+    let matrices: Vec<Mat4> = []
+    let start = r.shadow_cursor % n
+    for k in 0..n {
+        let i = ((start + k) % n).to_u64()
+        for face in 0..r.lights[i].shadow_faces {
+            if r.lights[i].stale >> face & 1 == 0 { continue }
+            if layers.len().to_u32() >= r.config.shadow_faces_per_frame { break }
+            let l = r.lights[i].light
+            let dir = if l.shape is .Spot { direction, .. } { direction.normalize() } else { UP }
+            let cos_outer: f32 = if l.shape is .Spot { outer, .. } { radians(outer).cos() } else { -2.0 }
+            let vp = local_shadow_view(l.position, dir, cos_outer, l.range, face.to_u64())
+            layers.push(r.lights[i].shadow_first + face)
+            matrices.push(vp)
+            r.lights[i].stale &= ~(1 << face)
+            r.shadow_cursor = i.to_u32()
+        }
+    }
+    for k in 0..layers.len() {
+        r.local_matrices.write_f32(layers[k].to_u64() * 64, matrices[k].m)
+        // Judge detail as the camera would see it, a little coarser.
+        let pixels = 1.0 / (camera.fov_y * 0.5).tan() * 0.5 * r.targets.render_h.to_f32() * 0.5
+        r.cull(VIEW_LOCAL + k.to_u32(), Frustum.from_matrix(matrices[k]), 0, pixels, false)
+    }
+    Gl.enable(GL_DEPTH_TEST)
+    Gl.depth_func(GL_GREATER)
+    Gl.disable(GL_BLEND)
+    for k in 0..layers.len() {
+        r.draw_depth(VIEW_LOCAL + k.to_u32(), matrices[k], r.local_fbo[layers[k].to_u64()], r.config.local_shadow_resolution, parity)
+    }
+    r.stats.shadow_faces = layers.len().to_u32()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sky, screen-space light and fog
+
+/// Refresh the sky tables, reflection cube and irradiance, but only when the sky changed.
+priv fn Renderer.update_sky(mut r: Renderer, camera: Camera, sun: Vec3, light: Vec3) needs { Gl } {
+    r.transmittance.bind(19)
+    r.multiscatter.bind(21)
+    r.brdf.bind(17)
+    let e = r.environment
+    let key: [f32; 12] = [
+        sun.x, sun.y, sun.z, light.x + light.y * 1.7 + light.z * 3.1, e.sky_tint.x, e.sky_tint.y, e.sky_tint.z,
+        e.ground.x, e.ground.y, e.ground.z, e.night, (camera.position.y / 20.0).floor(),
+    ]
+    let same = true
+    for i in 0..12 { if key[i] != r.sky_key[i] { same = false } }
+    if !same {
+        r.sky_key = key
+        run_over(r.programs.sky_view, r.sky_view, 0, GL_WRITE_ONLY)
+        r.sky_view.bind(20)
+        let p: [f32; 4] = [light.x, light.y, light.z, 0.0]
+        set_params(r.programs.sky_cube, p)
+        r.sky_source.bind_image(0, 0, GL_WRITE_ONLY)
+        run(r.programs.sky_cube, SKY_SIZE / 8, SKY_SIZE / 8, 6)
+        Gl.barrier(GL_BARRIER_TEXTURE | GL_BARRIER_IMAGE | GL_BARRIER_FRAMEBUFFER)
+        Gl.generate_mipmap(r.sky_source.id)
+        r.sky_source.bind(18)
+        run(r.programs.irradiance, 1, 1, 1)
+        r.sky_source.bind(26)
+        for level in 0..SKY_LEVELS {
+            let q: [f32; 4] = [level.to_f32() / (SKY_LEVELS - 1).to_f32(), 0.0, 0.0, 0.0]
+            set_params(r.programs.prefilter, q)
+            r.sky_env.bind_image(0, level, GL_WRITE_ONLY)
+            let g = groups(SKY_SIZE >> level, 8)
+            run(r.programs.prefilter, g, g, 6)
+        }
+        Gl.barrier(GL_BARRIER_TEXTURE | GL_BARRIER_STORAGE | GL_BARRIER_IMAGE)
+    }
+    r.sky_view.bind(20)
+    r.sky_env.bind(18)
+}
+
+priv fn Renderer.bind_gbuffer(r: Renderer) needs { Gl } {
+    r.targets.depth.bind(8)
+    r.targets.albedo.bind(9)
+    r.targets.normal.bind(10)
+    r.targets.material.bind(11)
+    r.targets.emissive.bind(12)
+    r.targets.velocity.bind(13)
+}
+
+priv fn Renderer.accumulate(r: Renderer, src: Texture, was: Texture, dst: Texture, params: [f32; 4]) needs { Gl } {
+    let p = params
+    if !r.history_valid { p[0] = 0.0 }
+    set_params(r.programs.temporal, p)
+    src.bind(26)
+    was.bind(27)
+    run_over(r.programs.temporal, dst, 0, GL_WRITE_ONLY)
+}
+
+priv fn Renderer.trace_indirect(r: Renderer, parity: u64) needs { Gl } {
+    let s = r.settings
+    let now = r.targets.indirect_history[parity]
+    if s.ambient_occlusion <= 0.0 && s.bounce <= 0.0 {
+        let open: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+        Gl.clear_tex_f32(now.id, 0, GL_RGBA, GL_FLOAT, .Some(open))
+        return
+    }
+    let p: [f32; 4] = [s.occlusion_radius, s.occlusion_radius * 0.25, if r.history_valid && s.bounce > 0.0 { 1.0 } else { 0.0 }, 0.0]
+    set_params(r.programs.indirect, p)
+    run_over(r.programs.indirect, r.targets.indirect, 0, GL_WRITE_ONLY)
+    let q: [f32; 4] = [1.0, 0.5, 0.0, 0.0]
+    set_params(r.programs.indirect_blur, q)
+    r.targets.indirect.bind(26)
+    run_over(r.programs.indirect_blur, r.targets.indirect_blur, 0, GL_WRITE_ONLY)
+    r.accumulate(r.targets.indirect_blur, r.targets.indirect_history[1 - parity], now, [0.93, 2.5, 2.0, 0.0])
+}
+
+priv fn Renderer.trace_reflections(r: Renderer, parity: u64) needs { Gl } {
+    if !r.settings.reflections { return }
+    let p: [f32; 4] = [r.settings.reflection_roughness, 0.03, if r.history_valid { 1.0 } else { 0.0 }, 0.0]
+    set_params(r.programs.reflect, p)
+    run_over(r.programs.reflect, r.targets.reflect, 0, GL_WRITE_ONLY)
+    r.accumulate(r.targets.reflect, r.targets.reflect_history[1 - parity], r.targets.reflect_history[parity], [0.88, 1.5, 1.0, 5.0])
+}
+
+priv fn Renderer.scatter_fog(r: Renderer, parity: u64) needs { Gl } {
+    if r.environment.fog_density > 0.0 {
+        let p: [f32; 4] = [if r.history_valid { 0.92 } else { 0.0 }, 0.0, 0.0, 0.0]
+        set_params(r.programs.fog_inject, p)
+        r.fog[1 - parity].bind(27)
+        r.fog[parity].bind_image(0, 0, GL_WRITE_ONLY)
+        run(r.programs.fog_inject, groups(FOG_W, 8), groups(FOG_H, 8), FOG_D)
+        Gl.barrier(GL_BARRIER_TEXTURE | GL_BARRIER_IMAGE)
+        r.fog[parity].bind(26)
+        r.fog_light.bind_image(0, 0, GL_WRITE_ONLY)
+        run(r.programs.fog_integrate, groups(FOG_W, 8), groups(FOG_H, 8), 1)
+        Gl.barrier(GL_BARRIER_TEXTURE | GL_BARRIER_IMAGE)
+    }
+    r.fog_light.bind(22)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Transparency, post-processing and presentation
+
+priv fn Renderer.draw_transparent(r: Renderer) needs { Gl } {
+    if r.buckets[CLASS_BLEND.to_u64()].len() > 0 || r.has_particles(false) { r.draw_blended() }
+    if !r.has_particles(true) { return }
+    Gl.bind_framebuffer(GL_FRAMEBUFFER, r.targets.hdr_fbo)
+    Gl.viewport(0, 0, r.targets.render_w.to_i32(), r.targets.render_h.to_i32())
+    Gl.disable(GL_DEPTH_TEST)
+    Gl.disable(GL_CULL_FACE)
+    Gl.enable(GL_BLEND)
+    Gl.blend_func(GL_ONE, GL_ONE)
+    r.draw_particles(true)
+    Gl.disable(GL_BLEND)
+}
+
+priv fn Renderer.draw_blended(r: Renderer) needs { Gl } {
+    let clear: [f32; 4] = [0.0; 4]
+    let one: [f32; 4] = [1.0; 4]
+    let fbo = r.targets.blend_fbo
+    Gl.clear_framebuffer_fv(fbo, GL_COLOR, 0, clear)
+    Gl.clear_framebuffer_fv(fbo, GL_COLOR, 1, one)
+    Gl.bind_framebuffer(GL_FRAMEBUFFER, fbo)
+    Gl.viewport(0, 0, r.targets.render_w.to_i32(), r.targets.render_h.to_i32())
+    Gl.enable(GL_DEPTH_TEST)
+    Gl.depth_mask(0)
+    Gl.disable(GL_CULL_FACE)
+    Gl.enable(GL_BLEND)
+    Gl.blend_func_i(0, GL_ONE, GL_ONE)
+    Gl.blend_func_i(1, GL_ZERO, GL_ONE_MINUS_SRC_COLOR)
+    Gl.use_program(r.programs.blend)
+    r.draw_class(VIEW_LATE, CLASS_BLEND, 0)
+    Gl.disable(GL_DEPTH_TEST)
+    r.draw_particles(false)
+    Gl.blend_func(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+    Gl.bind_framebuffer(GL_FRAMEBUFFER, r.targets.hdr_fbo)
+    r.targets.accum.bind(26)
+    r.targets.reveal.bind(27)
+    Gl.bind_vertex_array(r.empty_vao)
+    Gl.use_program(r.programs.blend_resolve)
+    Gl.draw_arrays(GL_TRIANGLES, 0, 3)
+    Gl.disable(GL_BLEND)
+    Gl.depth_mask(1)
+}
+
+priv fn Renderer.bloom(r: Renderer, source: Texture) needs { Gl } {
+    let b = r.targets.bloom
+    for level in 0..b.levels {
+        let p: [f32; 4] = [if level == 0 { 0.0 } else { (level - 1).to_f32() }, if level == 0 { 1.0 } else { 0.0 }, 0.0, 0.0]
+        set_params(r.programs.bloom_down, p)
+        if level == 0 { source.bind(26) } else { b.bind(26) }
+        run_over(r.programs.bloom_down, b, level, GL_WRITE_ONLY)
+    }
+    // The metering pass wants plain averages, so it reads level 1 before the upsample blurs it.
+    r.exposure.bind_storage(10)
+    b.bind(26)
+    run(r.programs.histogram, groups(std.num.max(b.width / 2, 1), 16), groups(std.num.max(b.height / 2, 1), 16), 1)
+    Gl.barrier(GL_BARRIER_STORAGE)
+    if b.levels < 2 { return }
+    let level = b.levels - 1
+    while level > 0 {
+        let p: [f32; 4] = [level.to_f32(), 0.65, 0.0, 0.0]
+        set_params(r.programs.bloom_up, p)
+        b.bind(26)
+        run_over(r.programs.bloom_up, b, level - 1, GL_READ_WRITE)
+        level -= 1
+    }
+}
+
+priv fn Renderer.meter(r: Renderer) needs { Gl } {
+    let p: [f32; 4] = [if r.history_valid { 0.0 } else { 1.0 }, 0.0, 0.0, 0.0]
+    set_params(r.programs.exposure, p)
+    run(r.programs.exposure, 1, 1, 1)
+    Gl.barrier(GL_BARRIER_STORAGE)
+}
+
+priv fn Renderer.draw_overlay(mut r: Renderer) needs { Gl } {
+    if r.overlay.lines.len() == 0 && r.overlay.quads.len() == 0 { return }
+    Gl.bind_framebuffer(GL_FRAMEBUFFER, r.targets.output_fbo)
+    Gl.viewport(0, 0, r.config.width.to_i32(), r.config.height.to_i32())
+    Gl.disable(GL_DEPTH_TEST)
+    Gl.disable(GL_CULL_FACE)
+    Gl.enable(GL_BLEND)
+    Gl.blend_func(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+    Gl.bind_vertex_array(r.empty_vao)
+    if r.overlay.lines.len() > 0 {
+        let _ = r.line_buffer.reserve(r.overlay.lines.len() * 4)
+        r.line_buffer.write_u32(0, r.overlay.lines)
+        r.line_buffer.bind_storage(8)
+        r.targets.depth.bind(8)
+        Gl.use_program(r.programs.line)
+        Gl.draw_arrays(GL_LINES, 0, (r.overlay.lines.len() / 4).to_i32())
+    }
+    if r.overlay.quads.len() > 0 {
+        let _ = r.quad_buffer.reserve(r.overlay.quads.len() * 4)
+        r.quad_buffer.write_u32(0, r.overlay.quads)
+        r.quad_buffer.bind_storage(8)
+        r.font.bind(26)
+        Gl.use_program(r.programs.overlay)
+        Gl.draw_arrays(GL_TRIANGLES, 0, (r.overlay.quads.len() / 12 * 6).to_i32())
+    }
+    Gl.disable(GL_BLEND)
+    r.overlay.lines.clear()
+    r.overlay.quads.clear()
+}
+
+/// Copy the finished frame to the window's back buffer, scaled to `width` x `height`.
+pub fn Renderer.present(r: Renderer, width: u32, height: u32) needs { Gl } {
+    Gl.blit_framebuffer(r.targets.output_fbo, 0, 0, 0, r.config.width.to_i32(), r.config.height.to_i32(), 0, 0, width.to_i32(), height.to_i32(), GL_COLOR_BUFFER_BIT, GL_LINEAR)
+}
+
+/// The finished frame as RGBA bytes, top row first. Waits for the GPU.
+pub fn Renderer.read_pixels(r: Renderer) -> Vec<u8> needs { Gl } {
+    let row = r.config.width.to_u64() * 4
+    let h = r.config.height.to_u64()
+    let raw: Vec<u8> = [0 for _ in 0..row * h]
+    Gl.barrier(GL_BARRIER_TEXTURE | GL_BARRIER_UPDATE | GL_BARRIER_FRAMEBUFFER)
+    Gl.get_texture_u8(r.targets.output.id, 0, GL_RGBA, GL_UNSIGNED_BYTE, raw.len().to_i32(), mut raw)
+    let out: Vec<u8> = [0 for _ in 0..raw.len()]
+    for y in 0..h { out.copy_from_slice(y * row, raw, (h - 1 - y) * row, row) }
+    out
+}
+
+/// Encode the finished frame as PNG.
+pub fn Renderer.screenshot(r: Renderer) -> Vec<u8> needs { Gl } fails { image.Error } {
+    image.png_encode(image.Image { w: r.config.width, h: r.config.height, pixels: r.read_pixels() })?
+}
+
+/// Count what the camera drew last frame. Reads back from the GPU: for tools, not every frame.
+pub fn Renderer.read_stats(mut r: Renderer) needs { Gl } {
+    r.stats.meshes = 0
+    for m in r.meshes { if m.alive { r.stats.meshes += 1 } }
+    r.stats.visible = 0
+    r.stats.triangles = 0
+    let slots = r.view_slots().to_u64()
+    let words = r.commands.read_u32(0, slots * 5 * 2)
+    for i in 0..slots * 2 {
+        r.stats.visible += words[i * 5 + 1]
+        r.stats.triangles += (words[i * 5] / 3).to_u64() * words[i * 5 + 1].to_u64()
+    }
+}

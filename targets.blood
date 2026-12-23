@@ -1,0 +1,200 @@
+namespace crimson
+
+/// Every size-dependent render target. Rebuilt as a whole when the resolution changes.
+priv struct Targets {
+    render_w: u32
+    render_h: u32
+    output_w: u32
+    output_h: u32
+    depth: Texture
+    albedo: Texture
+    normal: Texture
+    material: Texture
+    emissive: Texture
+    velocity: Texture
+    hiz: Texture
+    hdr: Texture
+    indirect: Texture
+    indirect_blur: Texture
+    // Ping-pong histories, indexed by frame parity.
+    indirect_history: [Texture; 2]
+    reflect: Texture
+    reflect_history: [Texture; 2]
+    taa: [Texture; 2]
+    accum: Texture
+    reveal: Texture
+    bloom: Texture
+    output: Texture
+    gbuffer_fbo: u32
+    blend_fbo: u32
+    hdr_fbo: u32
+    output_fbo: u32
+}
+
+priv fn floor_pow2(v: u32) -> u32 {
+    let p: u32 = 1
+    while p * 2 <= v { p *= 2 }
+    p
+}
+
+priv fn half(v: u32) -> u32 { std.num.max(v / 2, 1) }
+
+priv fn new_targets(output_w: u32, output_h: u32, scale: f32) -> Targets needs { Gl } fails { GpuError } {
+    let w = std.num.max((output_w.to_f32() * scale).round().to_u32(), 1)
+    let h = std.num.max((output_h.to_f32() * scale).round().to_u32(), 1)
+    let depth = Texture.new_2d(GL_DEPTH_COMPONENT32F, w, h, 1)
+    let albedo = Texture.new_2d(GL_SRGB8_ALPHA8, w, h, 1)
+    let normal = Texture.new_2d(GL_RG16, w, h, 1)
+    let material = Texture.new_2d(GL_RGBA8, w, h, 1)
+    let emissive = Texture.new_2d(GL_R11F_G11F_B10F, w, h, 1)
+    let velocity = Texture.new_2d(GL_RG16F, w, h, 1)
+    depth.nearest()
+    normal.nearest()
+    velocity.nearest()
+    let hw = floor_pow2(w)
+    let hh = floor_pow2(h)
+    let hiz = Texture.new_2d(GL_R32F, hw, hh, mip_count(hw, hh))
+    hiz.nearest()
+    let hdr = Texture.new_2d(GL_RGBA16F, w, h, 1)
+    let accum = Texture.new_2d(GL_RGBA16F, w, h, 1)
+    let reveal = Texture.new_2d(GL_R16F, w, h, 1)
+    let bw = half(output_w)
+    let bh = half(output_h)
+    let bloom = Texture.new_2d(GL_R11F_G11F_B10F, bw, bh, std.num.min(mip_count(bw, bh), 7))
+    Gl.texture_param_i(bloom.id, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR.to_i32())
+    let output = Texture.new_2d(GL_RGBA8, output_w, output_h, 1)
+    Targets {
+        render_w: w, render_h: h, output_w, output_h,
+        depth, albedo, normal, material, emissive, velocity, hiz, hdr,
+        indirect: Texture.new_2d(GL_RGBA16F, half(w), half(h), 1),
+        indirect_blur: Texture.new_2d(GL_RGBA16F, half(w), half(h), 1),
+        indirect_history: [Texture.new_2d(GL_RGBA16F, half(w), half(h), 1), Texture.new_2d(GL_RGBA16F, half(w), half(h), 1)],
+        reflect: Texture.new_2d(GL_RGBA16F, w, h, 1),
+        reflect_history: [Texture.new_2d(GL_RGBA16F, w, h, 1), Texture.new_2d(GL_RGBA16F, w, h, 1)],
+        taa: [Texture.new_2d(GL_RGBA16F, output_w, output_h, 1), Texture.new_2d(GL_RGBA16F, output_w, output_h, 1)],
+        accum, reveal, bloom, output,
+        gbuffer_fbo: make_framebuffer([albedo, normal, material, emissive, velocity], .Some(depth))?,
+        blend_fbo: make_framebuffer([accum, reveal], .Some(depth))?,
+        hdr_fbo: make_framebuffer([hdr], .None)?,
+        output_fbo: make_framebuffer([output], .None)?,
+    }
+}
+
+priv fn free_targets(t: Targets) needs { Gl } {
+    let all: [Texture; 21] = [
+        t.depth, t.albedo, t.normal, t.material, t.emissive, t.velocity, t.hiz, t.hdr, t.indirect, t.indirect_blur,
+        t.indirect_history[0], t.indirect_history[1], t.reflect, t.reflect_history[0], t.reflect_history[1],
+        t.taa[0], t.taa[1], t.accum, t.reveal, t.bloom, t.output,
+    ]
+    for x in all { x.free() }
+    let fbos: [u32; 4] = [t.gbuffer_fbo, t.blend_fbo, t.hdr_fbo, t.output_fbo]
+    for f in fbos { free_framebuffer(f) }
+}
+
+/// Every shader program, compiled once at startup.
+priv struct Programs {
+    scatter: u32
+    cull: u32
+    hiz: u32
+    // Indexed by draw class; the blended slot is unused.
+    gbuffer: [u32; 4]
+    shadow: [u32; 4]
+    blend: u32
+    blend_resolve: u32
+    skin: u32
+    cluster: u32
+    transmittance: u32
+    multiscatter: u32
+    sky_view: u32
+    sky_cube: u32
+    prefilter: u32
+    irradiance: u32
+    brdf: u32
+    fog_inject: u32
+    fog_integrate: u32
+    indirect: u32
+    indirect_blur: u32
+    reflect: u32
+    temporal: u32
+    resolve: u32
+    taa: u32
+    bloom_down: u32
+    bloom_up: u32
+    histogram: u32
+    exposure: u32
+    final: u32
+    line: u32
+    overlay: u32
+    particle_step: u32
+    particle: u32
+}
+
+priv fn scene_program(label: str, defines: str, fragment: [view str]) -> u32 needs { Gl } fails { GpuError } {
+    raster_program(label, defines, [GLSL_COMMON, SCENE_VS], fragment)?
+}
+
+priv fn new_programs() -> Programs needs { Gl } fails { GpuError } {
+    let alpha = "#define ALPHA_TEST\n"
+    let skinned = "#define ALPHA_TEST\n#define SKINNED\n"
+    let depth = "#define DEPTH_ONLY\n"
+    let depth_alpha = "#define DEPTH_ONLY\n#define ALPHA_TEST\n"
+    let solid = scene_program("gbuffer", "", [GLSL_COMMON, GLSL_MATERIAL, GLSL_SURFACE, GBUFFER_FS])?
+    let masked = scene_program("gbuffer masked", alpha, [GLSL_COMMON, GLSL_MATERIAL, GLSL_SURFACE, GBUFFER_FS])?
+    let skin = scene_program("gbuffer skinned", skinned, [GLSL_COMMON, GLSL_MATERIAL, GLSL_SURFACE, GBUFFER_FS])?
+    let shadow = scene_program("shadow", depth, [GLSL_COMMON, DEPTH_FS])?
+    let shadow_masked = scene_program("shadow masked", depth_alpha, [GLSL_COMMON, GLSL_MATERIAL, DEPTH_FS])?
+    Programs {
+        scatter: compute_program("scatter", [SCATTER_CS])?,
+        cull: compute_program("cull", [GLSL_COMMON, CULL_CS])?,
+        hiz: compute_program("hi-z", [HIZ_CS])?,
+        gbuffer: [solid, masked, 0, skin],
+        shadow: [shadow, shadow_masked, 0, shadow],
+        blend: scene_program("transparent", "", [
+            GLSL_COMMON, GLSL_MATERIAL, GLSL_SURFACE, GLSL_SHADOW, GLSL_SHADING, GLSL_FOG, TRANSPARENT_FS,
+        ])?,
+        blend_resolve: raster_program("transparent resolve", "", [FULLSCREEN_VS], [TRANSPARENT_RESOLVE_FS])?,
+        skin: compute_program("skin", [SKIN_CS])?,
+        cluster: compute_program("clusters", [GLSL_COMMON, CLUSTER_CS])?,
+        transmittance: compute_program("transmittance", [GLSL_COMMON, GLSL_ATMOSPHERE, SKY_TRANSMITTANCE_CS])?,
+        multiscatter: compute_program("multiple scattering", [GLSL_COMMON, GLSL_ATMOSPHERE, SKY_MULTISCATTER_CS])?,
+        sky_view: compute_program("sky view", [GLSL_COMMON, GLSL_ATMOSPHERE, GLSL_SKY_SAMPLE, SKY_VIEW_CS])?,
+        sky_cube: compute_program("sky cube", [GLSL_COMMON, GLSL_ATMOSPHERE, GLSL_SKY_SAMPLE, SKY_CUBE_CS])?,
+        prefilter: compute_program("sky prefilter", [GLSL_COMMON, SKY_PREFILTER_CS])?,
+        irradiance: compute_program("sky irradiance", [GLSL_COMMON, SKY_IRRADIANCE_CS])?,
+        brdf: compute_program("brdf table", [GLSL_COMMON, BRDF_LUT_CS])?,
+        fog_inject: compute_program("fog inject", [GLSL_COMMON, GLSL_SHADOW, FOG_INJECT_CS])?,
+        fog_integrate: compute_program("fog integrate", [GLSL_COMMON, FOG_INTEGRATE_CS])?,
+        indirect: compute_program("indirect", [GLSL_COMMON, GLSL_GBUFFER, INDIRECT_CS])?,
+        indirect_blur: compute_program("indirect blur", [GLSL_COMMON, GLSL_GBUFFER, INDIRECT_BLUR_CS])?,
+        reflect: compute_program("reflections", [GLSL_COMMON, GLSL_GBUFFER, REFLECT_CS])?,
+        temporal: compute_program("temporal", [GLSL_COMMON, GLSL_GBUFFER, GLSL_REPROJECT, TEMPORAL_CS])?,
+        resolve: compute_program("resolve", [
+            GLSL_COMMON, GLSL_GBUFFER, GLSL_ATMOSPHERE, GLSL_SKY_SAMPLE, GLSL_SHADOW, GLSL_SHADING, GLSL_FOG, GLSL_AERIAL, RESOLVE_CS,
+        ])?,
+        taa: compute_program("taa", [GLSL_COMMON, GLSL_GBUFFER, GLSL_REPROJECT, TAA_CS])?,
+        bloom_down: compute_program("bloom down", [GLSL_COMMON, BLOOM_DOWN_CS])?,
+        bloom_up: compute_program("bloom up", [GLSL_COMMON, BLOOM_UP_CS])?,
+        histogram: compute_program("histogram", [GLSL_COMMON, HISTOGRAM_CS])?,
+        exposure: compute_program("exposure", [GLSL_COMMON, EXPOSURE_CS])?,
+        final: compute_program("final", [GLSL_COMMON, FINAL_CS])?,
+        line: raster_program("debug lines", "", [GLSL_COMMON, LINE_VS], [GLSL_COMMON, LINE_FS])?,
+        particle_step: compute_program("particle step", [
+            GLSL_COMMON, GLSL_GBUFFER, GLSL_SHADOW, GLSL_PARTICLE, PARTICLE_CS,
+        ])?,
+        particle: raster_program(
+            "particles", "", [GLSL_COMMON, GLSL_PARTICLE, PARTICLE_VS], [GLSL_COMMON, GLSL_MATERIAL, GLSL_SHADOW, GLSL_FOG, PARTICLE_FS],
+        )?,
+        overlay: raster_program("overlay", "", [GLSL_COMMON, OVERLAY_VS], [GLSL_COMMON, GLSL_MATERIAL, OVERLAY_FS])?,
+    }
+}
+
+priv fn free_programs(p: Programs) needs { Gl } {
+    let all: [u32; 36] = [
+        p.scatter, p.cull, p.hiz, p.gbuffer[0], p.gbuffer[1], p.gbuffer[3], p.shadow[0], p.shadow[1], p.blend, p.blend_resolve,
+        p.skin, p.cluster, p.transmittance, p.multiscatter, p.sky_view, p.sky_cube, p.prefilter, p.irradiance, p.brdf,
+        p.fog_inject, p.fog_integrate, p.indirect, p.indirect_blur, p.reflect, p.temporal, p.resolve, p.taa,
+        p.bloom_down, p.bloom_up, p.histogram, p.exposure, p.final, p.line, p.overlay,
+        p.particle_step, p.particle,
+    ]
+    for x in all { Gl.delete_program(x) }
+}

@@ -1,0 +1,82 @@
+namespace crimson
+
+/// A first-fit allocator over an abstract, growable range of slots. Backs the shared vertex, index
+/// and joint buffers and the shadow-map layers.
+pub struct RangeAllocator {
+    // Free spans as (start, length), sorted by start and never touching each other.
+    priv free: Vec<(u32, u32)>
+    /// One past the highest slot ever handed out: the size the backing storage must have.
+    pub end: u32
+}
+
+pub fn RangeAllocator.new() -> RangeAllocator { RangeAllocator { free: [], end: 0 } }
+
+/// Reserve `count` consecutive slots, reusing a hole when one is big enough.
+pub fn RangeAllocator.alloc(mut a: RangeAllocator, count: u32) -> u32 {
+    for i in 0..a.free.len() {
+        let (start, len) = a.free[i]
+        if len < count { continue }
+        if len == count {
+            let _ = a.free.remove(i) ?? (0, 0)
+        } else {
+            a.free[i] = (start + count, len - count)
+        }
+        return start
+    }
+    let start = a.end
+    a.end += count
+    start
+}
+
+pub fn RangeAllocator.release(mut a: RangeAllocator, start: u32, count: u32) {
+    if count == 0 { return }
+    let merged: Vec<(u32, u32)> = []
+    let lo = start
+    let hi = start + count
+    let placed = false
+    for span in a.free {
+        let (s, n) = span
+        if s + n == lo {
+            lo = s
+        } else if s == hi {
+            hi = s + n
+        } else {
+            if s > hi && !placed {
+                merged.push((lo, hi - lo))
+                placed = true
+            }
+            merged.push((s, n))
+        }
+    }
+    if !placed { merged.push((lo, hi - lo)) }
+    // A hole at the very end shrinks the range instead.
+    let last = merged.len() - 1
+    let (s, n) = merged[last]
+    if s + n == a.end {
+        a.end = s
+        merged.truncate(last)
+    }
+    a.free = merged
+}
+
+test "RangeAllocator reuses, splits and merges holes" {
+    let a = RangeAllocator.new()
+    let x = a.alloc(10)
+    let y = a.alloc(20)
+    let z = a.alloc(5)
+    let w = a.alloc(7)
+    assert x == 0 && y == 10 && z == 30 && w == 35 && a.end == 42
+    a.release(y, 20)
+    assert a.alloc(8) == 10
+    assert a.alloc(12) == 18
+    a.release(10, 8)
+    a.release(z, 5)
+    a.release(18, 12)
+    // 10..35 is one hole again.
+    assert a.alloc(25) == 10
+    a.release(10, 25)
+    a.release(w, 7)
+    assert a.end == 10
+    a.release(x, 10)
+    assert a.end == 0
+}

@@ -1,0 +1,307 @@
+namespace crimson.demo
+
+/// Command-line choices.
+pub struct Options {
+    scene: str = "temple"
+    width: u32 = 1280
+    height: u32 = 720
+    scale: f32 = 1.0
+    frames: u32 = 48
+    out: str = ""
+    view: u32 = 0
+    hour: f32 = 17.2
+    window: bool = false
+    bench: bool = false
+    hud: bool = false
+    software: bool = false
+    debug: bool = false
+    count: u32 = 100_000
+    /// Camera strafe in units per second for headless runs, to judge motion.
+    glide: f32 = 0.0
+    /// Features to switch off, separated by commas.
+    off: str = ""
+    /// glTF file for the gltf scene.
+    model: str = ""
+    /// Stop the window after this many frames; 0 runs until closed.
+    limit: u32 = 0
+}
+
+priv const USAGE: str = "crimson demo
+  --scene temple|materials|crowd|sparks|grid|gltf
+  --view N                         camera preset
+  --hour H                         time of day, 0-24
+  --size WxH    --scale S          output size, internal resolution fraction
+  --out FILE.png --frames N        render N frames without a window and save the last
+  --bench                          print per-pass GPU times
+  --window                         open a window: WASD, mouse drag, Q/E, T/G time, F1 timings
+  --model FILE                     .glb or .gltf for the gltf scene
+  --glide S                        strafe the headless camera, units per second
+  --count N                        instances in crowd and grid, particles in sparks
+  --off LIST                       disable: sun,occlusion,ao,bounce,ssr,taa,fog,contact,bloom
+  --limit N                        close the window after N frames
+  --hud --software --debug
+"
+
+priv fn parse(args: [str]) -> Options {
+    let o = Options {}
+    let i = 0
+    while i < args.len() {
+        let next = if i + 1 < args.len() { args[i + 1] } else { "" }
+        let used: u64 = 2
+        match args[i] {
+            "--scene" => { o.scene = next.clone() }
+            "--view" => { o.view = (std.text.parse_u64(next) ?? 0).to_u32() }
+            "--hour" => { o.hour = (std.num.parse_f64(next) ?? 17.2).to_f32() }
+            "--scale" => { o.scale = (std.num.parse_f64(next) ?? 1.0).to_f32() }
+            "--frames" => { o.frames = (std.text.parse_u64(next) ?? 48).to_u32() }
+            "--limit" => { o.limit = (std.text.parse_u64(next) ?? 0).to_u32() }
+            "--glide" => { o.glide = (std.num.parse_f64(next) ?? 0.0).to_f32() }
+            "--model" => { o.model = next.clone() }
+            "--off" => { o.off = next.clone() }
+            "--count" => { o.count = (std.text.parse_u64(next) ?? 100_000).to_u32() }
+            "--out" => { o.out = next.clone() }
+            "--size" => {
+                let at = next.find("x") ?? 0
+                if at > 0 {
+                    o.width = (std.text.parse_u64(next[0..at]) ?? 1280).to_u32()
+                    o.height = (std.text.parse_u64(next[at + 1..next.len()]) ?? 720).to_u32()
+                }
+            }
+            "--window" => {
+                o.window = true
+                used = 1
+            }
+            "--bench" => {
+                o.bench = true
+                used = 1
+            }
+            "--hud" => {
+                o.hud = true
+                used = 1
+            }
+            "--software" => {
+                o.software = true
+                used = 1
+            }
+            "--debug" => {
+                o.debug = true
+                used = 1
+            }
+            _ => { used = 1 }
+        }
+        i += used
+    }
+    o
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.contains("--help") {
+        std.sys.Stdio.write_out(USAGE)?
+        return 0
+    }
+    let o = parse(args)
+    provide { crimson.Gl, crimson.Egl, crimson.Native, crimson.X11 } {
+        try {
+            show(o)?
+            0
+        } catch {
+            crimson.GpuError { stage, message } => {
+                std.sys.Stdio.eprintln("crimson: $stage: $message")
+                1
+            }
+            crimson.GltfError { message } => {
+                std.sys.Stdio.eprintln("crimson: $message")
+                1
+            }
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("crimson: cannot read or write a file")
+                1
+            }
+            _ => {
+                std.sys.Stdio.eprintln("crimson: could not encode an image")
+                1
+            }
+        }
+    }
+}
+
+priv fn show(o: Options) needs { crimson.Gpu, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { crimson.GpuError, crimson.GltfError, image.Error, std.sys.IoError } {
+    let adapter: crimson.Adapter = if o.software { .Software } else { .Fastest }
+    if o.window { return play(o, adapter)? }
+    let device = crimson.Device.headless(adapter, o.debug)?
+    std.sys.Stdio.write_out("${device.name} | ${device.version}\n")?
+    let r = crimson.Renderer.new(crimson.Config { width: o.width, height: o.height, render_scale: o.scale })?
+    let scene = build(o, mut r)?
+    switch_off(mut r, o.off)
+    let cpu: u64 = 0
+    // Pipelines compile and clocks ramp up during the first half; only the second half counts.
+    let warm = o.frames / 2
+    let begun = std.sys.Clock.now()
+    for f in 0..o.frames {
+        if o.bench && f == warm {
+            device.finish()
+            begun = std.sys.Clock.now()
+            cpu = 0
+        }
+        let t0 = std.sys.Clock.now()
+        scene.animate(mut r, f.to_f32() / 60.0)
+        if o.hud && f + 1 == o.frames { draw_hud(mut r, 0.0) }
+        // The last frame always lands on the scene's own viewpoint.
+        let back = (o.frames - 1 - f).to_f32() / 60.0 * o.glide
+        let cam = scene.camera
+        let side = crimson.vec3(cam.view.m[0], cam.view.m[4], cam.view.m[8]).scale(-back)
+        cam.position = cam.position.add(side)
+        cam.view = cam.view.mul(crimson.Mat4.translation(side.neg()))
+        r.render(cam, 1.0 / 60.0)
+        cpu += std.sys.Clock.now() - t0
+        device.flush()
+    }
+    device.finish()
+    let measured = (o.frames - warm).to_f32()
+    let wall = ((std.sys.Clock.now() - begun).to_f64() * 1.0e-6).to_f32() / measured
+    for m in device.messages() { std.sys.Stdio.write_out("gl: $m\n")? }
+    if o.bench {
+        r.read_stats()
+        for p in r.timer.passes { std.sys.Stdio.write_out("${pad(p.name, 18)} ${fixed(p.ms, 3)} ms\n")? }
+        std.sys.Stdio.write_out("${pad("gpu total", 18)} ${fixed(r.timer.total_ms(), 3)} ms\n")?
+        std.sys.Stdio.write_out("${pad("cpu submit", 18)} ${fixed(cpu.to_f32() * 1.0e-6 / measured, 3)} ms\n")?
+        std.sys.Stdio.write_out("${pad("wall per frame", 18)} ${fixed(wall, 3)} ms\n")?
+        let s = r.stats
+        std.sys.Stdio.write_out("entities ${s.entities}, drawn ${s.visible}, triangles ${s.triangles}, lights ${s.lights}\n")?
+    }
+    if o.out != "" {
+        std.sys.Fs.write(o.out, r.screenshot()?)?
+        std.sys.Stdio.write_out("wrote ${o.out}\n")?
+    }
+    r.free()
+    device.close()
+}
+
+priv fn pad(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width { out = "$out " }
+    out
+}
+
+priv fn fixed(v: f32, digits: u32) -> str {
+    let scale: u64 = 1
+    for _ in 0..digits { scale *= 10 }
+    let n = (v.max(0.0) * scale.to_f32() + 0.5).to_u64()
+    let frac = "${n % scale}"
+    while frac.len() < digits.to_u64() { frac = "0$frac" }
+    "${n / scale}.$frac"
+}
+
+priv fn switch_off(mut r: crimson.Renderer, list: str) {
+    if list.contains("sun") { r.environment.sun_shadows = false }
+    if list.contains("occlusion") { r.settings.occlusion_culling = false }
+    if list.contains("ao") { r.settings.ambient_occlusion = 0.0 }
+    if list.contains("bounce") { r.settings.bounce = 0.0 }
+    if list.contains("ssr") { r.settings.reflections = false }
+    if list.contains("taa") { r.settings.antialiasing = false }
+    if list.contains("fog") { r.environment.fog_density = 0.0 }
+    if list.contains("contact") { r.settings.contact_shadows = false }
+    if list.contains("bloom") { r.settings.bloom = 0.0 }
+}
+
+/// GPU pass timings as a bar list in the top-left corner.
+priv fn draw_hud(mut r: crimson.Renderer, fps: f32) {
+    let ink = crimson.rgba(0.92, 0.94, 0.96, 1.0)
+    let total = r.timer.total_ms()
+    let rows = r.timer.passes.len().to_f32()
+    r.overlay.rect(12.0, 12.0, 330.0, 58.0 + rows * 15.0, crimson.rgba(0.03, 0.035, 0.05, 0.72))
+    let head = if fps > 0.0 { "gpu ${fixed(total, 2)} ms   ${fixed(fps, 0)} fps" } else { "gpu ${fixed(total, 2)} ms" }
+    r.overlay.text(22.0, 22.0, 2.0, ink, head)
+    r.overlay.text(22.0, 44.0, 1.0, crimson.rgba(0.6, 0.65, 0.7, 1.0), "${r.stats.entities} entities  ${r.stats.lights} lights  ${r.stats.shadow_faces} shadow faces")
+    let y: f32 = 60.0
+    let bars: Vec<(str, f32)> = []
+    for p in r.timer.passes { bars.push((p.name.clone(), p.ms)) }
+    for (name, ms) in bars {
+        r.overlay.text(22.0, y, 1.0, ink, name)
+        r.overlay.rect(130.0, y, (ms * 60.0).min(150.0), 7.0, crimson.rgba(0.86, 0.12, 0.16, 0.95))
+        r.overlay.text(290.0, y, 1.0, ink, fixed(ms, 2))
+        y += 15.0
+    }
+}
+
+/// The interactive viewer.
+priv fn play(o: Options, adapter: crimson.Adapter) needs { crimson.Gpu, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { crimson.GpuError, crimson.GltfError, image.Error, std.sys.IoError } {
+    let device = crimson.Device.windowed("crimson", o.width, o.height, true, adapter, o.debug)?
+    let r = crimson.Renderer.new(crimson.Config { width: o.width, height: o.height, render_scale: o.scale })?
+    let scene = build(o, mut r)?
+    switch_off(mut r, o.off)
+    // Recover the angles from the scene's camera, then fly freely.
+    let eye = scene.camera.position
+    let v = scene.camera.view.m
+    let yaw = v[2].atan2(v[10])
+    let pitch = -v[6].asin()
+    let held: Vec<u32> = []
+    let events: Vec<crimson.InputEvent> = []
+    let hud = o.hud
+    let hour = o.hour
+    let grab = false
+    let mouse = (0i32, 0i32)
+    let start = std.sys.Clock.now()
+    let before = start
+    let fps: f32 = 60.0
+    let open = true
+    let shown = 0u32
+    while open {
+        events.clear()
+        device.poll(mut events)
+        for e in events {
+            match e {
+                .Close => { open = false }
+                .KeyDown(key) => {
+                    if key == crimson.KEY_ESCAPE { open = false }
+                    if key == crimson.KEY_F1 { hud = !hud }
+                    if !held.contains(key) { held.push(key) }
+                }
+                .KeyUp(key) => { held.retain(|k| k != key) }
+                .MouseDown(_) => { grab = true }
+                .MouseUp(_) => { grab = false }
+                .MouseMove { x, y } => {
+                    if grab {
+                        yaw -= (x - mouse.0).to_f32() * 0.004
+                        pitch = (pitch - (y - mouse.1).to_f32() * 0.004).max(-1.5).min(1.5)
+                    }
+                    mouse = (x, y)
+                }
+                .Resize { width, height } => { r.resize(width, height, o.scale)? }
+            }
+        }
+        let now = std.sys.Clock.now()
+        let dt = ((now - before).to_f64() * 1.0e-9).to_f32().min(0.1)
+        before = now
+        fps = fps * 0.95 + 0.05 / dt.max(1.0e-4)
+        let speed = dt * (if held.contains(crimson.KEY_SHIFT) { 14.0 } else { 4.0 })
+        let (sy, cy) = yaw.sin_cos()
+        let (sp, cp) = pitch.sin_cos()
+        let ahead = crimson.vec3(-sy * cp, sp, -cy * cp)
+        let right = crimson.vec3(cy, 0.0, -sy)
+        for key in held {
+            if key == 'w' || key == crimson.KEY_UP { eye = eye.add(ahead.scale(speed)) }
+            if key == 's' || key == crimson.KEY_DOWN { eye = eye.sub(ahead.scale(speed)) }
+            if key == 'd' || key == crimson.KEY_RIGHT { eye = eye.add(right.scale(speed)) }
+            if key == 'a' || key == crimson.KEY_LEFT { eye = eye.sub(right.scale(speed)) }
+            if key == 'e' { eye.y += speed }
+            if key == 'q' { eye.y -= speed }
+            if key == 't' { hour += dt * 1.5 }
+            if key == 'g' { hour -= dt * 1.5 }
+        }
+        set_time(mut r, hour)
+        scene.animate(mut r, ((now - start).to_f64() * 1.0e-9).to_f32())
+        if hud { draw_hud(mut r, fps) }
+        r.render(crimson.Camera.from_angles(eye, yaw, pitch, scene.camera.fov_y), dt)
+        let (w, h) = r.size()
+        r.present(w, h)
+        device.present()
+        shown += 1
+        // `--frames` bounds a windowed run too, when given.
+        if o.limit > 0 && shown >= o.limit { open = false }
+    }
+    std.sys.Stdio.eprintln("${shown} frames, ${fixed(fps, 1)} fps")
+    r.free()
+    device.close()
+}

@@ -1,0 +1,117 @@
+namespace crimson
+
+/// Frame constants, resource declarations and small helpers shared by almost every pass. The
+/// `Frame` block mirrors `FrameData.pack` in frame.blood; keep the two in step.
+pub const GLSL_COMMON: str = r#"
+layout(std140, binding = 0) uniform Frame {
+    mat4 view;
+    mat4 proj;             // jittered
+    mat4 view_proj;        // jittered
+    mat4 inv_view_proj;    // jittered
+    mat4 inv_view;
+    mat4 prev_view_proj;   // previous frame, unjittered
+    mat4 view_proj_nj;     // this frame, unjittered
+    mat4 cascade_vp[4];
+    vec4 camera;           // position, time
+    vec4 jitter;           // this frame's jitter in uv units, last frame's jitter
+    vec4 screen;           // render size, 1 / size
+    vec4 target;           // output size, 1 / size
+    vec4 clip;             // near, cluster far, frame index, delta time
+    vec4 sun_dir;          // towards the sun, tangent of its angular radius
+    vec4 sun_color;        // illuminance at ground level, 1 if the sun casts shadows
+    vec4 cascade_split;    // far view depth of each cascade
+    vec4 cascade_texel;    // world size of one shadow texel
+    vec4 cascade_range;    // world depth covered by each cascade
+    vec4 cluster;          // slice scale, slice bias, light count, 1 / local shadow size
+    vec4 fog;              // density, height falloff, base height, phase anisotropy
+    vec4 fog_color;        // scattering albedo, froxel range
+    vec4 post;             // exposure compensation, bloom, saturation, contrast
+    vec4 post2;            // vignette, sharpness, grain, tone mapper
+    vec4 ambient;          // sky light tint, aerial perspective density
+    vec4 quality;          // ao, indirect bounce, reflections, contact shadows
+    vec4 sky;              // ground albedo, night sky brightness
+    vec4 exposure_range;   // min EV, max EV, adaptation speed, fixed exposure (0 = automatic)
+} F;
+
+const float PI = 3.14159265359;
+const ivec3 CLUSTERS = ivec3(16, 9, 24);
+const uint CLUSTER_MAX = 127u;
+
+struct Instance {
+    vec4 row0, row1, row2;      // object to world, by rows
+    vec4 prev0, prev1, prev2;   // last frame's
+    uint mesh, material, bucket, flags;
+};
+const uint INSTANCE_ALIVE = 1u;
+const uint INSTANCE_CASTS = 2u;
+const uint INSTANCE_BLEND = 4u;
+
+struct Material {
+    vec4 base;       // rgb, alpha
+    vec4 emissive;   // rgb radiance, alpha cutoff
+    vec4 surface;    // metallic, roughness, normal scale, occlusion strength
+    vec4 extra;      // extension strength, model, uv scale x, uv scale y
+    uvec4 maps;      // base color, metallic-roughness, normal, emissive
+    uvec4 maps2;     // occlusion
+};
+const float MODEL_STANDARD = 0.0;
+const float MODEL_CLEARCOAT = 1.0;
+const float MODEL_FOLIAGE = 2.0;
+
+struct Light {
+    vec4 position;   // xyz, range
+    vec4 color;      // luminous intensity rgb, source radius
+    vec4 direction;  // xyz, cos(outer); point lights use -2
+    vec4 params;     // spot scale, spot offset, first shadow layer or -1, 1 for point
+};
+
+vec2 oct_wrap(vec2 v) { return (1.0 - abs(v.yx)) * mix(vec2(-1.0), vec2(1.0), greaterThanEqual(v, vec2(0.0))); }
+vec2 oct_encode(vec3 n) {
+    n /= abs(n.x) + abs(n.y) + abs(n.z);
+    vec2 p = n.z >= 0.0 ? n.xy : oct_wrap(n.xy);
+    return p * 0.5 + 0.5;
+}
+vec3 oct_decode(vec2 e) {
+    vec2 f = e * 2.0 - 1.0;
+    vec3 n = vec3(f, 1.0 - abs(f.x) - abs(f.y));
+    if (n.z < 0.0) n.xy = oct_wrap(n.xy);
+    return normalize(n);
+}
+
+float luminance(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+float saturate(float x) { return clamp(x, 0.0, 1.0); }
+float sq(float x) { return x * x; }
+
+// Jimenez's interleaved gradient noise, scrolled per frame so TAA averages it out.
+float ign(vec2 pixel, float index) {
+    pixel += 5.588238 * mod(index, 64.0);
+    return fract(52.9829189 * fract(dot(pixel, vec2(0.06711056, 0.00583715))));
+}
+// Two low-discrepancy numbers per pixel per frame (R2 sequence over a Cranley-Patterson shift).
+vec2 noise2(vec2 pixel, float index) {
+    float a = ign(pixel, 0.0);
+    float b = ign(pixel.yx + 17.13, 0.0);
+    return fract(vec2(a, b) + mod(index, 256.0) * vec2(0.75487766, 0.56984029));
+}
+
+// Reversed infinite depth: view distance = near / depth.
+float linear_depth(float d) { return F.clip.x / max(d, 1e-7); }
+vec3 world_from_depth(vec2 uv, float d) {
+    vec4 p = F.inv_view_proj * vec4(uv * 2.0 - 1.0, d, 1.0);
+    return p.xyz / p.w;
+}
+vec3 view_from_linear(vec2 uv, float z) {
+    vec2 ndc = uv * 2.0 - 1.0;
+    return vec3((ndc + vec2(F.proj[2][0], F.proj[2][1])) * z / vec2(F.proj[0][0], F.proj[1][1]), -z);
+}
+vec3 view_ray(vec2 uv) {
+    vec4 p = F.inv_view_proj * vec4(uv * 2.0 - 1.0, 1.0, 1.0);
+    return normalize(p.xyz / p.w - F.camera.xyz);
+}
+mat3 basis_from(vec3 n) {
+    float s = n.z >= 0.0 ? 1.0 : -1.0;
+    float a = -1.0 / (s + n.z);
+    float b = n.x * n.y * a;
+    return mat3(vec3(1.0 + s * n.x * n.x * a, s * b, -s * n.x), vec3(b, s + n.y * n.y * a, -n.y), n);
+}
+"#

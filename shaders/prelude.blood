@@ -1,0 +1,6 @@
+namespace crimson
+
+/// Prepended to every shader stage.
+pub const GLSL_PRELUDE: str = r#"#version 460 core
+layout(location = 0) uniform vec4 pc[8];
+"#

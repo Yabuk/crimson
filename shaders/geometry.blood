@@ -1,0 +1,323 @@
+namespace crimson
+
+/// GPU culling and level-of-detail selection. One dispatch handles one view; survivors are
+/// appended to per-(mesh, class, LOD) instance lists consumed by a single multi-draw-indirect.
+///
+/// pc[0..5]  frustum planes
+/// pc[6]     instance count, first command of the view, mode, LOD error scale
+/// pc[7]     hi-z width, hi-z height, hi-z levels, 1 for orthographic LOD
+pub const CULL_CS: str = r#"
+layout(local_size_x = 64) in;
+struct MeshLod { uint first, count; int base; float error; };
+struct Mesh { vec4 sphere; uvec4 info; MeshLod lods[5]; };
+layout(std430, binding = 0) readonly buffer Instances { Instance instances[]; };
+layout(std430, binding = 1) readonly buffer Meshes { Mesh meshes[]; };
+layout(std430, binding = 5) buffer Commands { uint cmd[]; };
+layout(std430, binding = 6) writeonly buffer Visible { uint visible[]; };
+layout(std430, binding = 7) buffer History { uint seen[]; };
+layout(binding = 14) uniform sampler2D t_hiz;
+
+// Screen-space box of a sphere (Mara and McGuire 2013); false if it crosses the near plane.
+bool project_sphere(vec3 c, float r, float near, out vec4 box) {
+    c.z = -c.z;
+    if (c.z < r + near) return false;
+    vec3 cr = c * r;
+    float czr2 = c.z * c.z - r * r;
+    float vx = sqrt(c.x * c.x + czr2);
+    float vy = sqrt(c.y * c.y + czr2);
+    box = vec4((vx * c.x - cr.z) / (vx * c.z + cr.x), (vy * c.y - cr.z) / (vy * c.z + cr.y),
+               (vx * c.x + cr.z) / (vx * c.z - cr.x), (vy * c.y + cr.z) / (vy * c.z - cr.y));
+    box *= vec4(F.proj[0][0], F.proj[1][1], F.proj[0][0], F.proj[1][1]);
+    box = box * 0.5 + 0.5;
+    return true;
+}
+
+bool occluded(vec3 center, float radius) {
+    vec3 v = (F.view * vec4(center, 1.0)).xyz;
+    vec4 box;
+    if (!project_sphere(v, radius, F.clip.x, box)) return false;
+    // One pixel of slack covers the TAA jitter.
+    box = clamp(box + vec4(-F.screen.zw, F.screen.zw), vec4(0.0), vec4(1.0));
+    vec2 size = (box.zw - box.xy) * pc[7].xy;
+    float level = clamp(ceil(log2(max(max(size.x, size.y), 1.0))), 0.0, pc[7].z - 1.0);
+    ivec2 dim = textureSize(t_hiz, int(level));
+    ivec2 lo = clamp(ivec2(box.xy * vec2(dim)), ivec2(0), dim - 1);
+    ivec2 hi = clamp(ivec2(box.zw * vec2(dim)), ivec2(0), dim - 1);
+    float far = min(min(texelFetch(t_hiz, lo, int(level)).r, texelFetch(t_hiz, hi, int(level)).r),
+                    min(texelFetch(t_hiz, ivec2(lo.x, hi.y), int(level)).r, texelFetch(t_hiz, ivec2(hi.x, lo.y), int(level)).r));
+    float nearest = F.clip.x / (-v.z - radius);
+    return nearest < far;
+}
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    if (id >= uint(pc[6].x)) return;
+    int mode = int(pc[6].z);   // 0 shadow, 1 camera early, 2 camera late
+    Instance it = instances[id];
+    if ((it.flags & INSTANCE_ALIVE) == 0u) { if (mode == 2) seen[id] = 0u; return; }
+    bool blend = (it.flags & INSTANCE_BLEND) != 0u;
+    if (mode != 2 && blend) return;
+    if (mode == 0 && (it.flags & INSTANCE_CASTS) == 0u) return;
+    if (mode == 1 && seen[id] == 0u) return;
+
+    Mesh m = meshes[it.mesh];
+    vec4 s = vec4(m.sphere.xyz, 1.0);
+    vec3 center = vec3(dot(it.row0, s), dot(it.row1, s), dot(it.row2, s));
+    float scale = sqrt(max(max(dot(vec3(it.row0.x, it.row1.x, it.row2.x), vec3(it.row0.x, it.row1.x, it.row2.x)),
+                               dot(vec3(it.row0.y, it.row1.y, it.row2.y), vec3(it.row0.y, it.row1.y, it.row2.y))),
+                               dot(vec3(it.row0.z, it.row1.z, it.row2.z), vec3(it.row0.z, it.row1.z, it.row2.z))));
+    float radius = m.sphere.w * scale;
+    bool inside = true;
+    for (int i = 0; i < 6; i++) inside = inside && dot(pc[i].xyz, center) + pc[i].w >= -radius;
+    if (inside && mode == 2) inside = !occluded(center, radius);
+    if (mode == 2) {
+        bool was = seen[id] != 0u;
+        seen[id] = inside ? 1u : 0u;
+        // Drawn already in the early pass, unless it is blended (which only draws late).
+        if (was && !blend) return;
+    }
+    if (!inside) return;
+
+    // The coarsest level whose deviation projects below the threshold.
+    float dist = max(length(center - F.camera.xyz) - radius, F.clip.x);
+    float per_unit = pc[7].w > 0.5 ? pc[6].w : pc[6].w / dist;
+    uint lod = 0u;
+    for (uint i = 1u; i < m.info.x; i++) {
+        if (m.lods[i].error * scale * per_unit < 1.0) lod = i;
+    }
+    uint slot = (uint(pc[6].y) + it.bucket + lod) * 5u;
+    uint n = atomicAdd(cmd[slot + 1u], 1u);
+    visible[cmd[slot + 4u] + n] = id;
+}
+"#
+
+/// Conservative depth pyramid: each texel keeps the farthest (smallest reversed) depth below it.
+pub const HIZ_CS: str = r#"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0, r32f) writeonly uniform image2D dst;
+layout(binding = 26) uniform sampler2D src;
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dim = imageSize(dst);
+    if (any(greaterThanEqual(at, dim))) return;
+    int level = int(pc[0].x);
+    ivec2 from = textureSize(src, level);
+    ivec2 lo = at * from / dim;
+    ivec2 hi = min(((at + 1) * from + dim - 1) / dim, from) - 1;
+    float d = 1.0;
+    for (int y = lo.y; y <= hi.y; y++)
+        for (int x = lo.x; x <= hi.x; x++) d = min(d, texelFetch(src, ivec2(x, y), level).r);
+    imageStore(dst, at, vec4(d));
+}
+"#
+
+/// Material texture arrays, one per size class, and lookups through packed references.
+pub const GLSL_MATERIAL: str = r#"
+layout(std430, binding = 2) readonly buffer Materials { Material materials[]; };
+layout(binding = 0) uniform sampler2DArray t_srgb[4];
+layout(binding = 4) uniform sampler2DArray t_linear[4];
+vec4 fetch_srgb(uint ref, vec2 uv, vec2 dx, vec2 dy) {
+    if (ref == 0u) return vec4(1.0);
+    vec3 c = vec3(uv, float(ref & 0xFFFFu));
+    switch ((ref >> 16) - 1u) {
+        case 0u: return textureGrad(t_srgb[0], c, dx, dy);
+        case 1u: return textureGrad(t_srgb[1], c, dx, dy);
+        case 2u: return textureGrad(t_srgb[2], c, dx, dy);
+        default: return textureGrad(t_srgb[3], c, dx, dy);
+    }
+}
+vec4 fetch_linear(uint ref, vec2 uv, vec2 dx, vec2 dy, vec4 none) {
+    if (ref == 0u) return none;
+    vec3 c = vec3(uv, float(ref & 0xFFFFu));
+    switch ((ref >> 16) - 1u) {
+        case 0u: return textureGrad(t_linear[0], c, dx, dy);
+        case 1u: return textureGrad(t_linear[1], c, dx, dy);
+        case 2u: return textureGrad(t_linear[2], c, dx, dy);
+        default: return textureGrad(t_linear[3], c, dx, dy);
+    }
+}
+"#
+
+/// Scene vertex stage. `DEPTH_ONLY` drops shading outputs; `ALPHA_TEST` keeps UVs for them.
+pub const SCENE_VS: str = r#"
+layout(std430, binding = 0) readonly buffer Instances { Instance instances[]; };
+layout(location = 0) in vec3 a_position;
+layout(location = 1) in vec4 a_normal;
+layout(location = 2) in vec4 a_tangent;
+layout(location = 3) in vec2 a_uv;
+layout(location = 4) in uint a_instance;
+#ifdef SKINNED
+layout(location = 5) in vec3 a_previous;
+#endif
+out gl_PerVertex { vec4 gl_Position; };
+layout(location = 0) out V {
+    vec3 normal;
+    vec4 tangent;
+    vec2 uv;
+    vec4 now;
+    vec4 before;
+    vec3 world;
+    flat uint material;
+} v;
+void main() {
+    Instance it = instances[a_instance];
+    vec4 p = vec4(a_position, 1.0);
+    vec3 world = vec3(dot(it.row0, p), dot(it.row1, p), dot(it.row2, p));
+    v.uv = a_uv;
+    v.material = it.material;
+#ifdef DEPTH_ONLY
+    gl_Position = mat4(pc[0], pc[1], pc[2], pc[3]) * vec4(world, 1.0);
+#else
+#ifdef SKINNED
+    vec4 q = vec4(a_previous, 1.0);
+#else
+    vec4 q = p;
+#endif
+    vec3 before = vec3(dot(it.prev0, q), dot(it.prev1, q), dot(it.prev2, q));
+    // Cofactor matrix: correct normals under non-uniform scale without an inverse.
+    vec3 r0 = it.row0.xyz, r1 = it.row1.xyz, r2 = it.row2.xyz;
+    mat3 cof = transpose(mat3(cross(r1, r2), cross(r2, r0), cross(r0, r1)));
+    float handed = sign(dot(r0, cross(r1, r2)));
+    v.normal = cof * a_normal.xyz * handed;
+    v.tangent = vec4(dot(r0, a_tangent.xyz), dot(r1, a_tangent.xyz), dot(r2, a_tangent.xyz), a_tangent.w * handed);
+    // Mirrored transforms flip the winding; the fragment stage undoes that.
+    if (handed < 0.0) v.material |= 0x80000000u;
+    v.world = world;
+    v.now = F.view_proj_nj * vec4(world, 1.0);
+    v.before = F.prev_view_proj * vec4(before, 1.0);
+    gl_Position = F.view_proj * vec4(world, 1.0);
+#endif
+}
+"#
+
+pub const DEPTH_FS: str = r#"
+layout(location = 0) in V { vec3 normal; vec4 tangent; vec2 uv; vec4 now; vec4 before; vec3 world; flat uint material; } v;
+void main() {
+#ifdef ALPHA_TEST
+    Material m = materials[v.material];
+    vec2 uv = v.uv * m.extra.zw;
+    if (m.maps.x != 0u && fetch_srgb(m.maps.x, uv, dFdx(uv), dFdy(uv)).a * m.base.a < m.emissive.a) discard;
+#endif
+}
+"#
+
+/// Surface evaluation shared by the G-buffer and the transparent forward pass.
+pub const GLSL_SURFACE: str = r#"
+layout(location = 0) in V { vec3 normal; vec4 tangent; vec2 uv; vec4 now; vec4 before; vec3 world; flat uint material; } v;
+struct Surface {
+    vec3 albedo; float alpha;
+    vec3 normal; float roughness;
+    vec3 emissive; float metallic;
+    float occlusion, ext, model, cutoff;
+};
+Surface evaluate_surface() {
+    Material m = materials[v.material & 0x7FFFFFFFu];
+    vec2 uv = v.uv * m.extra.zw;
+    vec2 dx = dFdx(uv) * pc[0].x, dy = dFdy(uv) * pc[0].x;   // TAA-aware mip bias
+    vec4 base = fetch_srgb(m.maps.x, uv, dx, dy) * m.base;
+    vec4 mr = fetch_linear(m.maps.y, uv, dx, dy, vec4(1.0));
+    vec3 tn = fetch_linear(m.maps.z, uv, dx, dy, vec4(0.5, 0.5, 1.0, 1.0)).xyz * 2.0 - 1.0;
+    Surface s;
+    s.albedo = base.rgb;
+    s.alpha = base.a;
+    s.cutoff = m.emissive.a;
+    s.metallic = saturate(mr.b * m.surface.x);
+    float rough = clamp(mr.g * m.surface.y, 0.03, 1.0);
+    bool front = gl_FrontFacing != (v.material >= 0x80000000u);
+    vec3 n = normalize(v.normal) * (front ? 1.0 : -1.0);
+    if (m.maps.z != 0u) {
+        vec3 t = normalize(v.tangent.xyz - n * dot(n, v.tangent.xyz));
+        vec3 b = cross(n, t) * v.tangent.w;
+        tn.xy *= m.surface.z;
+        tn.z = sqrt(max(1e-3, 1.0 - dot(tn.xy, tn.xy)));
+        n = normalize(t * tn.x + b * tn.y + n * tn.z);
+    }
+    // Geometric specular antialiasing (Tokuyoshi and Kaplanyan).
+    vec3 nx = dFdx(n), ny = dFdy(n);
+    float variance = 0.25 * (dot(nx, nx) + dot(ny, ny));
+    s.roughness = sqrt(sqrt(saturate(sq(rough * rough) + min(2.0 * variance, 0.18))));
+    s.normal = n;
+    s.occlusion = mix(1.0, fetch_linear(m.maps2.x, uv, dx, dy, vec4(1.0)).r, m.surface.w);
+    s.emissive = m.emissive.rgb * (m.maps.w != 0u ? fetch_srgb(m.maps.w, uv, dx, dy).rgb : vec3(1.0));
+    s.ext = m.extra.x;
+    s.model = m.extra.y;
+    return s;
+}
+"#
+
+pub const GBUFFER_FS: str = r#"
+layout(location = 0) out vec4 o_albedo;
+layout(location = 1) out vec2 o_normal;
+layout(location = 2) out vec4 o_material;
+layout(location = 3) out vec3 o_emissive;
+layout(location = 4) out vec2 o_velocity;
+void main() {
+    Surface s = evaluate_surface();
+#ifdef ALPHA_TEST
+    if (s.alpha < s.cutoff) discard;
+#endif
+    o_albedo = vec4(s.albedo, s.occlusion);
+    o_normal = oct_encode(s.normal);
+    o_material = vec4(s.roughness, s.metallic, s.ext, s.model / 4.0);
+    o_emissive = s.emissive;
+    o_velocity = (v.now.xy / v.now.w - v.before.xy / v.before.w) * 0.5;
+}
+"#
+
+/// Pre-skinning: four-influence linear blend into the skinned vertex pool.
+/// pc[0] vertex count, first source vertex, first destination vertex, first joint matrix
+/// pc[1] first skin record
+pub const SKIN_CS: str = r#"
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer SrcPos { float src_pos[]; };
+layout(std430, binding = 1) readonly buffer SrcShade { uint src_shade[]; };
+layout(std430, binding = 2) readonly buffer Skin { uvec2 skin[]; };
+layout(std430, binding = 3) readonly buffer Joints { vec4 joints[]; };
+layout(std430, binding = 5) writeonly buffer DstPos { float dst_pos[]; };
+layout(std430, binding = 6) writeonly buffer DstShade { uint dst_shade[]; };
+vec3 unpack_n(uint p) { return vec3(ivec3(int(p << 22), int(p << 12), int(p << 2)) >> 22) / 511.0; }
+uint pack_n(vec3 n, uint w) {
+    ivec3 q = ivec3(round(clamp(n, -1.0, 1.0) * 511.0));
+    return (uint(q.x) & 1023u) | ((uint(q.y) & 1023u) << 10) | ((uint(q.z) & 1023u) << 20) | w;
+}
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= uint(pc[0].x)) return;
+    uint s = uint(pc[0].y) + i, d = uint(pc[0].z) + i, base = uint(pc[0].w);
+    uvec2 k = skin[uint(pc[1].x) + i];
+    vec4 w = unpackUnorm4x8(k.y);
+    w /= max(dot(w, vec4(1.0)), 1e-5);
+    vec4 r0 = vec4(0.0), r1 = vec4(0.0), r2 = vec4(0.0);
+    for (int j = 0; j < 4; j++) {
+        uint at = (base + ((k.x >> (8 * j)) & 255u)) * 3u;
+        r0 += joints[at] * w[j];
+        r1 += joints[at + 1u] * w[j];
+        r2 += joints[at + 2u] * w[j];
+    }
+    vec4 p = vec4(src_pos[s * 3u], src_pos[s * 3u + 1u], src_pos[s * 3u + 2u], 1.0);
+    dst_pos[d * 3u] = dot(r0, p);
+    dst_pos[d * 3u + 1u] = dot(r1, p);
+    dst_pos[d * 3u + 2u] = dot(r2, p);
+    vec3 n = unpack_n(src_shade[s * 4u]);
+    vec3 t = unpack_n(src_shade[s * 4u + 1u]);
+    n = normalize(vec3(dot(r0.xyz, n), dot(r1.xyz, n), dot(r2.xyz, n)));
+    t = normalize(vec3(dot(r0.xyz, t), dot(r1.xyz, t), dot(r2.xyz, t)));
+    dst_shade[d * 4u] = pack_n(n, src_shade[s * 4u] & 0xC0000000u);
+    dst_shade[d * 4u + 1u] = pack_n(t, src_shade[s * 4u + 1u] & 0xC0000000u);
+    dst_shade[d * 4u + 2u] = src_shade[s * 4u + 2u];
+    dst_shade[d * 4u + 3u] = src_shade[s * 4u + 3u];
+}
+"#
+
+/// Copies queued elements (a list of indices, then their words) into a mirrored array.
+pub const SCATTER_CS: str = r#"
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Src { uint src[]; };
+layout(std430, binding = 1) writeonly buffer Dst { uint dst[]; };
+void main() {
+    uint k = gl_GlobalInvocationID.x, at = uint(pc[0].x), count = uint(pc[0].y), stride = uint(pc[0].z);
+    if (k >= count) return;
+    uint to = src[at + k] * stride, from = at + count + k * stride;
+    for (uint i = 0u; i < stride; ++i) dst[to + i] = src[from + i];
+}
+"#

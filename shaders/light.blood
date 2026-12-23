@@ -1,0 +1,377 @@
+namespace crimson
+
+/// Assign lights to view-space froxels. Each cluster stores a count and up to 127 indices.
+pub const CLUSTER_CS: str = r#"
+layout(local_size_x = 16, local_size_y = 9, local_size_z = 1) in;
+layout(std430, binding = 3) readonly buffer Lights { Light lights[]; };
+layout(std430, binding = 4) writeonly buffer Clusters { uint clusters[]; };
+shared uint slice_lights[1024];
+shared uint slice_count;
+float slice_z(float k) { return k <= 0.0 ? 0.0 : exp2((k - F.cluster.y) / F.cluster.x); }
+void main() {
+    ivec3 c = ivec3(gl_GlobalInvocationID);
+    float z0 = slice_z(float(c.z)), z1 = slice_z(float(c.z + 1));
+    uint total = uint(F.cluster.z);
+    // Every invocation of the group shares a depth slice: gather its lights once.
+    if (gl_LocalInvocationIndex == 0u) slice_count = 0u;
+    barrier();
+    for (uint i = gl_LocalInvocationIndex; i < total; i += 144u) {
+        vec4 p = lights[i].position;
+        float z = -(F.view * vec4(p.xyz, 1.0)).z;
+        if (lights[i].color.w >= 0.0 && z + p.w >= z0 && z - p.w <= z1) {
+            uint n = atomicAdd(slice_count, 1u);
+            if (n < 1024u) slice_lights[n] = i;
+        }
+    }
+    barrier();
+    vec2 a = (vec2(c.xy) / vec2(CLUSTERS.xy) * 2.0 - 1.0) / vec2(F.proj[0][0], F.proj[1][1]);
+    vec2 b = (vec2(c.xy + 1) / vec2(CLUSTERS.xy) * 2.0 - 1.0) / vec2(F.proj[0][0], F.proj[1][1]);
+    vec3 lo = vec3(min(a * z0, a * z1), -z1);
+    vec3 hi = vec3(max(b * z0, b * z1), -z0);
+    vec3 center = (lo + hi) * 0.5;
+    float bound = length(hi - lo) * 0.5;
+    uint base = uint(c.x + CLUSTERS.x * (c.y + CLUSTERS.y * c.z)) * (CLUSTER_MAX + 1u);
+    uint n = 0u;
+    uint candidates = min(slice_count, 1024u);
+    for (uint k = 0u; k < candidates && n < CLUSTER_MAX; k++) {
+        uint i = slice_lights[k];
+        Light l = lights[i];
+        vec3 p = (F.view * vec4(l.position.xyz, 1.0)).xyz;
+        vec3 q = clamp(p, lo, hi) - p;
+        if (dot(q, q) > l.position.w * l.position.w) continue;
+        if (l.direction.w > -1.5) {
+            // Cone against the cluster's bounding sphere.
+            vec3 d = mat3(F.view) * l.direction.xyz;
+            vec3 v = center - p;
+            float along = dot(v, d);
+            float sin_o = sqrt(max(0.0, 1.0 - l.direction.w * l.direction.w));
+            float side = l.direction.w * sqrt(max(0.0, dot(v, v) - along * along)) - along * sin_o;
+            if (side > bound || along > bound + l.position.w || along < -bound) continue;
+        }
+        clusters[base + 1u + n] = i;
+        n++;
+    }
+    clusters[base] = n;
+}
+"#
+
+/// Shadows, clustered lights, sun, sky and the BRDF. Used by the deferred resolve, the volumetrics
+/// and the transparent pass.
+pub const GLSL_SHADOW: str = r#"
+layout(std430, binding = 3) readonly buffer Lights { Light lights[]; };
+layout(std430, binding = 4) readonly buffer Clusters { uint clusters[]; };
+layout(std430, binding = 9) readonly buffer LocalShadows { mat4 local_vp[]; };
+layout(std430, binding = 11) readonly buffer Irradiance { vec4 sh[9]; };
+layout(binding = 15) uniform sampler2DArrayShadow t_cascades;
+layout(binding = 16) uniform sampler2DArrayShadow t_local;
+layout(binding = 29) uniform sampler2DArray t_cascades_raw;
+
+uint cluster_at(vec2 uv, float z) {
+    ivec3 c = ivec3(uv * vec2(CLUSTERS.xy), log2(max(z, 1e-4)) * F.cluster.x + F.cluster.y);
+    c = clamp(c, ivec3(0), CLUSTERS - 1);
+    return uint(c.x + CLUSTERS.x * (c.y + CLUSTERS.y * c.z)) * (CLUSTER_MAX + 1u);
+}
+vec2 vogel(int i, int n, float phi) {
+    float r = sqrt((float(i) + 0.5) / float(n));
+    float a = float(i) * 2.399963 + phi;
+    return r * vec2(cos(a), sin(a));
+}
+int pick_cascade(vec3 world, float margin, out vec3 uvz) {
+    for (int i = 0; i < 4; i++) {
+        vec3 p = (F.cascade_vp[i] * vec4(world, 1.0)).xyz;
+        uvz = vec3(p.xy * 0.5 + 0.5, p.z);
+        if (all(lessThan(abs(p.xy), vec2(1.0 - margin))) && p.z > 0.0) return i;
+    }
+    return -1;
+}
+// One tap with hardware 2x2 filtering, for fog and distant uses.
+float sun_shadow_fast(vec3 world) {
+    if (F.sun_color.w < 0.5) return 1.0;
+    vec3 p;
+    int c = pick_cascade(world, 0.01, p);
+    return c < 0 ? 1.0 : texture(t_cascades, vec4(p.xy, float(c), p.z + 0.0005));
+}
+// Percentage-closer soft shadows: the penumbra widens with the distance to the blocker.
+float sun_shadow(vec3 world, vec3 n, vec2 pixel) {
+    if (F.sun_color.w < 0.5) return 1.0;
+    float nl = saturate(dot(n, F.sun_dir.xyz));
+    float noise = ign(pixel, F.clip.z);
+    vec3 p;
+    int c = pick_cascade(world, 0.02 + 0.06 * noise, p);
+    if (c < 0) return 1.0;
+    float texel = F.cascade_texel[c];
+    vec3 moved = world + n * texel * (1.0 + 2.0 * sqrt(1.0 - nl * nl));
+    p = (F.cascade_vp[c] * vec4(moved, 1.0)).xyz;
+    p.xy = p.xy * 0.5 + 0.5;
+    float inv = 1.0 / float(textureSize(t_cascades_raw, 0).x);
+    float phi = noise * 6.2831853;
+    float range = F.cascade_range[c];
+    // Search as wide as the penumbra of a blocker 30 units away, but no wider than the cascade allows.
+    float search = clamp(F.sun_dir.w * 30.0 / texel, 4.0, 24.0) * inv;
+    float sum = 0.0, hits = 0.0;
+    for (int i = 0; i < 12; i++) {
+        float d = textureLod(t_cascades_raw, vec3(p.xy + vogel(i, 12, phi) * search, float(c)), 0.0).r;
+        if (d > p.z) { sum += d; hits += 1.0; }
+    }
+    if (hits < 0.5) return 1.0;
+    float gap = (sum / hits - p.z) * range;
+    float radius = clamp(gap * F.sun_dir.w / texel, 2.2, 24.0) * inv;
+    float bias = radius / inv * texel / range * sqrt(1.0 - nl * nl) / max(nl, 0.15) * 0.5;
+    float lit = 0.0;
+    for (int i = 0; i < 16; i++) lit += texture(t_cascades, vec4(p.xy + vogel(i, 16, phi) * radius, float(c), p.z + bias));
+    return lit / 16.0;
+}
+int cube_face(vec3 d) {
+    vec3 a = abs(d);
+    if (a.x >= a.y && a.x >= a.z) return d.x > 0.0 ? 0 : 1;
+    if (a.y >= a.z) return d.y > 0.0 ? 2 : 3;
+    return d.z > 0.0 ? 4 : 5;
+}
+float local_shadow(Light l, vec3 world, vec3 n, vec3 to_light, float dist, float phi, int taps) {
+    int layer = int(l.params.z);
+    if (layer < 0) return 1.0;
+    if (l.params.w > 0.5) layer += cube_face(world - l.position.xyz);
+    vec3 moved = world + (n * 1.5 + to_light) * dist * F.cluster.w * 2.0;
+    vec4 p = local_vp[layer] * vec4(moved, 1.0);
+    vec3 q = p.xyz / p.w;
+    q.xy = q.xy * 0.5 + 0.5;
+    if (taps == 1) return texture(t_local, vec4(q.xy, float(layer), q.z));
+    float radius = F.cluster.w * (1.5 + 40.0 * l.color.w / max(dist, 0.1));
+    float lit = 0.0;
+    for (int i = 0; i < taps; i++) {
+        vec2 uv = clamp(q.xy + vogel(i, taps, phi) * radius, vec2(F.cluster.w * 0.5), vec2(1.0 - F.cluster.w * 0.5));
+        lit += texture(t_local, vec4(uv, float(layer), q.z));
+    }
+    return lit / float(taps);
+}
+// Inverse-square falloff windowed to reach zero at the light's range, times the spot cone.
+float light_falloff(Light l, vec3 to_light, float d2) {
+    float w = d2 / (l.position.w * l.position.w);
+    float window = sq(saturate(1.0 - w * w));
+    float cone = 1.0;
+    if (l.direction.w > -1.5) cone = sq(saturate(dot(-to_light, l.direction.xyz) * l.params.x + l.params.y));
+    return window * cone / max(d2, max(l.color.w * l.color.w, 1e-4));
+}
+vec3 sky_irradiance(vec3 n) {
+    vec3 e = sh[0].rgb * 0.282095
+        + 0.488603 * (sh[1].rgb * n.y + sh[2].rgb * n.z + sh[3].rgb * n.x)
+        + 1.092548 * (sh[4].rgb * n.x * n.y + sh[5].rgb * n.y * n.z + sh[7].rgb * n.x * n.z)
+        + 0.315392 * sh[6].rgb * (3.0 * n.z * n.z - 1.0)
+        + 0.546274 * sh[8].rgb * (n.x * n.x - n.y * n.y);
+    return max(e, vec3(0.0));
+}
+"#
+
+pub const GLSL_SHADING: str = r#"
+layout(binding = 17) uniform sampler2D t_brdf;
+layout(binding = 18) uniform samplerCube t_env;
+
+struct Shade {
+    vec3 world, n, v;
+    vec3 diffuse, f0;
+    float roughness, nv, ext, model;
+    vec3 energy;     // multiple-scattering compensation
+    vec2 dfg;
+};
+Shade make_shade(vec3 world, vec3 n, vec3 v, vec3 albedo, float metallic, float roughness, float ext, float model) {
+    Shade s;
+    s.world = world; s.n = n; s.v = v;
+    s.diffuse = albedo * (1.0 - metallic);
+    s.f0 = mix(vec3(0.04), albedo, metallic);
+    s.roughness = roughness;
+    s.nv = clamp(dot(n, v), 1e-3, 1.0);
+    s.ext = ext; s.model = model;
+    s.dfg = textureLod(t_brdf, vec2(s.nv, roughness), 0.0).rg;
+    s.energy = 1.0 + s.f0 * (1.0 / max(s.dfg.x + s.dfg.y, 0.05) - 1.0);
+    return s;
+}
+float ggx(float nh, float a) { return a * a / (PI * sq(nh * nh * (a * a - 1.0) + 1.0)); }
+float smith(float nv, float nl, float a) {
+    float a2 = a * a;
+    return 0.5 / max(nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2), 1e-5);
+}
+// Radiance leaving the surface towards the viewer per unit of irradiance arriving along l.
+// `spread` widens the lobe to stand in for the light's solid angle.
+vec3 brdf(Shade s, vec3 l, float spread) {
+    float nl = dot(s.n, l);
+    vec3 r = vec3(0.0);
+    if (nl > 0.0) {
+        vec3 h = normalize(s.v + l);
+        float nh = saturate(dot(s.n, h)), vh = saturate(dot(s.v, h));
+        float a = max(sq(s.roughness), 2e-3);
+        float wide = saturate(a + spread);
+        vec3 f = s.f0 + (1.0 - s.f0) * pow(1.0 - vh, 5.0);
+        float d = ggx(nh, wide) * sq(a / wide);
+        r = (s.diffuse * (1.0 - f) / PI + f * d * smith(s.nv, nl, a) * s.energy) * nl;
+        if (s.model == MODEL_CLEARCOAT) {
+            float fc = (0.04 + 0.96 * pow(1.0 - vh, 5.0)) * s.ext;
+            float ac = saturate(0.01 + spread);
+            r = r * (1.0 - fc) + fc * ggx(nh, ac) * sq(0.01 / ac) * smith(s.nv, nl, 0.01) * nl;
+        }
+    }
+    if (s.model == MODEL_FOLIAGE) {
+        // Thin translucency: wrapped back lighting tinted by the leaf.
+        r += s.diffuse * s.ext / PI * (saturate(-nl) * 0.6 + 0.4 * pow(saturate(dot(-s.v, l)), 6.0));
+    }
+    return r;
+}
+vec3 shade_sun(Shade s, float shadow) {
+    return brdf(s, F.sun_dir.xyz, F.sun_dir.w * 0.5) * F.sun_color.rgb * shadow;
+}
+vec3 shade_local(Shade s, vec2 uv, float z, vec2 pixel) {
+    vec3 sum = vec3(0.0);
+    uint base = cluster_at(uv, z);
+    uint n = min(clusters[base], CLUSTER_MAX);
+    float phi = ign(pixel, F.clip.z + 7.0) * 6.2831853;
+    for (uint k = 0u; k < n; k++) {
+        Light l = lights[clusters[base + 1u + k]];
+        vec3 d = l.position.xyz - s.world;
+        float d2 = dot(d, d);
+        if (d2 > l.position.w * l.position.w) continue;
+        float dist = sqrt(d2);
+        vec3 to = d / dist;
+        float fall = light_falloff(l, to, d2);
+        if (fall <= 0.0) continue;
+        vec3 f = brdf(s, to, saturate(l.color.w / (dist * 3.0)));
+        if (max(f.r, max(f.g, f.b)) <= 0.0) continue;
+        sum += f * l.color.rgb * fall * local_shadow(l, s.world, s.n, to, dist, phi, 8);
+    }
+    return sum;
+}
+// Sky light. `ao` scales diffuse, `bounce` adds indirect light, `reflection` (rgb, confidence)
+// replaces the sky where the screen knows better.
+vec3 shade_ambient(Shade s, float ao, vec3 bounce, vec4 reflection) {
+    vec3 r = reflect(-s.v, s.n);
+    r = mix(r, s.n, s.roughness * s.roughness * 0.6);
+    float levels = float(textureQueryLevels(t_env) - 1);
+    vec3 env = textureLod(t_env, r, s.roughness * levels).rgb;
+    // Lagarde's specular occlusion, and the horizon check for normal-mapped reflections.
+    float so = saturate(pow(s.nv + ao, exp2(-16.0 * s.roughness - 1.0)) - 1.0 + ao);
+    env = mix(env * so, reflection.rgb, reflection.a);
+    vec3 fss = s.f0 * s.dfg.x + s.dfg.y;
+    vec3 spec = env * fss * s.energy;
+    vec3 diff = (sky_irradiance(s.n) * ao + bounce) * s.diffuse * (1.0 - fss);
+    if (s.model == MODEL_CLEARCOAT) {
+        float fc = (0.04 + 0.96 * pow(1.0 - s.nv, 5.0)) * s.ext;
+        vec3 coat = textureLod(t_env, reflect(-s.v, s.n), 0.1 * levels).rgb * so;
+        coat = mix(coat, reflection.rgb, reflection.a);
+        return (diff + spec) * (1.0 - fc) + coat * fc;
+    }
+    if (s.model == MODEL_FOLIAGE) diff += sky_irradiance(-s.n) * ao * s.diffuse * s.ext * 0.5;
+    return diff + spec;
+}
+"#
+
+/// Bindings of the G-buffer for screen-space passes.
+pub const GLSL_GBUFFER: str = r#"
+layout(binding = 8) uniform sampler2D t_depth;
+layout(binding = 9) uniform sampler2D t_albedo;
+layout(binding = 10) uniform sampler2D t_normal;
+layout(binding = 11) uniform sampler2D t_material;
+layout(binding = 12) uniform sampler2D t_emissive;
+layout(binding = 13) uniform sampler2D t_velocity;
+"#
+
+/// Deferred resolve: one dispatch lights every opaque pixel and fills in the sky.
+pub const RESOLVE_CS: str = r#"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0, rgba16f) writeonly uniform image2D dst;
+layout(binding = 23) uniform sampler2D t_indirect;    // half res: bounce rgb, visibility
+layout(binding = 24) uniform sampler2D t_reflection;
+
+// Joint bilateral upsample of the half-resolution indirect buffer.
+vec4 fetch_indirect(vec2 uv, float z, vec3 n) {
+    vec2 size = vec2(textureSize(t_indirect, 0));
+    vec2 p = uv * size - 0.5;
+    ivec2 base = ivec2(floor(p));
+    vec2 f = p - vec2(base);
+    vec4 sum = vec4(0.0);
+    float total = 0.0;
+    for (int i = 0; i < 4; i++) {
+        ivec2 o = ivec2(i & 1, i >> 1);
+        ivec2 q = clamp(base + o, ivec2(0), ivec2(size) - 1);
+        ivec2 full = min(q * 2 + 1, ivec2(F.screen.xy) - 1);
+        float zq = linear_depth(texelFetch(t_depth, full, 0).r);
+        vec3 nq = oct_decode(texelFetch(t_normal, full, 0).rg);
+        vec2 b = mix(1.0 - f, f, vec2(o));
+        float w = (b.x * b.y + 0.01) * exp(-abs(zq - z) / z * 40.0) * pow(saturate(dot(n, nq)), 8.0) + 1e-6;
+        sum += texelFetch(t_indirect, q, 0) * w;
+        total += w;
+    }
+    return sum / total;
+}
+// A short march through the depth buffer catches the contact shadows cascades are too coarse for.
+float contact_shadow(vec3 world, vec3 n, float z, vec2 pixel) {
+    vec3 o = world + n * z * 0.002;
+    float len = 0.03 * z + 0.05;
+    float noise = ign(pixel, F.clip.z + 3.0);
+    const int N = 10;
+    for (int i = 0; i < N; i++) {
+        vec3 p = o + F.sun_dir.xyz * len * (float(i) + noise) / float(N);
+        vec4 c = F.view_proj * vec4(p, 1.0);
+        vec2 uv = c.xy / c.w * 0.5 + 0.5;
+        if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return 1.0;
+        float scene = linear_depth(textureLod(t_depth, uv, 0.0).r);
+        float behind = c.w - scene;
+        if (behind > 0.003 * z && behind < 0.12 + 0.02 * z) return 0.0;
+    }
+    return 1.0;
+}
+vec3 stars(vec3 d) {
+    vec3 p = d * 220.0;
+    vec3 cell = floor(p);
+    vec3 h = fract(sin(vec3(dot(cell, vec3(127.1, 311.7, 74.7)), dot(cell, vec3(269.5, 183.3, 246.1)), dot(cell, vec3(113.5, 271.9, 124.6)))) * 43758.5453);
+    float dist = length(fract(p) - 0.2 - 0.6 * h);
+    float bright = step(0.985, h.x) * (1.0 - smoothstep(0.0, 0.22, dist));
+    return mix(vec3(1.0, 0.75, 0.5), vec3(0.6, 0.75, 1.0), h.y) * bright * (0.3 + h.z);
+}
+vec3 sky_color(vec3 d) {
+    vec3 L = sky_radiance(d) * pc[0].rgb * F.ambient.rgb;
+    float horizon = smoothstep(-0.02, 0.06, d.y);
+    L += F.sky.w * (vec3(0.35, 0.5, 1.0) * (0.6 + 0.4 * d.y) * F.ambient.rgb + stars(d) * 60.0 * horizon);
+    // Limb-darkened sun disc, spread wide enough to stay stable under TAA.
+    float c = dot(d, F.sun_dir.xyz);
+    float edge = cos(atan(F.sun_dir.w));
+    if (c > edge && d.y > -0.01) {
+        float mu = sqrt(saturate(1.0 - sq((1.0 - c) / (1.0 - edge))));
+        vec3 T = sun_transmittance(vec3(0.0, camera_height_km(), 0.0), d);
+        L += pc[1].rgb * T * (0.4 + 0.6 * mu);
+    }
+    return L;
+}
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(at, ivec2(F.screen.xy)))) return;
+    vec2 uv = (vec2(at) + 0.5) * F.screen.zw;
+    float depth = texelFetch(t_depth, at, 0).r;
+    if (depth == 0.0) {
+        vec3 d = view_ray(uv);
+        vec3 sky = apply_fog(sky_color(d), F.camera.xyz + d * 2e4, uv, 2e4);
+        imageStore(dst, at, vec4(min(sky, vec3(6e4)), 1.0));
+        return;
+    }
+    vec3 world = world_from_depth(uv, depth);
+    float z = linear_depth(depth);
+    vec3 v = normalize(F.camera.xyz - world);
+    vec4 albedo = texelFetch(t_albedo, at, 0);
+    vec4 mat = texelFetch(t_material, at, 0);
+    vec3 n = oct_decode(texelFetch(t_normal, at, 0).rg);
+    Shade s = make_shade(world, n, v, albedo.rgb, mat.g, mat.r, mat.b, round(mat.a * 4.0));
+    vec2 pixel = vec2(at);
+
+    vec3 color = texelFetch(t_emissive, at, 0).rgb;
+    float nl = dot(n, F.sun_dir.xyz);
+    if (nl > 0.0 || s.model == MODEL_FOLIAGE) {
+        float shadow = sun_shadow(world, nl > 0.0 ? n : -n, pixel);
+        if (shadow > 0.0 && nl > 0.0 && F.quality.w > 0.5) shadow *= contact_shadow(world, n, z, pixel);
+        if (shadow > 0.0) color += shade_sun(s, shadow);
+    }
+    color += shade_local(s, uv, z, pixel);
+    vec4 ind = fetch_indirect(uv, z, n);
+    float vis = mix(1.0, ind.a, F.quality.x) * albedo.a;
+    vec4 refl = F.quality.z > 0.0 ? texelFetch(t_reflection, at, 0) : vec4(0.0);
+    color += shade_ambient(s, vis, ind.rgb * F.quality.y, refl);
+    color = apply_fog(aerial_perspective(color, world), world, uv, z);
+    imageStore(dst, at, vec4(min(color, vec3(6e4)), 1.0));
+}
+"#

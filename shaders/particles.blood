@@ -1,0 +1,194 @@
+namespace crimson
+
+pub const GLSL_PARTICLE: str = r#"
+struct Particle {
+    vec4 position;   // xyz, age in seconds
+    vec4 velocity;   // xyz, lifetime (0 = free slot)
+    vec4 light;      // incoming light, random number
+};
+"#
+
+/// One dispatch per emitter: spawn into a ring of slots, move, collide with the depth buffer and
+/// gather light once per particle, so drawing stays cheap however much they overlap.
+pub const PARTICLE_CS: str = r#"
+layout(local_size_x = 64) in;
+layout(std430, binding = 8) buffer Particles { Particle particles[]; };
+// pc[0] first slot, capacity, ring head, spawn count   pc[1] position, radius
+// pc[2] direction, cos(spread)                         pc[3] lifetime min max, speed min max
+// pc[4] acceleration, drag                             pc[5] turbulence, bounce (< 0: off), lit, reset
+// pc[6] last frame's position
+uvec3 pcg(uvec3 v) {
+    v = v * 1664525u + 1013904223u;
+    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+    v ^= v >> 16u;
+    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+    return v;
+}
+vec3 random3(uvec3 v) { return vec3(pcg(v) >> 8u) / 16777216.0; }
+// The curl of a few sines: swirls without bunching particles together.
+vec3 swirl(vec3 p, float t) {
+    vec3 a = p * 2.1 + vec3(0.0, -t * 1.3, t * 0.4), b = p.yzx * 4.7 + vec3(t * 0.9, 0.0, -t * 1.7);
+    return vec3(cos(a.y) - sin(a.z), cos(a.z) - sin(a.x), cos(a.x) - sin(a.y))
+         + 0.5 * vec3(cos(b.y) - sin(b.z), cos(b.z) - sin(b.x), cos(b.x) - sin(b.y));
+}
+vec3 incoming(vec3 p) {
+    vec3 sum = 0.5 * (sky_irradiance(vec3(0.0, 1.0, 0.0)) + sky_irradiance(vec3(0.0, -1.0, 0.0)));
+    sum += F.sun_color.rgb * sun_shadow_fast(p) * 0.5 / PI;
+    vec4 c = F.view_proj_nj * vec4(p, 1.0);
+    vec2 uv = c.xy / c.w * 0.5 + 0.5;
+    if (c.w <= 0.0 || any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return sum;
+    uint base = cluster_at(uv, c.w);
+    uint n = min(clusters[base], CLUSTER_MAX);
+    for (uint k = 0u; k < n; k++) {
+        Light l = lights[clusters[base + 1u + k]];
+        vec3 d = l.position.xyz - p;
+        float d2 = max(dot(d, d), 0.04);
+        if (d2 > l.position.w * l.position.w) continue;
+        float dist = sqrt(d2);
+        vec3 to = d / dist;
+        float fall = light_falloff(l, to, d2);
+        if (fall > 0.0) sum += l.color.rgb * fall * local_shadow(l, p, to, to, dist, 0.0, 1) * 0.5 / PI;
+    }
+    return sum;
+}
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint capacity = uint(pc[0].y);
+    if (i >= capacity) return;
+    uint at = uint(pc[0].x) + i;
+    Particle p = particles[at];
+    if (pc[5].w > 0.5) p.velocity.w = 0.0;
+    float dt = F.clip.w;
+    uint turn = (i + capacity - uint(pc[0].z)) % capacity;
+    if (turn < uint(pc[0].w)) {
+        uint frame = uint(F.clip.z);
+        vec3 a = random3(uvec3(at, frame, 1u)), b = random3(uvec3(at, frame, 2u)), c = random3(uvec3(at, frame, 3u));
+        float z = mix(1.0, pc[2].w, a.x), phi = a.y * 2.0 * PI;
+        vec3 dir = basis_from(pc[2].xyz) * vec3(sqrt(max(1.0 - z * z, 0.0)) * vec2(cos(phi), sin(phi)), z);
+        float up = b.x * 2.0 - 1.0, turnaround = b.y * 2.0 * PI;
+        vec3 ball = vec3(sqrt(max(1.0 - up * up, 0.0)) * vec2(cos(turnaround), sin(turnaround)), up) * pow(b.z, 1.0 / 3.0);
+        // Births are spread over the frame, so fast emitters leave no gaps.
+        p.position = vec4(mix(pc[1].xyz, pc[6].xyz, a.z) + ball * pc[1].w, 0.0);
+        p.velocity = vec4(dir * mix(pc[3].z, pc[3].w, c.y), mix(pc[3].x, pc[3].y, c.x));
+        p.light = vec4(0.0, 0.0, 0.0, c.z);
+        dt *= a.z;
+    }
+    if (p.velocity.w <= 0.0) { particles[at].velocity.w = 0.0; return; }
+    p.position.w += dt;
+    if (p.position.w >= p.velocity.w) { particles[at].velocity.w = 0.0; return; }
+    vec3 v = p.velocity.xyz + pc[4].xyz * dt;
+    if (pc[5].x > 0.0) v += swirl(p.position.xyz, F.camera.w) * pc[5].x * dt;
+    v *= exp(-pc[4].w * dt);
+    vec3 next = p.position.xyz + v * dt;
+    if (pc[5].y >= 0.0) {
+        vec4 c = F.view_proj * vec4(next, 1.0);
+        vec2 uv = c.xy / c.w * 0.5 + 0.5;
+        if (c.w > 0.0 && all(greaterThan(uv, vec2(0.0))) && all(lessThan(uv, vec2(1.0)))) {
+            float behind = c.w - linear_depth(textureLod(t_depth, uv, 0.0).r);
+            if (behind > 0.0 && behind < 0.3 + length(v) * dt) {
+                vec3 n = oct_decode(textureLod(t_normal, uv, 0.0).rg);
+                float into = dot(v, n);
+                if (into < 0.0) v = (v - n * into) * 0.85 - n * into * pc[5].y;
+                next = p.position.xyz + v * dt;
+            }
+        }
+    }
+    p.position.xyz = next;
+    p.velocity.xyz = v;
+    if (pc[5].z > 0.5) p.light.rgb = incoming(next);
+    particles[at] = p;
+}
+"#
+
+pub const PARTICLE_VS: str = r#"
+layout(std430, binding = 8) readonly buffer Particles { Particle particles[]; };
+// pc[0] first slot, size at birth, size at death, stretch   pc[1], pc[2] color at birth and death
+// pc[3] softness, texture, glow
+out gl_PerVertex { vec4 gl_Position; };
+layout(location = 0) out vec2 corner;
+layout(location = 1) flat out vec4 tint;
+layout(location = 2) flat out vec3 world;
+layout(location = 3) flat out float seed;
+layout(location = 4) out float depth;
+void main() {
+    Particle p = particles[uint(pc[0].x) + uint(gl_InstanceID)];
+    gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
+    if (p.velocity.w <= 0.0) return;
+    vec3 center = (F.view * vec4(p.position.xyz, 1.0)).xyz;
+    float age = p.position.w / p.velocity.w;
+    float size = mix(pc[0].y, pc[0].z, age);
+    if (center.z > -F.clip.x - size) return;
+    const vec2 CORNERS[6] = vec2[](vec2(-1, -1), vec2(1, -1), vec2(1, 1), vec2(-1, -1), vec2(1, 1), vec2(-1, 1));
+    corner = CORNERS[gl_VertexID];
+    float angle = p.light.w * 6.2831853;
+    vec2 along = vec2(cos(angle), sin(angle));
+    float reach = size;
+    if (pc[0].w > 0.0) {
+        vec2 v = (mat3(F.view) * p.velocity.xyz).xy;
+        float speed = length(v);
+        if (speed > 1e-4) along = v / speed;
+        reach += speed * pc[0].w;
+    }
+    // Never thinner than a pixel: fade instead, or small sparks would flicker.
+    float pixel = -center.z / (F.proj[1][1] * F.screen.y * 0.5);
+    float wide = max(size, pixel), tall = max(reach, pixel);
+    center.xy += along * corner.y * tall + vec2(-along.y, along.x) * corner.x * wide;
+    tint = mix(pc[1], pc[2], age);
+    tint.a *= smoothstep(0.0, 0.08, age) * (size / wide) * (reach / tall);
+    if (pc[3].z < 0.5) tint.rgb *= p.light.rgb;
+    world = p.position.xyz;
+    seed = p.light.w * 64.0 + age * 1.5;
+    depth = -center.z;
+    gl_Position = F.proj * vec4(center, 1.0);
+}
+"#
+
+pub const PARTICLE_FS: str = r#"
+layout(binding = 8) uniform sampler2D t_depth;
+layout(location = 0) in vec2 corner;
+layout(location = 1) flat in vec4 tint;
+layout(location = 2) flat in vec3 world;
+layout(location = 3) flat in float seed;
+layout(location = 4) in float depth;
+layout(location = 0) out vec4 o_accum;
+layout(location = 1) out float o_reveal;
+float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+float value(vec2 p) {
+    vec2 i = floor(p), f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y);
+}
+void main() {
+    float scene = linear_depth(texelFetch(t_depth, ivec2(gl_FragCoord.xy), 0).r);
+    float fade = saturate((scene - depth) / max(pc[3].x, 1e-3));
+    if (fade <= 0.0) discard;
+    vec4 c = tint;
+    uint map = uint(pc[3].y);
+    if (map != 0u) {
+        vec2 uv = corner * 0.5 + 0.5;
+        c *= fetch_srgb(map, uv, dFdx(uv), dFdy(uv));
+    } else {
+        float r = dot(corner, corner);
+        float body = saturate(1.0 - r);
+        if (pc[3].z < 0.5) {
+            float n = value(corner * 1.6 + seed) * 0.6 + value(corner * 3.7 - seed) * 0.3 + value(corner * 8.0 + seed) * 0.1;
+            body *= saturate(n * 2.2 - 0.45);
+        } else body *= body;
+        c.a *= body;
+    }
+    c.a = saturate(c.a * fade);
+    if (c.a < 0.002) discard;
+    vec2 uv = gl_FragCoord.xy * F.screen.zw;
+    if (pc[3].z > 0.5) {
+        // Glow adds light; fog dims it without adding its own.
+        vec3 dim = max(apply_fog(c.rgb, world, uv, depth) - apply_fog(vec3(0.0), world, uv, depth), vec3(0.0));
+        o_accum = vec4(dim * c.a, 0.0);
+        o_reveal = 0.0;
+        return;
+    }
+    vec3 lit = min(apply_fog(c.rgb, world, uv, depth), vec3(1e4));
+    float w = c.a * clamp(0.03 / (1e-5 + pow(depth / 200.0, 4.0)), 1e-2, 3e3);
+    o_accum = vec4(lit * c.a, c.a) * w;
+    o_reveal = c.a;
+}
+"#

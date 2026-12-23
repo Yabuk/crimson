@@ -1,0 +1,124 @@
+namespace crimson
+
+/// Eight-bit RGBA pixels, rows from the top.
+pub struct TextureData {
+    pub width: u32
+    pub height: u32
+    pub pixels: Vec<u8>
+}
+
+/// How texel values are interpreted.
+@derive(Copy, Eq)
+pub enum TextureKind {
+    /// sRGB-encoded color with linear alpha.
+    Color
+    /// Linear data: normals, roughness, masks.
+    Data
+}
+
+/// A material texture. The all-zero handle means "none".
+@derive(Copy, Eq)
+pub struct TextureId {
+    pub bits: u32
+}
+
+pub const NO_TEXTURE: TextureId = TextureId { bits: 0 }
+
+/// Fill a texture by evaluating `texel(u, v)` at every texel center; returns RGBA in [0, 1].
+pub fn TextureData.generate(size: u32, texel: (f32, f32) -> [f32; 4]) -> TextureData {
+    let pixels: Vec<u8> = Vec.with_capacity(size.to_u64() * size.to_u64() * 4)
+    let inv = 1.0 / size.to_f32()
+    for y in 0..size {
+        for x in 0..size {
+            let c = texel((x.to_f32() + 0.5) * inv, (y.to_f32() + 0.5) * inv)
+            for k in 0..4 { pixels.push((c[k].max(0.0).min(1.0) * 255.0 + 0.5).to_u8()) }
+        }
+    }
+    TextureData { width: size, height: size, pixels }
+}
+
+/// Decode PNG, JPEG, WebP, GIF, BMP or QOI.
+pub fn TextureData.decode(bytes: [u8]) -> TextureData fails { image.Error } {
+    let img = image.decode(bytes, image.Caps {})?
+    let width = img.w
+    let height = img.h
+    TextureData { width, height, pixels: img.pixels.clone() }
+}
+
+const CLASS_SIZES: [u32; 4] = [256, 512, 1024, 2048]
+
+/// Eight texture arrays (four sizes, color and data) that grow by doubling. OpenGL has no portable
+/// bindless textures; arrays give every material the same bindings, which is what lets one
+/// indirect multi-draw cover the whole scene.
+priv struct TexturePool {
+    arrays: Vec<Texture>
+    layers: Vec<RangeAllocator>
+}
+
+priv fn new_material_array(class: u64, layers: u32) -> Texture needs { Gl } {
+    let size = CLASS_SIZES[class % 4]
+    let format = if class < 4 { GL_SRGB8_ALPHA8 } else { GL_RGBA8 }
+    let t = Texture.new_layers(GL_TEXTURE_2D_ARRAY, format, size, size, layers, mip_count(size, size))
+    Gl.texture_param_i(t.id, GL_TEXTURE_WRAP_S, GL_REPEAT.to_i32())
+    Gl.texture_param_i(t.id, GL_TEXTURE_WRAP_T, GL_REPEAT.to_i32())
+    Gl.texture_param_i(t.id, GL_TEXTURE_MAX_ANISOTROPY, 8)
+    t
+}
+
+priv fn new_texture_pool() -> TexturePool needs { Gl } {
+    let arrays: Vec<Texture> = []
+    let layers: Vec<RangeAllocator> = []
+    for class in 0..8 {
+        arrays.push(new_material_array(class, 1))
+        layers.push(RangeAllocator.new())
+    }
+    TexturePool { arrays, layers }
+}
+
+priv fn bind_texture_pool(p: TexturePool) needs { Gl } {
+    for i in 0..8 { p.arrays[i].bind(i.to_u32()) }
+}
+
+priv fn pool_add(mut p: TexturePool, data: TextureData, kind: TextureKind) -> TextureId needs { Gl } fails { image.Error } {
+    let want = std.num.max(data.width, data.height)
+    let class: u64 = 0
+    while class < 3 && CLASS_SIZES[class] < want { class += 1 }
+    let size = CLASS_SIZES[class]
+    if data.width != size || data.height != size {
+        let source = image.Image { w: data.width, h: data.height, pixels: data.pixels.clone() }
+        let scaled = image.resize(source, size, size)?
+        return pool_upload(mut p, class, size, scaled.pixels, kind)
+    }
+    pool_upload(mut p, class, size, data.pixels, kind)
+}
+
+priv fn pool_upload(mut p: TexturePool, class: u64, size: u32, pixels: [u8], kind: TextureKind) -> TextureId needs { Gl } {
+    let slot = if kind is .Color { class } else { class + 4 }
+    let layer = p.layers[slot].alloc(1)
+    if layer >= p.arrays[slot].depth {
+        let old = p.arrays[slot]
+        let grown = new_material_array(slot, old.depth * 2)
+        for level in 0..old.levels {
+            let s = std.num.max(size >> level, 1).to_i32()
+            Gl.copy_image(old.id, GL_TEXTURE_2D_ARRAY, level.to_i32(), 0, 0, 0, grown.id, GL_TEXTURE_2D_ARRAY, level.to_i32(), 0, 0, 0, s, s, old.depth.to_i32())
+        }
+        old.free()
+        p.arrays[slot] = grown
+    }
+    let array = p.arrays[slot]
+    Gl.texture_sub_3d(array.id, 0, 0, 0, layer.to_i32(), size.to_i32(), size.to_i32(), 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels)
+    // Mips for this layer alone, through a view.
+    let view_id: [u32; 1] = [0]
+    Gl.gen_textures(1, mut view_id)
+    Gl.texture_view(view_id[0], GL_TEXTURE_2D_ARRAY, array.id, array.format, 0, array.levels, layer, 1)
+    Gl.generate_mipmap(view_id[0])
+    Gl.delete_textures(1, view_id)
+    TextureId { bits: ((class.to_u32() + 1) << 16) | layer }
+}
+
+priv fn pool_remove(mut p: TexturePool, id: TextureId, kind: TextureKind) {
+    if id.bits == 0 { return }
+    let class = ((id.bits >> 16) - 1).to_u64()
+    let slot = if kind is .Color { class } else { class + 4 }
+    p.layers[slot].release(id.bits & 0xFFFF, 1)
+}

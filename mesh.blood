@@ -1,0 +1,376 @@
+namespace crimson
+
+/// CPU-side triangle geometry, ready for `Renderer.add_mesh`. Attribute arrays are flat and
+/// parallel; `positions` decides the vertex count. Missing normals, tangents and UVs are derived.
+pub struct MeshData {
+    pub positions: Vec<Vec3>
+    pub normals: Vec<Vec3> = []
+    /// xyz is the tangent, w the bitangent sign.
+    pub tangents: Vec<Tangent> = []
+    pub uvs: Vec<Vec2> = []
+    pub indices: Vec<u32>
+    /// Four joint indices per vertex, packed as bytes; empty for rigid meshes.
+    pub joints: Vec<u32> = []
+    /// Four joint weights per vertex, packed as unorm bytes.
+    pub weights: Vec<u32> = []
+}
+
+@derive(Copy)
+pub struct Tangent {
+    pub dir: Vec3
+    pub sign: f32
+}
+
+pub fn MeshData.empty() -> MeshData { MeshData { positions: [], indices: [] } }
+
+pub fn MeshData.triangles(m: MeshData) -> u64 { m.indices.len() / 3 }
+
+priv fn MeshData.push_vertex(mut m: MeshData, p: Vec3, n: Vec3, u: f32, v: f32) {
+    m.positions.push(p)
+    m.normals.push(n)
+    m.uvs.push(vec2(u, v))
+}
+
+priv fn MeshData.push_triangle(mut m: MeshData, a: u32, b: u32, c: u32) {
+    m.indices.push(a)
+    m.indices.push(b)
+    m.indices.push(c)
+}
+
+/// Fill in whatever attributes are missing.
+pub fn MeshData.complete(mut m: MeshData) {
+    let n = m.positions.len()
+    if m.normals.len() != n { m.compute_normals() }
+    if m.uvs.len() != n { m.uvs = [vec2(0.0, 0.0) for _ in 0..n] }
+    if m.tangents.len() != n { m.compute_tangents() }
+}
+
+/// Smooth, area-weighted vertex normals.
+pub fn MeshData.compute_normals(mut m: MeshData) {
+    let acc: Vec<Vec3> = [ZERO3 for _ in 0..m.positions.len()]
+    for t in 0..m.triangles() {
+        let a = m.indices[t * 3]
+        let b = m.indices[t * 3 + 1]
+        let c = m.indices[t * 3 + 2]
+        let p = m.positions[a.to_u64()]
+        let n = m.positions[b.to_u64()].sub(p).cross(m.positions[c.to_u64()].sub(p))
+        acc[a.to_u64()] = acc[a.to_u64()].add(n)
+        acc[b.to_u64()] = acc[b.to_u64()].add(n)
+        acc[c.to_u64()] = acc[c.to_u64()].add(n)
+    }
+    for n in mut acc {
+        n = if n.dot(n) > 0.0 { n.normalize() } else { UP }
+    }
+    m.normals = acc
+}
+
+/// Per-vertex tangents from UV gradients, orthogonalized against the normal. The bitangent points
+/// up the image, against V, as glTF's +Y-up normal maps expect.
+pub fn MeshData.compute_tangents(mut m: MeshData) {
+    let n = m.positions.len()
+    let tan: Vec<Vec3> = [ZERO3 for _ in 0..n]
+    let bit: Vec<Vec3> = [ZERO3 for _ in 0..n]
+    for t in 0..m.triangles() {
+        let ia = m.indices[t * 3].to_u64()
+        let ib = m.indices[t * 3 + 1].to_u64()
+        let ic = m.indices[t * 3 + 2].to_u64()
+        let e1 = m.positions[ib].sub(m.positions[ia])
+        let e2 = m.positions[ic].sub(m.positions[ia])
+        let du1 = m.uvs[ib].x - m.uvs[ia].x
+        let dv1 = m.uvs[ib].y - m.uvs[ia].y
+        let du2 = m.uvs[ic].x - m.uvs[ia].x
+        let dv2 = m.uvs[ic].y - m.uvs[ia].y
+        let det = du1 * dv2 - du2 * dv1
+        if det.abs() < 1.0e-14 { continue }
+        let r = 1.0 / det
+        let tv = e1.scale(dv2 * r).sub(e2.scale(dv1 * r))
+        let bv = e2.scale(du1 * r).sub(e1.scale(du2 * r))
+        let corners: [u64; 3] = [ia, ib, ic]
+        for i in corners {
+            tan[i] = tan[i].add(tv)
+            bit[i] = bit[i].add(bv)
+        }
+    }
+    let out: Vec<Tangent> = Vec.with_capacity(n)
+    for i in 0..n {
+        let nv = m.normals[i]
+        let flat = tan[i].sub(nv.scale(nv.dot(tan[i])))
+        let dir = if flat.length() > 1.0e-12 { flat.normalize() } else { nv.any_perpendicular() }
+        out.push(Tangent { dir, sign: if nv.cross(dir).dot(bit[i]) < 0.0 { 1.0 } else { -1.0 } })
+    }
+    m.tangents = out
+}
+
+/// Append `other`, transformed.
+pub fn MeshData.append(mut m: MeshData, other: MeshData, xf: Mat4) {
+    let base = m.positions.len().to_u32()
+    let normal_xf = xf.inverse()
+    for i in 0..other.positions.len() {
+        let n = other.normals[i]
+        // Transpose of the inverse, applied by rows.
+        let k = normal_xf.m
+        let tn = vec3(k[0] * n.x + k[1] * n.y + k[2] * n.z, k[4] * n.x + k[5] * n.y + k[6] * n.z, k[8] * n.x + k[9] * n.y + k[10] * n.z)
+        m.push_vertex(xf.point(other.positions[i]), tn.normalize(), other.uvs[i].x, other.uvs[i].y)
+    }
+    for i in other.indices { m.indices.push(base + i) }
+}
+
+/// Bounding sphere around the box center.
+pub fn MeshData.bounds(m: MeshData) -> Sphere {
+    if m.positions.len() == 0 { return Sphere { center: ZERO3, radius: 0.0 } }
+    let lo = m.positions[0]
+    let hi = lo
+    for p in m.positions {
+        lo = lo.min(p)
+        hi = hi.max(p)
+    }
+    let center = lo.lerp(hi, 0.5)
+    let r2: f32 = 0.0
+    for p in m.positions {
+        let d = p.sub(center)
+        r2 = r2.max(d.dot(d))
+    }
+    Sphere { center, radius: r2.sqrt() }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Primitives. All are centered on the origin with outward normals and counter-clockwise faces.
+
+/// XZ plane facing +Y, `segments` quads per side, UVs repeating every `1 / uv_scale` units.
+pub fn plane(width: f32, depth: f32, segments: u32, uv_scale: f32) -> MeshData {
+    let m = MeshData.empty()
+    let row = segments + 1
+    for z in 0..row {
+        for x in 0..row {
+            let u = x.to_f32() / segments.to_f32()
+            let v = z.to_f32() / segments.to_f32()
+            m.push_vertex(vec3((u - 0.5) * width, 0.0, (v - 0.5) * depth), UP, u * width * uv_scale, -v * depth * uv_scale)
+        }
+    }
+    for z in 0..segments {
+        for x in 0..segments {
+            let a = z * row + x
+            m.push_triangle(a, a + row, a + 1)
+            m.push_triangle(a + 1, a + row, a + row + 1)
+        }
+    }
+    m
+}
+
+/// Axis-aligned box with per-face UVs in world units times `uv_scale`.
+pub fn cuboid(size: Vec3, uv_scale: f32) -> MeshData {
+    let m = MeshData.empty()
+    let h = size.scale(0.5)
+    for face in 0..6 {
+        let sign: f32 = if face % 2 == 0 { 1.0 } else { -1.0 }
+        let axis = face / 2
+        let n = if axis == 0 { vec3(sign, 0.0, 0.0) } else if axis == 1 { vec3(0.0, sign, 0.0) } else { vec3(0.0, 0.0, sign) }
+        let u = if axis == 1 { vec3(1.0, 0.0, 0.0) } else { UP.cross(n) }
+        let v = n.cross(u)
+        let hu = u.mul(h).dot(u).abs()
+        let hv = v.mul(h).dot(v).abs()
+        let base = m.positions.len().to_u32()
+        for i in 0..4 {
+            let su: f32 = if i == 0 || i == 3 { -1.0 } else { 1.0 }
+            let sv: f32 = if i < 2 { -1.0 } else { 1.0 }
+            let p = n.mul(h).add(u.scale(su * hu)).add(v.scale(sv * hv))
+            m.push_vertex(p, n, (su + 1.0) * hu * uv_scale, (sv + 1.0) * hv * uv_scale)
+        }
+        m.push_triangle(base, base + 1, base + 2)
+        m.push_triangle(base, base + 2, base + 3)
+    }
+    m
+}
+
+/// A closed surface of revolution: `profile` runs from top to bottom as (radius, y) with a normal
+/// per point (nr, ny).
+priv fn revolve(profile: [Vec2], normals: [Vec2], segments: u32) -> MeshData {
+    let m = MeshData.empty()
+    let rings = profile.len().to_u32()
+    let row = segments + 1
+    for r in 0..rings {
+        let p = profile[r.to_u64()]
+        let n = normals[r.to_u64()]
+        for s in 0..row {
+            let u = s.to_f32() / segments.to_f32()
+            let (sn, cs) = (u * std.f32.TAU).sin_cos()
+            let v = 1.0 - r.to_f32() / (rings - 1).to_f32()
+            m.push_vertex(vec3(sn * p.x, p.y, cs * p.x), vec3(sn * n.x, n.y, cs * n.x), u, v)
+        }
+    }
+    for r in 0..rings - 1 {
+        for s in 0..segments {
+            let a = r * row + s
+            if profile[r.to_u64()].x > 1.0e-6 { m.push_triangle(a, a + row, a + 1) }
+            if profile[r.to_u64() + 1].x > 1.0e-6 { m.push_triangle(a + 1, a + row, a + row + 1) }
+        }
+    }
+    m
+}
+
+pub fn sphere(radius: f32, segments: u32) -> MeshData {
+    let profile: Vec<Vec2> = []
+    let normals: Vec<Vec2> = []
+    let rings = std.num.max(segments / 2, 2)
+    for r in 0..rings + 1 {
+        let (sn, cs) = (r.to_f32() / rings.to_f32() * std.f32.PI).sin_cos()
+        let s = if r == 0 || r == rings { 0.0 } else { sn }
+        profile.push(vec2(s * radius, cs * radius))
+        normals.push(vec2(s, cs))
+    }
+    revolve(profile, normals, segments)
+}
+
+/// Capped cylinder along Y. Unequal radii give a cone frustum; `top` 0 gives a cone.
+pub fn cylinder(bottom: f32, top: f32, height: f32, segments: u32) -> MeshData {
+    let h = height * 0.5
+    let slope = vec2(height, bottom - top)
+    let len = (slope.x * slope.x + slope.y * slope.y).sqrt()
+    let side = vec2(slope.x / len, slope.y / len)
+    let up = vec2(0.0, 1.0)
+    let down = vec2(0.0, -1.0)
+    let profile: [Vec2; 6] = [vec2(0.0, h), vec2(top, h), vec2(top, h), vec2(bottom, -h), vec2(bottom, -h), vec2(0.0, -h)]
+    let normals: [Vec2; 6] = [up, up, side, side, down, down]
+    revolve(profile, normals, segments)
+}
+
+pub fn capsule(radius: f32, height: f32, segments: u32) -> MeshData {
+    let profile: Vec<Vec2> = []
+    let normals: Vec<Vec2> = []
+    let quarter = std.num.max(segments / 4, 2)
+    for half in 0u32..2 {
+        let y0 = if half == 0 { height * 0.5 } else { height * -0.5 }
+        for r in 0..quarter + 1 {
+            let t = (r + half * quarter).to_f32() / (quarter * 2).to_f32()
+            let (sn, cs) = (t * std.f32.PI).sin_cos()
+            let s = if (half == 0 && r == 0) || (half == 1 && r == quarter) { 0.0 } else { sn }
+            profile.push(vec2(s * radius, y0 + cs * radius))
+            normals.push(vec2(s, cs))
+        }
+    }
+    revolve(profile, normals, segments)
+}
+
+pub fn torus(major: f32, minor: f32, segments: u32, sides: u32) -> MeshData {
+    let m = MeshData.empty()
+    let row = sides + 1
+    for i in 0..segments + 1 {
+        let u = i.to_f32() / segments.to_f32()
+        let (su, cu) = (u * std.f32.TAU).sin_cos()
+        for j in 0..row {
+            let v = j.to_f32() / sides.to_f32()
+            let (sv, cv) = (v * std.f32.TAU).sin_cos()
+            let n = vec3(su * cv, sv, cu * cv)
+            m.push_vertex(vec3(su * major, 0.0, cu * major).add(n.scale(minor)), n, u * major / minor, v)
+        }
+    }
+    for i in 0..segments {
+        for j in 0..sides {
+            let a = i * row + j
+            m.push_triangle(a, a + row, a + 1)
+            m.push_triangle(a + 1, a + row, a + row + 1)
+        }
+    }
+    m
+}
+
+/// Terrain-style grid whose height comes from `height(x, z)`.
+pub fn heightfield(width: f32, depth: f32, segments: u32, uv_scale: f32, height: (f32, f32) -> f32) -> MeshData {
+    let m = plane(width, depth, segments, uv_scale)
+    for p in mut m.positions {
+        p.y = height(p.x, p.z)
+    }
+    m.compute_normals()
+    m
+}
+
+// ---------------------------------------------------------------------------------------------
+// GPU packing
+
+priv fn snorm10(v: f32) -> u32 {
+    let clamped = v.max(-1.0).min(1.0) * 511.0
+    (if clamped >= 0.0 { clamped + 0.5 } else { clamped - 0.5 }).to_i32().to_u32() & 0x3FF
+}
+
+/// `GL_INT_2_10_10_10_REV`, signed-normalized.
+pub fn pack_snorm_10_10_10_2(v: Vec3, w: f32) -> u32 {
+    let sign: u32 = if w < 0.0 { 0b11 } else { 0b01 }
+    snorm10(v.x) | (snorm10(v.y) << 10) | (snorm10(v.z) << 20) | (sign << 30)
+}
+
+/// Shading stream: packed normal, packed tangent, UV. 16 bytes per vertex.
+pub fn MeshData.pack_shading(m: MeshData) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(m.positions.len() * 4)
+    for i in 0..m.positions.len() {
+        out.push(pack_snorm_10_10_10_2(m.normals[i], 1.0))
+        out.push(pack_snorm_10_10_10_2(m.tangents[i].dir, m.tangents[i].sign))
+        out.push(m.uvs[i].x.to_bits())
+        out.push(m.uvs[i].y.to_bits())
+    }
+    out
+}
+
+pub fn MeshData.pack_positions(m: MeshData) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(m.positions.len() * 3)
+    for p in m.positions {
+        out.push(p.x)
+        out.push(p.y)
+        out.push(p.z)
+    }
+    out
+}
+
+/// Signed volume by the divergence theorem: positive when faces wind counter-clockwise outward.
+priv fn signed_volume(m: MeshData) -> f32 {
+    let v: f32 = 0.0
+    for t in 0..m.triangles() {
+        let a = m.positions[m.indices[t * 3].to_u64()]
+        let b = m.positions[m.indices[t * 3 + 1].to_u64()]
+        let c = m.positions[m.indices[t * 3 + 2].to_u64()]
+        v += a.dot(b.cross(c)) / 6.0
+    }
+    v
+}
+
+test "closed primitives wind outward and enclose the right volume" {
+    let pi = std.f32.PI
+    assert (signed_volume(cuboid(vec3(1.0, 2.0, 3.0), 1.0)) - 6.0).abs() < 1.0e-4
+    assert (signed_volume(sphere(1.0, 64)) - 4.0 / 3.0 * pi).abs() < 0.03
+    assert (signed_volume(cylinder(1.0, 1.0, 2.0, 64)) - 2.0 * pi).abs() < 0.03
+    assert (signed_volume(cylinder(1.0, 0.0, 3.0, 64)) - pi).abs() < 0.03
+    assert (signed_volume(capsule(0.5, 1.0, 64)) - pi * (0.25 + 0.5 / 3.0)).abs() < 0.02
+    assert (signed_volume(torus(2.0, 0.5, 96, 32)) - 2.0 * pi * pi * 2.0 * 0.25).abs() < 0.1
+}
+
+test "generated normals agree with face winding" {
+    let shapes: Vec<MeshData> = [sphere(1.0, 24), torus(2.0, 0.5, 24, 12), capsule(0.5, 1.0, 24), plane(2.0, 2.0, 4, 1.0)]
+    for m in shapes {
+        for t in 0..m.triangles() {
+            let ia = m.indices[t * 3].to_u64()
+            let a = m.positions[ia]
+            let n = m.positions[m.indices[t * 3 + 1].to_u64()].sub(a).cross(m.positions[m.indices[t * 3 + 2].to_u64()].sub(a))
+            assert n.dot(m.normals[ia]) >= 0.0
+        }
+    }
+}
+
+test "tangents are unit, perpendicular, and follow +U" {
+    let m = plane(2.0, 2.0, 2, 1.0)
+    m.complete()
+    for i in 0..m.positions.len() {
+        let t = m.tangents[i]
+        assert (t.dir.length() - 1.0).abs() < 1.0e-5
+        assert t.dir.dot(m.normals[i]).abs() < 1.0e-5
+        assert t.dir.x > 0.99
+        // Bitangent = cross(n, t) * sign must run against +V, which points to -Z here.
+        assert m.normals[i].cross(t.dir).scale(t.sign).z > 0.99
+    }
+}
+
+test "snorm packing round-trips within a step" {
+    let bits = pack_snorm_10_10_10_2(vec3(-1.0, 0.0, 1.0), -1.0)
+    assert bits & 0x3FF == 0x201
+    assert (bits >> 10) & 0x3FF == 0
+    assert (bits >> 20) & 0x3FF == 511
+    assert bits >> 30 == 3
+}

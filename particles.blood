@@ -1,0 +1,155 @@
+namespace crimson
+
+/// A stream of particles simulated on the GPU. Everything here can change while it runs, except
+/// how many particles it has room for.
+@derive(Copy)
+pub struct Emitter {
+    pub position: Vec3
+    /// Particles are born inside a ball of this size.
+    pub radius: f32 = 0.05
+    pub direction: Vec3 = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    /// Half-angle of the cone they leave in, in radians.
+    pub spread: f32 = 0.3
+    /// Births per second.
+    pub rate: f32 = 50.0
+    pub lifetime: Vec2 = Vec2 { x: 1.0, y: 2.0 }
+    pub speed: Vec2 = Vec2 { x: 0.5, y: 1.0 }
+    pub acceleration: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub drag: f32 = 0.0
+    pub turbulence: f32 = 0.0
+    /// Collide with what is on screen and keep this share of the speed; negative turns it off.
+    pub bounce: f32 = -1.0
+    /// Radius at birth and at death.
+    pub size: Vec2 = Vec2 { x: 0.05, y: 0.05 }
+    /// Seconds of travel a particle is drawn out by, for sparks and rain.
+    pub stretch: f32 = 0.0
+    pub color: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    pub color_end: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    pub alpha: Vec2 = Vec2 { x: 1.0, y: 0.0 }
+    /// Glowing particles add light and `color` is radiance; others are smoke-like and get lit.
+    pub glow: bool = false
+    /// Distance over which particles fade out in front of surfaces.
+    pub softness: f32 = 0.2
+    /// Replaces the built-in round or smoky shape.
+    pub map: TextureId = NO_TEXTURE
+}
+
+@derive(Copy, Eq)
+pub struct EmitterId { index: u32, generation: u32 }
+
+@derive(Copy)
+struct EmitterRecord {
+    emitter: Emitter
+    before: Vec3
+    generation: u32
+    alive: bool
+    fresh: bool
+    first: u32
+    capacity: u32
+    head: u32
+    owed: f32
+    burst: u32
+}
+
+const PARTICLE_BYTES: u64 = 48
+
+/// Start an emitter with room for `capacity` particles. When it runs out, the oldest make way.
+/// 0 picks enough for the emitter's own rate and lifetime.
+pub fn Renderer.add_emitter(mut r: Renderer, emitter: Emitter, capacity: u32) -> EmitterId needs { Gl } {
+    let steady = (emitter.rate * emitter.lifetime.y.max(emitter.lifetime.x)).ceil().max(0.0).min(4.0e6).to_u32() + 16
+    let room = if capacity == 0 { steady } else { std.num.min(capacity, 4_000_000) }
+    let first = r.particle_space.alloc(room)
+    let _ = r.particles.reserve(r.particle_space.end.to_u64() * PARTICLE_BYTES)
+    let record = EmitterRecord {
+        emitter, before: emitter.position, generation: 0, alive: true, fresh: true, first, capacity: room, head: 0, owed: 0.0, burst: 0,
+    }
+    for i in 0..r.emitters.len() {
+        if r.emitters[i].alive { continue }
+        record.generation = r.emitters[i].generation
+        r.emitters[i] = record
+        return EmitterId { index: i.to_u32(), generation: record.generation }
+    }
+    r.emitters.push(record)
+    EmitterId { index: (r.emitters.len() - 1).to_u32(), generation: 0 }
+}
+
+priv fn Renderer.emitter_at(r: Renderer, id: EmitterId) -> Option<u64> {
+    let i = id.index.to_u64()
+    if i >= r.emitters.len() || !r.emitters[i].alive || r.emitters[i].generation != id.generation { return .None }
+    .Some(i)
+}
+
+/// Move or change an emitter. Set `rate` to 0 to let it die out.
+pub fn Renderer.set_emitter(mut r: Renderer, id: EmitterId, emitter: Emitter) {
+    if r.emitter_at(id) is .Some(i) { r.emitters[i].emitter = emitter }
+}
+
+/// Emit `count` extra particles at once, for impacts and explosions.
+pub fn Renderer.burst(mut r: Renderer, id: EmitterId, count: u32) {
+    if r.emitter_at(id) is .Some(i) { r.emitters[i].burst = std.num.min(r.emitters[i].burst.saturating_add(count), r.emitters[i].capacity) }
+}
+
+/// Remove an emitter together with its particles.
+pub fn Renderer.remove_emitter(mut r: Renderer, id: EmitterId) {
+    if r.emitter_at(id) is .Some(i) {
+        r.emitters[i].alive = false
+        r.emitters[i].generation += 1
+        r.particle_space.release(r.emitters[i].first, r.emitters[i].capacity)
+    }
+}
+
+fn Renderer.has_particles(r: Renderer, glow: bool) -> bool {
+    for e in r.emitters { if e.alive && e.emitter.glow == glow { return true } }
+    false
+}
+
+fn Renderer.simulate_particles(mut r: Renderer, dt: f32) needs { Gl } {
+    r.particles.bind_storage(8)
+    let any = false
+    for e in mut r.emitters {
+        if !e.alive { continue }
+        any = true
+        let m = e.emitter
+        let births = e.owed + m.rate.max(0.0) * dt
+        let whole = births.floor().min(e.capacity.to_f32())
+        e.owed = (births - births.floor()).max(0.0).min(1.0)
+        let count = std.num.min(whole.to_u32() + e.burst, e.capacity)
+        e.burst = 0
+        let dir = if m.direction.length() > 0.0 { m.direction.normalize() } else { vec3(0.0, 1.0, 0.0) }
+        let a = m.acceleration
+        let p: [f32; 28] = [
+            e.first.to_f32(), e.capacity.to_f32(), e.head.to_f32(), count.to_f32(),
+            m.position.x, m.position.y, m.position.z, m.radius,
+            dir.x, dir.y, dir.z, m.spread.cos(),
+            m.lifetime.x, m.lifetime.y, m.speed.x, m.speed.y,
+            a.x, a.y, a.z, m.drag,
+            m.turbulence, m.bounce, if m.glow { 0.0 } else { 1.0 }, if e.fresh { 1.0 } else { 0.0 },
+            e.before.x, e.before.y, e.before.z, 0.0,
+        ]
+        set_params(r.programs.particle_step, p)
+        run(r.programs.particle_step, groups(e.capacity, 64), 1, 1)
+        e.head = (e.head + count) % e.capacity
+        e.fresh = false
+        e.before = m.position
+    }
+    if any { Gl.barrier(GL_BARRIER_STORAGE) }
+}
+
+/// Draws into whatever targets and blending the caller set up.
+fn Renderer.draw_particles(r: Renderer, glow: bool) needs { Gl } {
+    r.particles.bind_storage(8)
+    Gl.bind_vertex_array(r.empty_vao)
+    Gl.use_program(r.programs.particle)
+    for e in r.emitters {
+        if !e.alive || e.emitter.glow != glow { continue }
+        let m = e.emitter
+        let p: [f32; 16] = [
+            e.first.to_f32(), m.size.x, m.size.y, m.stretch,
+            m.color.x, m.color.y, m.color.z, m.alpha.x,
+            m.color_end.x, m.color_end.y, m.color_end.z, m.alpha.y,
+            m.softness, m.map.bits.to_f32(), if glow { 1.0 } else { 0.0 }, 0.0,
+        ]
+        set_params(r.programs.particle, p)
+        Gl.draw_arrays_instanced(GL_TRIANGLES, 0, 6, e.capacity.to_i32())
+    }
+}

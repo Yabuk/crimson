@@ -1,0 +1,823 @@
+namespace crimson
+
+/// Fixed-size choices made when the renderer is created.
+@derive(Copy)
+pub struct Config {
+    pub width: u32 = 1280
+    pub height: u32 = 720
+    /// Internal resolution as a fraction of the output; below 1 the temporal pass upsamples.
+    pub render_scale: f32 = 1.0
+    pub cascade_resolution: u32 = 2048
+    pub local_shadow_resolution: u32 = 1024
+    /// Shadow-map layers shared by all local lights: a spot takes one, a point light six.
+    pub local_shadow_layers: u32 = 24
+    /// Out-of-date local shadow faces refreshed per frame; the rest wait their turn.
+    pub shadow_faces_per_frame: u32 = 8
+    /// How many frames the CPU may run ahead of the GPU, 1 to 3. Fewer means less input lag.
+    pub frames_in_flight: u32 = 2
+}
+
+// Views culled each frame: camera early, camera late, four cascades, then local shadow faces.
+const VIEW_EARLY: u32 = 0
+const VIEW_LATE: u32 = 1
+const VIEW_CASCADE: u32 = 2
+const VIEW_LOCAL: u32 = 6
+
+const FOG_W: u32 = 160
+const FOG_H: u32 = 90
+const FOG_D: u32 = 64
+const SKY_SIZE: u32 = 128
+const SKY_LEVELS: u32 = 6
+
+/// What the last frame contained.
+@derive(Copy)
+pub struct Stats {
+    pub entities: u32 = 0
+    pub lights: u32 = 0
+    pub meshes: u32 = 0
+    /// Filled by `Renderer.read_stats`.
+    pub visible: u32 = 0
+    pub triangles: u64 = 0
+    pub shadow_faces: u32 = 0
+}
+
+@derive(Copy)
+priv struct SkinnedEntity {
+    entity: u32
+    // The private mesh whose vertices are written by the skinning pass.
+    mesh: u32
+    source: u32
+    first_vertex: u32
+    joint_first: u32
+    joint_count: u32
+}
+
+/// The renderer: owns every GPU resource and draws one scene into one output.
+pub struct Renderer {
+    pub settings: Settings
+    pub environment: Environment
+    pub overlay: Overlay
+    pub timer: GpuTimer
+    pub stats: Stats
+    priv config: Config
+    priv targets: Targets
+    priv programs: Programs
+    // Geometry
+    priv positions: Buffer
+    priv shading: Buffer
+    priv indices: Buffer
+    priv skin_data: Buffer
+    priv vertex_space: RangeAllocator
+    priv index_space: RangeAllocator
+    priv skin_space: RangeAllocator
+    priv vao: u32
+    priv meshes: Vec<MeshRecord>
+    priv free_meshes: Vec<u32>
+    priv mesh_table: Mirror
+    priv uploader: Uploader
+    // Materials
+    priv textures: TexturePool
+    priv materials: Vec<Material>
+    priv material_table: Mirror
+    // Entities
+    priv instances: Mirror
+    priv generations: Vec<u32>
+    priv entity_free: Vec<u32>
+    priv entity_mesh: Vec<u32>
+    priv entity_material: Vec<u32>
+    priv entity_flags: Vec<u32>
+    // Indirect draws
+    priv buckets: Vec<Vec<Bucket>>
+    priv free_buckets: Vec<Vec<u32>>
+    priv bucket_room: u32
+    priv layout_stale: bool
+    priv template: Buffer
+    priv commands: Buffer
+    priv visible: Buffer
+    priv seen: Buffer
+    // Skinning
+    priv skinned: Vec<SkinnedEntity>
+    priv skinned_space: RangeAllocator
+    priv skinned_positions: [Buffer; 2]
+    priv skinned_shading: Buffer
+    priv joint_space: RangeAllocator
+    priv joints: Mirror
+    priv skinned_vao: [u32; 2]
+    // Lights
+    priv lights: Vec<LightRecord>
+    priv light_free: Vec<u32>
+    priv light_table: Mirror
+    priv clusters: Buffer
+    priv cascade_map: Texture
+    priv cascade_fbo: [u32; 4]
+    priv local_map: Texture
+    priv local_fbo: Vec<u32>
+    priv local_matrices: Buffer
+    priv local_space: RangeAllocator
+    priv shadow_cursor: u32
+    priv raw_sampler: u32
+    // Particles
+    priv emitters: Vec<EmitterRecord>
+    priv particles: Buffer
+    priv particle_space: RangeAllocator
+    // Sky and fog
+    priv transmittance: Texture
+    priv multiscatter: Texture
+    priv sky_view: Texture
+    priv sky_source: Texture
+    priv sky_env: Texture
+    priv brdf: Texture
+    priv irradiance: Buffer
+    priv sky_key: [f32; 12]
+    priv fog: [Texture; 2]
+    priv fog_light: Texture
+    // Frame state
+    priv frame_block: Buffer
+    priv exposure: Buffer
+    priv line_buffer: Buffer
+    priv quad_buffer: Buffer
+    priv font: Texture
+    priv empty_vao: u32
+    priv index: u64
+    priv time: f32
+    priv jitter: Vec2
+    priv view_proj_before: Mat4
+    priv history_valid: bool
+    priv fences: [u64; 3]
+}
+
+priv fn scene_vao(positions: Buffer, shading: Buffer, indices: Buffer, visible: Buffer, previous: Option<Buffer>) -> u32 needs { Gl } {
+    let ids: [u32; 1] = [0]
+    Gl.create_vertex_arrays(1, mut ids)
+    let v = ids[0]
+    Gl.va_vertex_buffer(v, 0, positions.id, 0, 12)
+    Gl.va_vertex_buffer(v, 1, shading.id, 0, 16)
+    Gl.va_vertex_buffer(v, 2, visible.id, 0, 4)
+    Gl.va_divisor(v, 2, 1)
+    Gl.va_element_buffer(v, indices.id)
+    for i in 0u32..5 { Gl.va_attrib(v, i) }
+    Gl.va_format(v, 0, 3, GL_FLOAT, 0, 0)
+    Gl.va_binding(v, 0, 0)
+    Gl.va_format(v, 1, 4, GL_INT_2_10_10_10_REV, 1, 0)
+    Gl.va_binding(v, 1, 1)
+    Gl.va_format(v, 2, 4, GL_INT_2_10_10_10_REV, 1, 4)
+    Gl.va_binding(v, 2, 1)
+    Gl.va_format(v, 3, 2, GL_FLOAT, 0, 8)
+    Gl.va_binding(v, 3, 1)
+    Gl.va_format_i(v, 4, 1, GL_UNSIGNED_INT, 0)
+    Gl.va_binding(v, 4, 2)
+    if previous is .Some(p) {
+        Gl.va_vertex_buffer(v, 3, p.id, 0, 12)
+        Gl.va_attrib(v, 5)
+        Gl.va_format(v, 5, 3, GL_FLOAT, 0, 0)
+        Gl.va_binding(v, 5, 3)
+    }
+    v
+}
+
+priv fn shadow_array(size: u32, layers: u32) -> Texture needs { Gl } {
+    let t = Texture.new_layers(GL_TEXTURE_2D_ARRAY, GL_DEPTH_COMPONENT32F, size, size, layers, 1)
+    Gl.texture_param_i(t.id, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE.to_i32())
+    Gl.texture_param_i(t.id, GL_TEXTURE_COMPARE_FUNC, GL_GEQUAL.to_i32())
+    t
+}
+
+priv fn layer_framebuffer(t: Texture, layer: u32) -> u32 needs { Gl } {
+    let ids: [u32; 1] = [0]
+    Gl.create_framebuffers(1, mut ids)
+    Gl.framebuffer_layer(ids[0], GL_DEPTH_ATTACHMENT, t.id, 0, layer.to_i32())
+    let none: [u32; 1] = [0]
+    Gl.framebuffer_draw_buffers(ids[0], 1, none)
+    let zero: [f32; 1] = [0.0]
+    Gl.clear_framebuffer_fv(ids[0], GL_DEPTH, 0, zero)
+    ids[0]
+}
+
+pub fn Renderer.new(config: Config) -> Renderer needs { Gl } fails { GpuError } {
+    let positions = Buffer.new(12 * 65536)
+    let shading = Buffer.new(16 * 65536)
+    let indices = Buffer.new(4 * 262144)
+    let visible = Buffer.new(4 * 4096)
+    let skinned_a = Buffer.new(12 * 16)
+    let skinned_b = Buffer.new(12 * 16)
+    let skinned_shading = Buffer.new(16 * 16)
+    let cascade_map = shadow_array(config.cascade_resolution, 4)
+    let layers = std.num.max(config.local_shadow_layers, 1)
+    let local_map = shadow_array(config.local_shadow_resolution, layers)
+    let local_fbo = [layer_framebuffer(local_map, i) for i in 0..layers]
+    let samplers: [u32; 1] = [0]
+    Gl.create_samplers(1, mut samplers)
+    Gl.sampler_param_i(samplers[0], GL_TEXTURE_MIN_FILTER, GL_NEAREST.to_i32())
+    Gl.sampler_param_i(samplers[0], GL_TEXTURE_MAG_FILTER, GL_NEAREST.to_i32())
+    Gl.sampler_param_i(samplers[0], GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE.to_i32())
+    Gl.sampler_param_i(samplers[0], GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE.to_i32())
+    let font = Texture.new_2d(GL_R8, 96, 48, 1)
+    font.nearest()
+    Gl.texture_sub_2d(font.id, 0, 0, 0, 96, 48, GL_RED, GL_UNSIGNED_BYTE, font_atlas())
+    let empty: [u32; 1] = [0]
+    Gl.create_vertex_arrays(1, mut empty)
+    let buckets: Vec<Vec<Bucket>> = []
+    let free_buckets: Vec<Vec<u32>> = []
+    for _ in 0..CLASS_COUNT {
+        buckets.push([])
+        free_buckets.push([])
+    }
+    let r = Renderer {
+        settings: Settings {},
+        environment: Environment {},
+        overlay: Overlay.new(),
+        timer: GpuTimer.new(),
+        stats: Stats {},
+        config,
+        targets: new_targets(config.width, config.height, config.render_scale)?,
+        programs: new_programs()?,
+        positions, shading, indices,
+        skin_data: Buffer.new(8 * 16),
+        emitters: [],
+        particles: Buffer.new(PARTICLE_BYTES * 256),
+        particle_space: RangeAllocator.new(),
+        vertex_space: RangeAllocator.new(),
+        index_space: RangeAllocator.new(),
+        skin_space: RangeAllocator.new(),
+        vao: scene_vao(positions, shading, indices, visible, .None),
+        meshes: [], free_meshes: [],
+        uploader: Uploader { words: [], jobs: [], staging: Buffer.new(65536) },
+        mesh_table: new_mirror(28, 64),
+        textures: new_texture_pool(),
+        materials: [],
+        material_table: new_mirror(MATERIAL_WORDS, 64),
+        instances: new_mirror(INSTANCE_WORDS, 1024),
+        generations: [], entity_free: [], entity_mesh: [], entity_material: [], entity_flags: [],
+        buckets, free_buckets,
+        bucket_room: 16,
+        layout_stale: true,
+        template: Buffer.new(16),
+        commands: Buffer.new(16),
+        visible,
+        seen: Buffer.new(4 * 1024),
+        skinned: [],
+        skinned_space: RangeAllocator.new(),
+        skinned_positions: [skinned_a, skinned_b],
+        skinned_shading,
+        joint_space: RangeAllocator.new(),
+        joints: new_mirror(12, 16),
+        skinned_vao: [
+            scene_vao(skinned_a, skinned_shading, indices, visible, .Some(skinned_b)),
+            scene_vao(skinned_b, skinned_shading, indices, visible, .Some(skinned_a)),
+        ],
+        lights: [], light_free: [],
+        light_table: new_mirror(16, 256),
+        clusters: Buffer.new(16 * 9 * 24 * 128 * 4),
+        cascade_map,
+        cascade_fbo: [layer_framebuffer(cascade_map, 0), layer_framebuffer(cascade_map, 1), layer_framebuffer(cascade_map, 2), layer_framebuffer(cascade_map, 3)],
+        local_map, local_fbo,
+        local_matrices: Buffer.new(64 * layers.to_u64()),
+        local_space: RangeAllocator.new(),
+        shadow_cursor: 0,
+        raw_sampler: samplers[0],
+        transmittance: Texture.new_2d(GL_RGBA16F, 256, 64, 1),
+        multiscatter: Texture.new_2d(GL_RGBA16F, 32, 32, 1),
+        sky_view: Texture.new_2d(GL_RGBA16F, 256, 144, 1),
+        sky_source: Texture.new_cube(GL_RGBA16F, SKY_SIZE, mip_count(SKY_SIZE, SKY_SIZE)),
+        sky_env: Texture.new_cube(GL_RGBA16F, SKY_SIZE, SKY_LEVELS),
+        brdf: Texture.new_2d(GL_RG16F, 128, 128, 1),
+        irradiance: Buffer.new(16 * 9),
+        sky_key: [0.0; 12],
+        fog: [Texture.new_layers(GL_TEXTURE_3D, GL_RGBA16F, FOG_W, FOG_H, FOG_D, 1), Texture.new_layers(GL_TEXTURE_3D, GL_RGBA16F, FOG_W, FOG_H, FOG_D, 1)],
+        fog_light: Texture.new_layers(GL_TEXTURE_3D, GL_RGBA16F, FOG_W, FOG_H, FOG_D, 1),
+        frame_block: Buffer.new(2048),
+        exposure: Buffer.new(16 + 128 * 4),
+        line_buffer: Buffer.new(4096),
+        quad_buffer: Buffer.new(4096),
+        font,
+        empty_vao: empty[0],
+        index: 0,
+        time: 0.0,
+        jitter: vec2(0.0, 0.0),
+        view_proj_before: IDENTITY,
+        history_valid: false, fences: [0; 3],
+    }
+    let one: [f32; 2] = [1.0, 0.18]
+    r.exposure.write_f32(0, one)
+    // Tables that never change.
+    r.brdf.bind_image(0, 0, GL_WRITE_ONLY)
+    run(r.programs.brdf, 16, 16, 1)
+    r.transmittance.bind_image(0, 0, GL_WRITE_ONLY)
+    run(r.programs.transmittance, 32, 8, 1)
+    Gl.barrier(GL_BARRIER_TEXTURE | GL_BARRIER_IMAGE)
+    r.transmittance.bind(19)
+    r.multiscatter.bind_image(0, 0, GL_WRITE_ONLY)
+    run(r.programs.multiscatter, 4, 4, 1)
+    Gl.barrier(GL_BARRIER_TEXTURE)
+    // Material 0 is a neutral default.
+    let _ = r.add_material(Material {})
+    r
+}
+
+/// Release every GPU object. The context must still be current.
+pub fn Renderer.free(move r: Renderer) needs { Gl } {
+    free_targets(r.targets)
+    free_programs(r.programs)
+    let buffers: [Buffer; 25] = [
+        r.positions, r.shading, r.indices, r.skin_data, r.mesh_table.buffer, r.material_table.buffer, r.instances.buffer,
+        r.template, r.commands, r.visible, r.seen, r.skinned_positions[0], r.skinned_positions[1], r.skinned_shading,
+        r.joints.buffer, r.light_table.buffer, r.clusters, r.local_matrices, r.irradiance, r.frame_block, r.exposure,
+        r.line_buffer, r.quad_buffer, r.uploader.staging, r.particles,
+    ]
+    for b in buffers { b.free() }
+    let textures: [Texture; 12] = [
+        r.cascade_map, r.local_map, r.transmittance, r.multiscatter, r.sky_view, r.sky_source, r.sky_env, r.brdf,
+        r.fog[0], r.fog[1], r.fog_light, r.font,
+    ]
+    for t in textures { t.free() }
+    for t in r.textures.arrays { t.free() }
+    for f in r.fences { if f != 0 { Gl.delete_sync(f) } }
+    let vaos: [u32; 4] = [r.vao, r.skinned_vao[0], r.skinned_vao[1], r.empty_vao]
+    Gl.delete_vertex_arrays(4, vaos)
+    let samplers: [u32; 1] = [r.raw_sampler]
+    Gl.delete_samplers(1, samplers)
+    for f in r.cascade_fbo { free_framebuffer(f) }
+    for f in r.local_fbo { free_framebuffer(f) }
+}
+
+/// Match a new output size, for example after a window resize.
+pub fn Renderer.resize(mut r: Renderer, width: u32, height: u32, render_scale: f32) needs { Gl } fails { GpuError } {
+    if width == 0 || height == 0 { return }
+    let scale = render_scale.max(0.25).min(1.0)
+    if width == r.config.width && height == r.config.height && scale == r.config.render_scale { return }
+    let next = new_targets(width, height, scale)?
+    free_targets(r.targets)
+    r.targets = next
+    r.config.width = width
+    r.config.height = height
+    r.config.render_scale = scale
+    r.history_valid = false
+}
+
+/// Forget temporal history: call on camera cuts and teleports.
+pub fn Renderer.cut(mut r: Renderer) { r.history_valid = false }
+
+pub fn Renderer.size(r: Renderer) -> (u32, u32) { (r.config.width, r.config.height) }
+
+// ---------------------------------------------------------------------------------------------
+// Assets
+
+/// Upload a mesh and its automatically generated levels of detail.
+pub fn Renderer.add_mesh(mut r: Renderer, move data: MeshData) -> MeshId needs { Gl } {
+    data.complete()
+    let skinned = data.joints.len() == data.positions.len() && data.joints.len() > 0
+    let vertex_count = data.positions.len().to_u32()
+    let first_vertex = r.vertex_space.alloc(vertex_count)
+    let end = r.vertex_space.end.to_u64()
+    let moved_a = r.positions.reserve(end * 12)
+    let moved_b = r.shading.reserve(end * 16)
+    r.positions.write_f32(first_vertex.to_u64() * 12, data.pack_positions())
+    r.shading.write_u32(first_vertex.to_u64() * 16, data.pack_shading())
+    let skin_first: u32 = 0
+    if skinned {
+        skin_first = r.skin_space.alloc(vertex_count)
+        let _ = r.skin_data.reserve(r.skin_space.end.to_u64() * 8)
+        let words: Vec<u32> = Vec.with_capacity(data.joints.len() * 2)
+        for i in 0..data.joints.len() {
+            words.push(data.joints[i])
+            words.push(data.weights[i])
+        }
+        r.skin_data.write_u32(skin_first.to_u64() * 8, words)
+    }
+    let levels = build_lods(data, MAX_LODS.to_u64())
+    let all: Vec<u32> = []
+    for l in levels { all.append_copy(l.indices) }
+    let first_index = r.index_space.alloc(all.len().to_u32())
+    let moved_c = r.indices.reserve(r.index_space.end.to_u64() * 4)
+    r.indices.write_u32(first_index.to_u64() * 4, all)
+    let lods: Vec<(u32, u32, f32)> = []
+    let at = first_index
+    for l in levels {
+        let n = l.indices.len().to_u32()
+        lods.push((at, n, l.error))
+        at += n
+    }
+    if moved_a || moved_b || moved_c { r.rebuild_vaos() }
+    let bounds = data.bounds()
+    r.insert_mesh(MeshRecord {
+        first_vertex, vertex_count, first_index, index_count: all.len().to_u32(), lods, bounds,
+        buckets: [NO_BUCKET; 4], skin_first, skin_count: if skinned { vertex_count } else { 0 }, alive: true,
+    })
+}
+
+priv fn Renderer.insert_mesh(mut r: Renderer, move record: MeshRecord) -> MeshId {
+    let words: [u32; 28] = [0; 28]
+    let b = record.bounds
+    words[0] = b.center.x.to_bits()
+    words[1] = b.center.y.to_bits()
+    words[2] = b.center.z.to_bits()
+    words[3] = b.radius.to_bits()
+    words[4] = record.lods.len().to_u32()
+    for i in 0..record.lods.len() {
+        let (first, count, error) = record.lods[i]
+        words[8 + i * 4] = first
+        words[9 + i * 4] = count
+        words[10 + i * 4] = record.first_vertex
+        words[11 + i * 4] = error.to_bits()
+    }
+    let index: u32 = if r.free_meshes.len() > 0 { r.free_meshes.pop() ?? 0 } else { r.mesh_table.grow() }
+    r.mesh_table.set(index, 0, words)
+    if index.to_u64() < r.meshes.len() {
+        r.meshes[index.to_u64()] = record
+    } else {
+        r.meshes.push(move record)
+    }
+    MeshId { index }
+}
+
+/// Replace a mesh's bounds when skinning moves it far from its bind pose.
+fn Renderer.override_bounds(mut r: Renderer, id: MeshId, bounds: Sphere) {
+    let i = id.index.to_u64()
+    // Simplification errors were measured in bind-pose units.
+    let k = bounds.radius / r.meshes[i].bounds.radius.max(1.0e-9)
+    for l in mut r.meshes[i].lods { l.2 *= k }
+    r.meshes[i].bounds = bounds
+}
+
+/// Free a mesh. Entities still using it must be despawned first.
+pub fn Renderer.remove_mesh(mut r: Renderer, id: MeshId) {
+    let i = id.index.to_u64()
+    if i >= r.meshes.len() || !r.meshes[i].alive { return }
+    for class in 0..CLASS_COUNT {
+        let b = r.meshes[i].buckets[class.to_u64()]
+        if b != NO_BUCKET && r.buckets[class.to_u64()][b.to_u64()].users > 0 { return }
+    }
+    for class in 0..CLASS_COUNT {
+        let b = r.meshes[i].buckets[class.to_u64()]
+        if b != NO_BUCKET { r.free_buckets[class.to_u64()].push(b) }
+        r.meshes[i].buckets[class.to_u64()] = NO_BUCKET
+    }
+    r.vertex_space.release(r.meshes[i].first_vertex, r.meshes[i].vertex_count)
+    r.index_space.release(r.meshes[i].first_index, r.meshes[i].index_count)
+    r.skin_space.release(r.meshes[i].skin_first, r.meshes[i].skin_count)
+    r.meshes[i].alive = false
+    r.free_meshes.push(id.index)
+}
+
+pub fn Renderer.mesh_bounds(r: Renderer, id: MeshId) -> Sphere { r.meshes[id.index.to_u64()].bounds }
+
+/// Upload a texture, resized to the nearest power of two between 256 and 2048.
+pub fn Renderer.add_texture(mut r: Renderer, data: TextureData, kind: TextureKind) -> TextureId needs { Gl } fails { image.Error } {
+    pool_add(mut r.textures, data, kind)?
+}
+
+pub fn Renderer.remove_texture(mut r: Renderer, id: TextureId, kind: TextureKind) { pool_remove(mut r.textures, id, kind) }
+
+pub fn Renderer.add_material(mut r: Renderer, m: Material) -> MaterialId {
+    let index = r.material_table.grow()
+    r.materials.push(m)
+    r.material_table.set(index, 0, m.pack())
+    MaterialId { index }
+}
+
+/// Replace a material. Entities pick it up next frame; changing `blend` needs `set_material` too.
+pub fn Renderer.update_material(mut r: Renderer, id: MaterialId, m: Material) {
+    r.materials[id.index.to_u64()] = m
+    r.material_table.set(id.index, 0, m.pack())
+}
+
+pub fn Renderer.material(r: Renderer, id: MaterialId) -> Material { r.materials[id.index.to_u64()] }
+
+fn Renderer.rebuild_vaos(mut r: Renderer) needs { Gl } {
+    let old: [u32; 3] = [r.vao, r.skinned_vao[0], r.skinned_vao[1]]
+    Gl.delete_vertex_arrays(3, old)
+    r.vao = scene_vao(r.positions, r.shading, r.indices, r.visible, .None)
+    let a = r.skinned_positions[0]
+    let b = r.skinned_positions[1]
+    r.skinned_vao[0] = scene_vao(a, r.skinned_shading, r.indices, r.visible, .Some(b))
+    r.skinned_vao[1] = scene_vao(b, r.skinned_shading, r.indices, r.visible, .Some(a))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Entities
+
+/// Join the bucket of (mesh, class), creating it on first use. Returns its index within the class.
+priv fn Renderer.join_bucket(mut r: Renderer, mesh: u32, class: u32) -> u32 {
+    let c = class.to_u64()
+    let b = r.meshes[mesh.to_u64()].buckets[c]
+    if b == NO_BUCKET {
+        if r.free_buckets[c].len() > 0 {
+            b = r.free_buckets[c].pop() ?? 0
+            r.buckets[c][b.to_u64()] = Bucket { mesh, users: 0, room: 4 }
+        } else {
+            b = r.buckets[c].len().to_u32()
+            r.buckets[c].push(Bucket { mesh, users: 0, room: 4 })
+        }
+        r.meshes[mesh.to_u64()].buckets[c] = b
+        r.layout_stale = true
+        if b >= r.bucket_room {
+            r.bucket_room *= 2
+            // Command slots move, so every instance must learn its new one.
+            for i in 0..r.entity_mesh.len() {
+                if r.entity_flags[i] & 1 != 0 { r.write_binding(i.to_u32()) }
+            }
+        }
+    }
+    let users = r.buckets[c][b.to_u64()].users + 1
+    r.buckets[c][b.to_u64()].users = users
+    if users > r.buckets[c][b.to_u64()].room {
+        r.buckets[c][b.to_u64()].room = users * 2
+        r.layout_stale = true
+    }
+    b
+}
+
+priv fn Renderer.leave_bucket(mut r: Renderer, mesh: u32, class: u32) {
+    let c = class.to_u64()
+    let b = r.meshes[mesh.to_u64()].buckets[c]
+    if b != NO_BUCKET { r.buckets[c][b.to_u64()].users -= 1 }
+}
+
+// Entity flags: bits 0..2 go to the GPU; the draw class sits above them.
+const FLAG_ALIVE: u32 = 1
+const FLAG_CASTS: u32 = 2
+const FLAG_BLEND: u32 = 4
+const CLASS_SHIFT: u32 = 8
+
+priv fn Renderer.class_of(r: Renderer, index: u32) -> u32 { r.entity_flags[index.to_u64()] >> CLASS_SHIFT }
+
+/// Mesh, material, command slot and flags of an instance.
+priv fn Renderer.write_binding(mut r: Renderer, index: u32) {
+    let i = index.to_u64()
+    let class = r.class_of(index)
+    let bucket = r.meshes[r.entity_mesh[i].to_u64()].buckets[class.to_u64()]
+    let slot = (class * r.bucket_room + bucket) * MAX_LODS
+    let flags = r.entity_flags[i] & 0xFF
+    let words: [u32; 4] = [r.entity_mesh[i], r.entity_material[i], slot, flags]
+    r.instances.set(index, 24, words)
+}
+
+priv fn Renderer.pick_class(r: Renderer, material: MaterialId, xf: Mat4) -> u32 {
+    let class = r.materials[material.index.to_u64()].draw_class()
+    // Mirrored transforms flip the winding: draw them without face culling.
+    let x = vec3(xf.m[0], xf.m[1], xf.m[2])
+    let y = vec3(xf.m[4], xf.m[5], xf.m[6])
+    let z = vec3(xf.m[8], xf.m[9], xf.m[10])
+    if class == CLASS_OPAQUE && x.cross(y).dot(z) < 0.0 { CLASS_MASKED } else { class }
+}
+
+/// Place a mesh in the scene.
+pub fn Renderer.spawn(mut r: Renderer, mesh: MeshId, material: MaterialId, xf: Mat4) -> EntityId {
+    let class = r.pick_class(material, xf)
+    r.spawn_as(mesh, material, xf, class)
+}
+
+priv fn Renderer.spawn_as(mut r: Renderer, mesh: MeshId, material: MaterialId, xf: Mat4, class: u32) -> EntityId {
+    let index: u32 = 0
+    if r.entity_free.len() > 0 {
+        index = r.entity_free.pop() ?? 0
+    } else {
+        index = r.instances.grow()
+        r.generations.push(0)
+        r.entity_mesh.push(0)
+        r.entity_material.push(0)
+        r.entity_flags.push(0)
+    }
+    let i = index.to_u64()
+    r.entity_mesh[i] = mesh.index
+    r.entity_material[i] = material.index
+    let blend = if class == CLASS_BLEND { FLAG_BLEND } else { 0 }
+    r.entity_flags[i] = FLAG_ALIVE | FLAG_CASTS | blend | (class << CLASS_SHIFT)
+    let _ = r.join_bucket(mesh.index, class)
+    let rows = row_words(xf)
+    r.instances.set(index, 0, rows)
+    r.instances.set(index, 12, rows)
+    r.write_binding(index)
+    r.stats.entities += 1
+    EntityId { index, generation: r.generations[i] }
+}
+
+pub fn Renderer.is_alive(r: Renderer, e: EntityId) -> bool {
+    let i = e.index.to_u64()
+    i < r.generations.len() && r.generations[i] == e.generation && r.entity_flags[i] & FLAG_ALIVE != 0
+}
+
+/// Remove an entity. Stale handles are ignored.
+pub fn Renderer.despawn(mut r: Renderer, e: EntityId) {
+    if !r.is_alive(e) { return }
+    let i = e.index.to_u64()
+    r.stale_shadows_near(e.index)
+    r.leave_bucket(r.entity_mesh[i], r.class_of(e.index))
+    if r.class_of(e.index) == CLASS_SKINNED { r.drop_skinned(e.index) }
+    r.entity_flags[i] = 0
+    let none: [u32; 1] = [0]
+    r.instances.set(e.index, 27, none)
+    r.generations[i] += 1
+    r.entity_free.push(e.index)
+    r.stats.entities -= 1
+}
+
+/// Move an entity. Its previous transform is kept for motion vectors.
+pub fn Renderer.set_transform(mut r: Renderer, e: EntityId, xf: Mat4) {
+    if !r.is_alive(e) { return }
+    r.instances.set(e.index, 0, row_words(xf))
+}
+
+/// Move without motion blur or trails: for respawns and teleports.
+pub fn Renderer.teleport(mut r: Renderer, e: EntityId, xf: Mat4) {
+    if !r.is_alive(e) { return }
+    let rows = row_words(xf)
+    r.instances.set(e.index, 0, rows)
+    r.instances.set(e.index, 12, rows)
+}
+
+pub fn Renderer.transform(r: Renderer, e: EntityId) -> Mat4 {
+    let w = r.instances.words.view_of()
+    let b = e.index.to_u64() * INSTANCE_WORDS
+    let m = IDENTITY
+    for row in 0..3 {
+        for col in 0..4 { m.m[col * 4 + row] = std.f32.from_bits(w[b + row * 4 + col]) }
+    }
+    m
+}
+
+pub fn Renderer.set_material(mut r: Renderer, e: EntityId, material: MaterialId) {
+    if !r.is_alive(e) { return }
+    let i = e.index.to_u64()
+    let old = r.class_of(e.index)
+    let class = if old == CLASS_SKINNED { old } else { r.pick_class(material, r.transform(e)) }
+    r.entity_material[i] = material.index
+    if class != old {
+        r.leave_bucket(r.entity_mesh[i], old)
+        let _ = r.join_bucket(r.entity_mesh[i], class)
+        let casts = r.entity_flags[i] & FLAG_CASTS
+        let blend = if class == CLASS_BLEND { FLAG_BLEND } else { 0 }
+        r.entity_flags[i] = FLAG_ALIVE | casts | blend | (class << CLASS_SHIFT)
+    }
+    r.write_binding(e.index)
+}
+
+pub fn Renderer.set_casts_shadow(mut r: Renderer, e: EntityId, on: bool) {
+    if !r.is_alive(e) { return }
+    let i = e.index.to_u64()
+    r.entity_flags[i] = (r.entity_flags[i] & ~FLAG_CASTS) | if on { FLAG_CASTS } else { 0 }
+    r.write_binding(e.index)
+}
+
+/// World-space bounds of an entity, for gameplay queries and picking.
+pub fn Renderer.bounds(r: Renderer, e: EntityId) -> Sphere { r.world_bounds(e.index) }
+
+priv fn Renderer.world_bounds(r: Renderer, index: u32) -> Sphere {
+    let xf = r.transform(EntityId { index, generation: 0 })
+    let b = r.meshes[r.entity_mesh[index.to_u64()].to_u64()].bounds
+    Sphere { center: xf.point(b.center), radius: b.radius * xf.max_scale() }
+}
+
+/// The nearest entity whose bounding sphere the ray hits, with the distance to it.
+pub fn Renderer.pick(r: Renderer, origin: Vec3, direction: Vec3) -> Option<(EntityId, f32)> {
+    let d = direction.normalize()
+    let best: Option<(EntityId, f32)> = .None
+    let nearest = std.f32.INFINITY
+    for i in 0..r.entity_flags.len() {
+        if r.entity_flags[i] & FLAG_ALIVE == 0 { continue }
+        let s = r.world_bounds(i.to_u32())
+        let oc = s.center.sub(origin)
+        let along = oc.dot(d)
+        let miss = oc.dot(oc) - along * along
+        if along < 0.0 || miss > s.radius * s.radius { continue }
+        let t = along - (s.radius * s.radius - miss).sqrt()
+        if t < nearest {
+            nearest = t
+            best = .Some((EntityId { index: i.to_u32(), generation: r.generations[i] }, t))
+        }
+    }
+    best
+}
+
+// ---------------------------------------------------------------------------------------------
+// Skinned entities
+
+/// Place a mesh that carries joints and weights. It starts in its bind pose.
+pub fn Renderer.spawn_skinned(mut r: Renderer, mesh: MeshId, material: MaterialId, xf: Mat4, joint_count: u32) -> EntityId needs { Gl } {
+    let src = mesh.index.to_u64()
+    let count = r.meshes[src].vertex_count
+    let first_vertex = r.skinned_space.alloc(count)
+    let end = r.skinned_space.end.to_u64()
+    let a = r.skinned_positions[0].reserve(end * 12)
+    let b = r.skinned_positions[1].reserve(end * 12)
+    let c = r.skinned_shading.reserve(end * 16)
+    if a || b || c { r.rebuild_vaos() }
+    let bounds = r.meshes[src].bounds
+    // Animation reaches beyond the bind pose.
+    bounds.radius *= 1.6
+    let lods = r.meshes[src].lods.clone()
+    let private = r.insert_mesh(MeshRecord {
+        first_vertex, vertex_count: 0, first_index: 0, index_count: 0, lods, bounds,
+        buckets: [NO_BUCKET; 4], skin_first: r.meshes[src].skin_first, skin_count: 0, alive: true,
+    })
+    let joint_first = r.joint_space.alloc(joint_count)
+    while r.joints.count() < r.joint_space.end.to_u64() { let _ = r.joints.grow() }
+    for j in 0..joint_count { r.joints.set(joint_first + j, 0, row_words(IDENTITY)) }
+    let e = r.spawn_as(private, material, xf, CLASS_SKINNED)
+    r.skinned.push(SkinnedEntity { entity: e.index, mesh: private.index, source: mesh.index, first_vertex, joint_first, joint_count })
+    e
+}
+
+/// Skinning matrices for this frame: joint-to-model times inverse bind, one per joint.
+pub fn Renderer.set_joints(mut r: Renderer, e: EntityId, matrices: [Mat4]) {
+    if !r.is_alive(e) { return }
+    for k in 0..r.skinned.len() {
+        if r.skinned[k].entity != e.index { continue }
+        let first = r.skinned[k].joint_first
+        let n = std.num.min(matrices.len(), r.skinned[k].joint_count.to_u64())
+        for j in 0..n { r.joints.set(first + j.to_u32(), 0, row_words(matrices[j])) }
+        return
+    }
+}
+
+priv fn Renderer.drop_skinned(mut r: Renderer, entity: u32) {
+    for k in 0..r.skinned.len() {
+        if r.skinned[k].entity != entity { continue }
+        let mesh = r.skinned[k].mesh
+        r.skinned_space.release(r.skinned[k].first_vertex, r.meshes[r.skinned[k].source.to_u64()].vertex_count)
+        r.joint_space.release(r.skinned[k].joint_first, r.skinned[k].joint_count)
+        let b = r.meshes[mesh.to_u64()].buckets[CLASS_SKINNED.to_u64()]
+        if b != NO_BUCKET { r.free_buckets[CLASS_SKINNED.to_u64()].push(b) }
+        r.meshes[mesh.to_u64()].alive = false
+        r.free_meshes.push(mesh)
+        try { let _ = r.skinned.swap_remove(k)? } catch { NotFound { .. } => () }
+        return
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lights
+
+pub fn Renderer.add_light(mut r: Renderer, light: Light) -> LightId {
+    let index: u32 = 0
+    if r.light_free.len() > 0 {
+        index = r.light_free.pop() ?? 0
+    } else {
+        index = r.light_table.grow()
+        r.lights.push(LightRecord { light, generation: 0, alive: false, shadow_first: NO_SHADOW, shadow_faces: 0, stale: 0 })
+    }
+    let i = index.to_u64()
+    r.lights[i].light = light
+    r.lights[i].alive = true
+    r.fit_shadow_slots(index)
+    r.light_table.set(index, 0, pack_light(r.lights[i]))
+    r.stats.lights += 1
+    LightId { index, generation: r.lights[i].generation }
+}
+
+/// Reserve or release shadow layers to match the light. Without room the light goes unshadowed.
+priv fn Renderer.fit_shadow_slots(mut r: Renderer, index: u32) {
+    let i = index.to_u64()
+    let l = r.lights[i].light
+    let want: u32 = if !r.lights[i].alive || !l.shadows { 0 } else if l.shape is .Point { 6 } else { 1 }
+    if want != r.lights[i].shadow_faces {
+        if r.lights[i].shadow_faces > 0 { r.local_space.release(r.lights[i].shadow_first, r.lights[i].shadow_faces) }
+        r.lights[i].shadow_first = NO_SHADOW
+        r.lights[i].shadow_faces = 0
+        if want > 0 {
+            let first = r.local_space.alloc(want)
+            if first + want > r.config.local_shadow_layers {
+                r.local_space.release(first, want)
+            } else {
+                r.lights[i].shadow_first = first
+                r.lights[i].shadow_faces = want
+            }
+        }
+    }
+    r.lights[i].stale = (1 << r.lights[i].shadow_faces) - 1
+}
+
+pub fn Renderer.set_light(mut r: Renderer, id: LightId, light: Light) {
+    let i = id.index.to_u64()
+    if i >= r.lights.len() || !r.lights[i].alive || r.lights[i].generation != id.generation { return }
+    let old = r.lights[i].light
+    r.lights[i].light = light
+    // Color and intensity do not touch the shadow maps.
+    if old.position != light.position || old.shape != light.shape || old.range != light.range || old.shadows != light.shadows {
+        r.fit_shadow_slots(id.index)
+    }
+    r.light_table.set(id.index, 0, pack_light(r.lights[i]))
+}
+
+pub fn Renderer.remove_light(mut r: Renderer, id: LightId) {
+    let i = id.index.to_u64()
+    if i >= r.lights.len() || !r.lights[i].alive || r.lights[i].generation != id.generation { return }
+    r.lights[i].alive = false
+    r.lights[i].generation += 1
+    r.fit_shadow_slots(id.index)
+    r.light_table.set(id.index, 0, pack_light(r.lights[i]))
+    r.light_free.push(id.index)
+    r.stats.lights -= 1
+}
+
+/// Mark the local shadow maps that contain an entity as out of date.
+fn Renderer.stale_shadows_near(mut r: Renderer, entity: u32) {
+    if r.local_space.end == 0 { return }
+    let b = r.world_bounds(entity)
+    for l in mut r.lights {
+        if l.shadow_faces == 0 { continue }
+        let reach = l.light.range + b.radius
+        let d = b.center.sub(l.light.position)
+        if d.dot(d) < reach * reach { l.stale = (1 << l.shadow_faces) - 1 }
+    }
+}

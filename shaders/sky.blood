@@ -1,0 +1,330 @@
+namespace crimson
+
+/// Physically based atmosphere after Hillaire 2020: Rayleigh, Mie and ozone over a spherical
+/// planet, with lookup tables for transmittance, multiple scattering and the visible sky.
+/// Distances are kilometres.
+pub const GLSL_ATMOSPHERE: str = r#"
+const float R_GROUND = 6360.0;
+const float R_TOP = 6460.0;
+const vec3 RAYLEIGH = vec3(5.802e-3, 13.558e-3, 33.1e-3);
+const float MIE_SCATTER = 3.996e-3;
+const float MIE_EXTINCT = 4.440e-3;
+const vec3 OZONE = vec3(0.650e-3, 1.881e-3, 0.085e-3);
+
+void medium(float h, out vec3 rayleigh, out float mie, out vec3 extinction) {
+    float dr = exp(-h / 8.0);
+    float dm = exp(-h / 1.2);
+    float dz = max(0.0, 1.0 - abs(h - 25.0) / 15.0);
+    rayleigh = RAYLEIGH * dr;
+    mie = MIE_SCATTER * dm;
+    extinction = rayleigh + MIE_EXTINCT * dm + OZONE * dz;
+}
+// Nearest positive hit of a sphere around the planet's center, or -1.
+float hit_sphere(vec3 o, vec3 d, float r) {
+    float b = dot(o, d);
+    float c = dot(o, o) - r * r;
+    float disc = b * b - c;
+    if (disc < 0.0) return -1.0;
+    float s = sqrt(disc);
+    return -b - s > 0.0 ? -b - s : (-b + s > 0.0 ? -b + s : -1.0);
+}
+vec2 transmittance_uv(float r, float mu) {
+    float H = sqrt(R_TOP * R_TOP - R_GROUND * R_GROUND);
+    float rho = sqrt(max(0.0, r * r - R_GROUND * R_GROUND));
+    float d = max(0.0, -r * mu + sqrt(max(0.0, r * r * (mu * mu - 1.0) + R_TOP * R_TOP)));
+    float d_min = R_TOP - r;
+    float d_max = rho + H;
+    return vec2((d - d_min) / (d_max - d_min), rho / H);
+}
+float phase_rayleigh(float c) { return 3.0 / (16.0 * PI) * (1.0 + c * c); }
+float phase_mie(float c, float g) {
+    float k = 3.0 / (8.0 * PI) * (1.0 - g * g) / (2.0 + g * g);
+    return k * (1.0 + c * c) / pow(max(1e-4, 1.0 + g * g - 2.0 * g * c), 1.5);
+}
+"#
+
+/// Sampling side of the sky tables, for passes that only look at the sky.
+pub const GLSL_SKY_SAMPLE: str = r#"
+layout(binding = 19) uniform sampler2D t_transmittance;
+layout(binding = 20) uniform sampler2D t_sky_view;
+
+vec3 sun_transmittance(vec3 p, vec3 dir) {
+    float r = length(p);
+    return texture(t_transmittance, transmittance_uv(r, dot(p, dir) / r)).rgb;
+}
+float camera_height_km() { return R_GROUND + max(F.camera.y, 0.0) * 1e-3 + 0.05; }
+
+vec2 sky_view_uv(vec3 dir, float r) {
+    float horizon = acos(clamp(sqrt(max(0.0, r * r - R_GROUND * R_GROUND)) / r, -1.0, 1.0));
+    float beta = acos(clamp(dir.y, -1.0, 1.0));
+    float zenith_horizon = PI - horizon;
+    float v;
+    if (beta < zenith_horizon) {
+        v = 1.0 - sqrt(max(0.0, 1.0 - beta / zenith_horizon));
+        v *= 0.5;
+    } else {
+        v = 0.5 + 0.5 * sqrt(saturate((beta - zenith_horizon) / horizon));
+    }
+    // Azimuth relative to the sun; the table is mirror-symmetric.
+    vec2 s = normalize(F.sun_dir.xz + vec2(1e-6, 0.0));
+    vec2 d = normalize(dir.xz + vec2(1e-6, 0.0));
+    float u = sqrt(saturate(0.5 - 0.5 * dot(s, d)));
+    return vec2(u, v);
+}
+// Radiance of the clear sky per unit of sun illuminance at the top of the atmosphere.
+vec3 sky_radiance(vec3 dir) {
+    vec2 uv = sky_view_uv(dir, camera_height_km());
+    vec2 size = vec2(textureSize(t_sky_view, 0));
+    uv = (uv * (size - 1.0) + 0.5) / size;
+    return textureLod(t_sky_view, uv, 0.0).rgb;
+}
+"#
+
+pub const SKY_TRANSMITTANCE_CS: str = r#"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0, rgba16f) writeonly uniform image2D dst;
+void main() {
+    vec2 uv = (vec2(gl_GlobalInvocationID.xy)) / vec2(255.0, 63.0);
+    float H = sqrt(R_TOP * R_TOP - R_GROUND * R_GROUND);
+    float rho = H * uv.y;
+    float r = sqrt(rho * rho + R_GROUND * R_GROUND);
+    float d_min = R_TOP - r;
+    float d_max = rho + H;
+    float d = d_min + uv.x * (d_max - d_min);
+    float mu = d == 0.0 ? 1.0 : clamp((H * H - rho * rho - d * d) / (2.0 * r * d), -1.0, 1.0);
+    vec3 o = vec3(0.0, r, 0.0);
+    vec3 dir = vec3(sqrt(1.0 - mu * mu), mu, 0.0);
+    vec3 depth = vec3(0.0);
+    const int N = 40;
+    for (int i = 0; i < N; i++) {
+        vec3 p = o + dir * d * (float(i) + 0.5) / float(N);
+        vec3 ray; float mie; vec3 ext;
+        medium(max(0.0, length(p) - R_GROUND), ray, mie, ext);
+        depth += ext * d / float(N);
+    }
+    imageStore(dst, ivec2(gl_GlobalInvocationID.xy), vec4(exp(-depth), 1.0));
+}
+"#
+
+pub const SKY_MULTISCATTER_CS: str = r#"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0, rgba16f) writeonly uniform image2D dst;
+layout(binding = 19) uniform sampler2D t_transmittance;
+vec3 transmit(vec3 p, vec3 dir) {
+    float r = length(p);
+    return texture(t_transmittance, transmittance_uv(r, dot(p, dir) / r)).rgb;
+}
+void main() {
+    vec2 uv = (vec2(gl_GlobalInvocationID.xy) + 0.5) / 32.0;
+    float mu_s = uv.x * 2.0 - 1.0;
+    float r = mix(R_GROUND + 0.01, R_TOP - 0.01, uv.y);
+    vec3 o = vec3(0.0, r, 0.0);
+    vec3 sun = vec3(sqrt(1.0 - mu_s * mu_s), mu_s, 0.0);
+    vec3 L2 = vec3(0.0), f_ms = vec3(0.0);
+    const int DIRS = 64;
+    for (int k = 0; k < DIRS; k++) {
+        float z = 1.0 - (2.0 * float(k) + 1.0) / float(DIRS);
+        float a = 2.399963 * float(k);
+        vec3 d = vec3(cos(a) * sqrt(1.0 - z * z), z, sin(a) * sqrt(1.0 - z * z));
+        float ground = hit_sphere(o, d, R_GROUND);
+        float t_max = ground > 0.0 ? ground : hit_sphere(o, d, R_TOP);
+        vec3 T = vec3(1.0);
+        const int N = 20;
+        float dt = t_max / float(N);
+        for (int i = 0; i < N; i++) {
+            vec3 p = o + d * (float(i) + 0.3) * dt;
+            vec3 ray; float mie; vec3 ext;
+            medium(max(0.0, length(p) - R_GROUND), ray, mie, ext);
+            vec3 Ts = exp(-ext * dt);
+            vec3 scatter = ray + mie;
+            float shadow = hit_sphere(p, sun, R_GROUND) > 0.0 ? 0.0 : 1.0;
+            vec3 S = scatter * transmit(p, sun) * shadow / (4.0 * PI);
+            L2 += T * (S - S * Ts) / ext;
+            f_ms += T * (scatter - scatter * Ts) / ext;
+            T *= Ts;
+        }
+        if (ground > 0.0) {
+            vec3 p = normalize(o + d * ground) * R_GROUND;
+            float nl = max(0.0, dot(normalize(p), sun));
+            L2 += T * transmit(p * 1.00001, sun) * nl * vec3(0.3) / PI;
+        }
+    }
+    L2 /= float(DIRS);
+    f_ms /= float(DIRS);
+    imageStore(dst, ivec2(gl_GlobalInvocationID.xy), vec4(L2 / (1.0 - f_ms), 1.0));
+}
+"#
+
+pub const SKY_VIEW_CS: str = r#"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0, rgba16f) writeonly uniform image2D dst;
+layout(binding = 21) uniform sampler2D t_multiscatter;
+void main() {
+    vec2 size = vec2(imageSize(dst));
+    vec2 uv = vec2(gl_GlobalInvocationID.xy) / (size - 1.0);
+    float r = camera_height_km();
+    float horizon = acos(clamp(sqrt(max(0.0, r * r - R_GROUND * R_GROUND)) / r, -1.0, 1.0));
+    float zenith_horizon = PI - horizon;
+    float beta;
+    if (uv.y < 0.5) {
+        float c = 1.0 - 2.0 * uv.y;
+        beta = zenith_horizon * (1.0 - c * c);
+    } else {
+        float c = uv.y * 2.0 - 1.0;
+        beta = zenith_horizon + horizon * c * c;
+    }
+    float cos_az = 1.0 - 2.0 * uv.x * uv.x;
+    float sin_az = sqrt(max(0.0, 1.0 - cos_az * cos_az));
+    vec3 d = vec3(sin(beta) * cos_az, cos(beta), sin(beta) * sin_az);
+    vec3 sun = vec3(sqrt(max(0.0, 1.0 - F.sun_dir.y * F.sun_dir.y)), F.sun_dir.y, 0.0);
+    vec3 o = vec3(0.0, r, 0.0);
+    float ground = hit_sphere(o, d, R_GROUND);
+    float t_max = ground > 0.0 ? ground : hit_sphere(o, d, R_TOP);
+    float c = dot(d, sun);
+    float pr = phase_rayleigh(c);
+    float pm = phase_mie(c, 0.8);
+    vec3 L = vec3(0.0), T = vec3(1.0);
+    const int N = 32;
+    float prev = 0.0;
+    for (int i = 0; i < N; i++) {
+        float t = t_max * sq((float(i) + 1.0) / float(N));
+        float dt = t - prev;
+        vec3 p = o + d * (prev + dt * 0.3);
+        prev = t;
+        vec3 ray; float mie; vec3 ext;
+        float h = max(0.0, length(p) - R_GROUND);
+        medium(h, ray, mie, ext);
+        vec3 Ts = exp(-ext * dt);
+        float shadow = hit_sphere(p, sun, R_GROUND) > 0.0 ? 0.0 : 1.0;
+        float mu_s = dot(normalize(p), sun);
+        vec3 ms = texture(t_multiscatter, vec2(mu_s * 0.5 + 0.5, h / (R_TOP - R_GROUND))).rgb;
+        vec3 S = (ray * pr + mie * pm) * shadow * sun_transmittance(p, sun) + (ray + mie) * ms;
+        L += T * (S - S * Ts) / ext;
+        T *= Ts;
+    }
+    if (ground > 0.0) {
+        vec3 p = normalize(o + d * ground) * R_GROUND;
+        L += T * sun_transmittance(p * 1.00001, sun) * max(0.0, dot(normalize(p), sun)) * F.sky.rgb / PI;
+    }
+    imageStore(dst, ivec2(gl_GlobalInvocationID.xy), vec4(L, 1.0));
+}
+"#
+
+/// Render the sky into mip 0 of the reflection cube.
+pub const SKY_CUBE_CS: str = r#"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0, rgba16f) writeonly uniform imageCube dst;
+vec3 cube_dir(ivec3 id, float size) {
+    vec2 uv = (vec2(id.xy) + 0.5) / size * 2.0 - 1.0;
+    if (id.z == 0) return normalize(vec3(1.0, -uv.y, -uv.x));
+    if (id.z == 1) return normalize(vec3(-1.0, -uv.y, uv.x));
+    if (id.z == 2) return normalize(vec3(uv.x, 1.0, uv.y));
+    if (id.z == 3) return normalize(vec3(uv.x, -1.0, -uv.y));
+    if (id.z == 4) return normalize(vec3(uv.x, -uv.y, 1.0));
+    return normalize(vec3(-uv.x, -uv.y, -1.0));
+}
+void main() {
+    vec3 d = cube_dir(ivec3(gl_GlobalInvocationID), float(imageSize(dst).x));
+    vec3 L = sky_radiance(d) * pc[0].rgb + F.sky.w * vec3(0.35, 0.5, 1.0) * (0.6 + 0.4 * d.y);
+    imageStore(dst, ivec3(gl_GlobalInvocationID), vec4(min(L * F.ambient.rgb, vec3(6e4)), 1.0));
+}
+"#
+
+/// Project mip 3 of the sky cube onto nine spherical-harmonic coefficients (cosine-convolved).
+pub const SKY_IRRADIANCE_CS: str = r#"
+layout(local_size_x = 1) in;
+layout(binding = 18) uniform samplerCube t_env;
+layout(std430, binding = 11) writeonly buffer Irradiance { vec4 sh[9]; };
+void main() {
+    vec3 c[9];
+    for (int i = 0; i < 9; i++) c[i] = vec3(0.0);
+    const int N = 1024;
+    for (int k = 0; k < N; k++) {
+        float z = 1.0 - (2.0 * float(k) + 1.0) / float(N);
+        float a = 2.399963 * float(k);
+        float s = sqrt(1.0 - z * z);
+        vec3 d = vec3(cos(a) * s, z, sin(a) * s);
+        vec3 L = textureLod(t_env, d, 3.0).rgb;
+        c[0] += L * 0.282095;
+        c[1] += L * 0.488603 * d.y;
+        c[2] += L * 0.488603 * d.z;
+        c[3] += L * 0.488603 * d.x;
+        c[4] += L * 1.092548 * d.x * d.y;
+        c[5] += L * 1.092548 * d.y * d.z;
+        c[6] += L * 0.315392 * (3.0 * d.z * d.z - 1.0);
+        c[7] += L * 1.092548 * d.x * d.z;
+        c[8] += L * 0.546274 * (d.x * d.x - d.y * d.y);
+    }
+    float w = 4.0 * PI / float(N);
+    // Lambert convolution (pi, 2pi/3, pi/4) divided by pi, so the result is outgoing radiance per albedo.
+    for (int i = 0; i < 9; i++) sh[i] = vec4(c[i] * w * (i == 0 ? 1.0 : (i < 4 ? 2.0 / 3.0 : 0.25)), 0.0);
+}
+"#
+
+/// GGX prefiltering with filtered importance sampling (Colbert and Krivanek).
+pub const SKY_PREFILTER_CS: str = r#"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0, rgba16f) writeonly uniform imageCube dst;
+layout(binding = 26) uniform samplerCube src;
+vec3 cube_dir(ivec3 id, float size) {
+    vec2 uv = (vec2(id.xy) + 0.5) / size * 2.0 - 1.0;
+    if (id.z == 0) return normalize(vec3(1.0, -uv.y, -uv.x));
+    if (id.z == 1) return normalize(vec3(-1.0, -uv.y, uv.x));
+    if (id.z == 2) return normalize(vec3(uv.x, 1.0, uv.y));
+    if (id.z == 3) return normalize(vec3(uv.x, -1.0, -uv.y));
+    if (id.z == 4) return normalize(vec3(uv.x, -uv.y, 1.0));
+    return normalize(vec3(-uv.x, -uv.y, -1.0));
+}
+void main() {
+    float size = float(imageSize(dst).x);
+    vec3 n = cube_dir(ivec3(gl_GlobalInvocationID), size);
+    float a = max(sq(pc[0].x), 1e-3);
+    float src_size = float(textureSize(src, 0).x);
+    mat3 B = basis_from(n);
+    vec3 sum = vec3(0.0);
+    float weight = 0.0;
+    const int N = 48;
+    for (int i = 0; i < N; i++) {
+        vec2 xi = vec2((float(i) + 0.5) / float(N), fract(float(i) * 0.61803399));
+        float ct = sqrt((1.0 - xi.x) / (1.0 + (a * a - 1.0) * xi.x));
+        float st = sqrt(1.0 - ct * ct);
+        vec3 h = vec3(cos(2.0 * PI * xi.y) * st, sin(2.0 * PI * xi.y) * st, ct);
+        vec3 l = reflect(-vec3(0.0, 0.0, 1.0), h);
+        if (l.z <= 0.0) continue;
+        float D = a * a / (PI * sq(ct * ct * (a * a - 1.0) + 1.0));
+        float lod = 0.5 * log2(6.0 * src_size * src_size / (float(N) * D)) - 0.5;
+        sum += textureLod(src, B * l, max(lod, 0.0)).rgb * l.z;
+        weight += l.z;
+    }
+    imageStore(dst, ivec3(gl_GlobalInvocationID), vec4(sum / max(weight, 1e-4), 1.0));
+}
+"#
+
+/// Split-sum environment BRDF: scale and bias for F0.
+pub const BRDF_LUT_CS: str = r#"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0, rg16f) writeonly uniform image2D dst;
+void main() {
+    vec2 uv = (vec2(gl_GlobalInvocationID.xy) + 0.5) / vec2(imageSize(dst));
+    float nv = uv.x;
+    float a = max(sq(uv.y), 1e-3);
+    vec3 v = vec3(sqrt(1.0 - nv * nv), 0.0, nv);
+    vec2 r = vec2(0.0);
+    const int N = 256;
+    for (int i = 0; i < N; i++) {
+        vec2 xi = vec2((float(i) + 0.5) / float(N), fract(float(i) * 0.61803399));
+        float ct = sqrt((1.0 - xi.x) / (1.0 + (a * a - 1.0) * xi.x));
+        float st = sqrt(1.0 - ct * ct);
+        vec3 h = vec3(cos(2.0 * PI * xi.y) * st, sin(2.0 * PI * xi.y) * st, ct);
+        vec3 l = reflect(-v, h);
+        if (l.z <= 0.0) continue;
+        float nl = l.z, nh = h.z, vh = max(dot(v, h), 1e-4);
+        float gv = nl * sqrt(nv * nv * (1.0 - a * a) + a * a);
+        float gl = nv * sqrt(nl * nl * (1.0 - a * a) + a * a);
+        float g = 2.0 * nl * nv / (gv + gl) * vh / (nh * nv) ;
+        float fc = pow(1.0 - vh, 5.0);
+        r += vec2(1.0 - fc, fc) * g;
+    }
+    imageStore(dst, ivec2(gl_GlobalInvocationID.xy), vec4(r / float(N), 0.0, 0.0));
+}
+"#

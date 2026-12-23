@@ -1,0 +1,526 @@
+namespace crimson
+
+/// Why a glTF file could not be loaded.
+pub struct GltfError { pub message: str }
+
+/// A glTF material before upload: factors in `base`, textures as indices into `Asset.images`.
+pub struct AssetMaterial {
+    pub base: Material
+    pub color_image: Option<u64>
+    pub surface_image: Option<u64>
+    pub normal_image: Option<u64>
+    pub occlusion_image: Option<u64>
+    pub emissive_image: Option<u64>
+}
+
+pub struct AssetPart {
+    pub geometry: MeshData
+    /// Index into `Asset.materials`; `.None` uses the default material.
+    pub material: Option<u64>
+}
+
+pub struct AssetNode {
+    pub name: str
+    pub parent: Option<u64>
+    pub position: Vec3
+    pub rotation: Quat
+    pub scale: Vec3
+    pub mesh: Option<u64>
+    pub skin: Option<u64>
+}
+
+pub struct AssetSkin {
+    pub joints: Vec<u64>
+    pub inverse_bind: Vec<Mat4>
+}
+
+@derive(Copy, Eq)
+pub enum Track { Position, Rotation, Scale }
+
+/// Keyframes of one property of one node.
+pub struct Channel {
+    pub node: u64
+    pub track: Track
+    pub stepped: bool
+    pub times: Vec<f32>
+    /// Three floats per key, or four for rotations.
+    pub values: Vec<f32>
+}
+
+pub struct Clip {
+    pub name: str
+    pub duration: f32
+    pub channels: Vec<Channel>
+}
+
+/// A decoded glTF 2.0 file: geometry, materials, node tree, skins and animation, all on the CPU.
+/// Parsing needs no renderer, so it can run on a loading thread.
+pub struct Asset {
+    pub meshes: Vec<Vec<AssetPart>>
+    pub materials: Vec<AssetMaterial>
+    pub images: Vec<TextureData>
+    /// Parents always come before their children.
+    pub nodes: Vec<AssetNode>
+    pub skins: Vec<AssetSkin>
+    pub clips: Vec<Clip>
+}
+
+// ---------------------------------------------------------------------------------------------
+// Buffers and accessors
+
+@derive(Copy)
+priv struct BufferView { buffer: u64, offset: u64, length: u64, stride: u64 }
+
+@derive(Copy)
+priv struct Accessor { view: Option<u64>, offset: u64, count: u64, component: u64, width: u64, normalized: bool }
+
+priv struct GltfData {
+    buffers: Vec<Vec<u8>>
+    views: Vec<BufferView>
+    accessors: Vec<Accessor>
+}
+
+priv fn component_bytes(kind: u64) -> u64 {
+    match kind { 5120 | 5121 => 1, 5122 | 5123 => 2, 5125 | 5126 => 4, _ => 0 }
+}
+
+/// Decode an accessor as floats, `width` per element. Integer data is normalized on request.
+priv fn GltfData.floats(d: GltfData, index: u64) -> Vec<f32> fails { GltfError } {
+    if index >= d.accessors.len() { fail GltfError { message: "accessor index out of range" } }
+    let a = d.accessors[index]
+    let size = component_bytes(a.component)
+    if size == 0 { fail GltfError { message: "unknown accessor component type" } }
+    // An accessor without a view is all zeros by definition.
+    let v = a.view ?? NO_VIEW
+    if v == NO_VIEW { return [0.0 for _ in 0..a.count * a.width] }
+    if v >= d.views.len() { fail GltfError { message: "buffer view index out of range" } }
+    let view = d.views[v]
+    if view.buffer >= d.buffers.len() { fail GltfError { message: "buffer index out of range" } }
+    let element = size * a.width
+    let stride = if view.stride > 0 { view.stride } else { element }
+    let start = view.offset + a.offset
+    if a.count > 0 && start + stride * (a.count - 1) + element > d.buffers[view.buffer].len() {
+        fail GltfError { message: "accessor reads past the end of its buffer" }
+    }
+    let out: Vec<f32> = Vec.with_capacity(a.count * a.width)
+    for i in 0..a.count {
+        for k in 0..a.width {
+            let raw = d.component(view.buffer, start + i * stride + k * size, a.component)
+            out.push(match a.component {
+                5126 => f32.from_bits(raw),
+                5125 => raw.to_f32(),
+                5121 => if a.normalized { raw.to_f32() / 255.0 } else { raw.to_f32() },
+                5123 => if a.normalized { raw.to_f32() / 65535.0 } else { raw.to_f32() },
+                5120 => {
+                    let s = (if raw > 127 { raw.to_f32() - 256.0 } else { raw.to_f32() })
+                    if a.normalized { (s / 127.0).max(-1.0) } else { s }
+                }
+                _ => {
+                    let s = (if raw > 32767 { raw.to_f32() - 65536.0 } else { raw.to_f32() })
+                    if a.normalized { (s / 32767.0).max(-1.0) } else { s }
+                }
+            })
+        }
+    }
+    out
+}
+
+const NO_VIEW: u64 = 0xFFFF_FFFF
+
+/// The raw little-endian bits of one component.
+priv fn GltfData.component(d: GltfData, buffer: u64, at: u64, kind: u64) -> u32 {
+    let out: u32 = 0
+    for i in 0..component_bytes(kind) { out |= d.buffers[buffer][at + i].to_u32() << (i * 8).to_u32() }
+    out
+}
+
+/// Decode an unsigned-integer accessor: indices and joints.
+priv fn GltfData.integers(d: GltfData, index: u64) -> Vec<u32> fails { GltfError } {
+    if index >= d.accessors.len() { fail GltfError { message: "accessor index out of range" } }
+    let a = d.accessors[index]
+    let v = a.view ?? NO_VIEW
+    if v >= d.views.len() || d.views[v].buffer >= d.buffers.len() { fail GltfError { message: "integer accessor without data" } }
+    let view = d.views[v]
+    let size = component_bytes(a.component)
+    if a.component != 5121 && a.component != 5123 && a.component != 5125 { fail GltfError { message: "expected unsigned integers" } }
+    let element = size * a.width
+    let stride = if view.stride > 0 { view.stride } else { element }
+    let start = view.offset + a.offset
+    if a.count > 0 && start + stride * (a.count - 1) + element > d.buffers[view.buffer].len() {
+        fail GltfError { message: "accessor reads past the end of its buffer" }
+    }
+    let out: Vec<u32> = Vec.with_capacity(a.count * a.width)
+    for i in 0..a.count {
+        for k in 0..a.width { out.push(d.component(view.buffer, start + i * stride + k * size, a.component)) }
+    }
+    out
+}
+
+/// The bytes of a buffer view, for embedded images.
+priv fn GltfData.slice(d: GltfData, index: u64) -> Vec<u8> fails { GltfError } {
+    if index >= d.views.len() || d.views[index].buffer >= d.buffers.len() { fail GltfError { message: "image without data" } }
+    let v = d.views[index]
+    if v.offset + v.length > d.buffers[v.buffer].len() { fail GltfError { message: "buffer view past the end of its buffer" } }
+    let out: Vec<u8> = Vec.with_capacity(v.length)
+    for i in 0..v.length { out.push(d.buffers[v.buffer][v.offset + i]) }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// JSON helpers
+
+/// The JSON text of each element of array field `key`, or nothing when it is absent.
+priv fn list_of(c: std.json.Cursor, key: str) -> Vec<Vec<u8>> fails { std.json.Bad } {
+    let out: Vec<Vec<u8>> = []
+    if c.opt_field(key)? is .Some(found) {
+        let items = found
+        while items.next_elem()? is .Some(e) { out.push(e.raw()?.to_vec()) }
+    }
+    out
+}
+
+priv fn numbers(c: std.json.Cursor, key: str) -> Vec<f32> fails { std.json.Bad } {
+    let out: Vec<f32> = []
+    for e_json in list_of(c, key)? {
+        let e = std.json.Cursor.new(e_json)
+        out.push(e.as_f64()?.to_f32())
+    }
+    out
+}
+
+priv fn vec3_or(c: std.json.Cursor, key: str, fallback: Vec3) -> Vec3 fails { std.json.Bad } {
+    let v = numbers(c, key)?
+    if v.len() >= 3 { vec3(v[0], v[1], v[2]) } else { fallback }
+}
+
+/// The image behind a texture reference such as `normalTexture`.
+priv fn image_of(c: std.json.Cursor, key: str, sources: [Option<u64>]) -> Option<u64> fails { std.json.Bad } {
+    if c.opt_field(key)? is .Some(t) {
+        let i = t.u64_or("index", NO_VIEW)?
+        if i < sources.len() { return sources[i] }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Parsing
+
+/// Load a `.glb` or `.gltf` file, following references next to it.
+pub fn Asset.load(path: str) -> Asset needs { std.sys.Fs } fails { GltfError, std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    let dir = std.path.parent(path) ?? "."
+    try { read_asset(bytes, dir)? } catch {
+        GltfError { message } => fail GltfError { message },
+        std.sys.IoError { .. } => fail GltfError { message: "a file this asset refers to cannot be read" },
+        _ => fail GltfError { message: "malformed glTF data" },
+    }
+}
+
+/// Resolve a buffer or image URI: base64 data or a neighbouring file.
+priv fn fetch(uri: str, dir: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if uri.starts_with("data:") {
+        let comma = uri.find(",") ?? 0
+        return std.enc.base64_decode_vec(std.bytes.of_str(uri[comma + 1..uri.len()]), .Standard)?
+    }
+    std.sys.Fs.read(std.path.join(dir, uri))?
+}
+
+priv fn word_at(b: [u8], at: u64) -> u64 {
+    if at + 4 > b.len() { return 0 }
+    b[at].to_u64() | (b[at + 1].to_u64() << 8) | (b[at + 2].to_u64() << 16) | (b[at + 3].to_u64() << 24)
+}
+
+priv fn supported(extension: str) -> bool {
+    match extension {
+        "KHR_materials_emissive_strength" | "KHR_materials_clearcoat" | "KHR_texture_transform" | "KHR_mesh_quantization" => true,
+        _ => false,
+    }
+}
+
+priv fn read_asset(bytes: Vec<u8>, dir: str) -> Asset needs { std.sys.Fs } fails { GltfError, std.json.Bad, std.sys.IoError, std.Malformed, image.Error } {
+    // GLB: a 12-byte header, a JSON chunk, then usually one binary chunk.
+    let json: Vec<u8> = []
+    let binary: Vec<u8> = []
+    if word_at(bytes, 0) == 0x4654_6C67 {
+        let n = word_at(bytes, 12)
+        if 20 + n > bytes.len() { fail GltfError { message: "truncated GLB file" } }
+        for i in 20..20 + n { json.push(bytes[i]) }
+        let at = 20 + n
+        let m = word_at(bytes, at)
+        if at + 8 + m <= bytes.len() { for i in at + 8..at + 8 + m { binary.push(bytes[i]) } }
+    } else {
+        json = bytes.clone()
+    }
+    let root = std.json.Cursor.new(json)
+    for e_json in list_of(root, "extensionsRequired")? {
+        let e = std.json.Cursor.new(e_json)
+        let name = e.as_str()?
+        if !supported(name) { fail GltfError { message: "required extension $name is not supported" } }
+    }
+
+    let d = GltfData { buffers: [], views: [], accessors: [] }
+    for b_json in list_of(root, "buffers")? {
+        let b = std.json.Cursor.new(b_json)
+        d.buffers.push(if b.opt_str("uri")? is .Some(uri) { fetch(uri, dir)? } else { binary.clone() })
+    }
+    for v_json in list_of(root, "bufferViews")? {
+        let v = std.json.Cursor.new(v_json)
+        d.views.push(BufferView { buffer: v.u64_or("buffer", 0)?, offset: v.u64_or("byteOffset", 0)?, length: v.u64_or("byteLength", 0)?, stride: v.u64_or("byteStride", 0)? })
+    }
+    for a_json in list_of(root, "accessors")? {
+        let a = std.json.Cursor.new(a_json)
+        if a.opt_field("sparse")? is .Some(_) { fail GltfError { message: "sparse accessors are not supported" } }
+        let width: u64 = match a.str_or("type", "")? { "SCALAR" => 1, "VEC2" => 2, "VEC3" => 3, "VEC4" => 4, "MAT4" => 16, _ => 1 }
+        d.accessors.push(Accessor {
+            view: a.opt_u64("bufferView")?, offset: a.u64_or("byteOffset", 0)?, count: a.u64_or("count", 0)?,
+            component: a.u64_or("componentType", 0)?, width, normalized: a.bool_or("normalized", false)?,
+        })
+    }
+
+    let asset = Asset { meshes: [], materials: [], images: [], nodes: [], skins: [], clips: [] }
+    for i_json in list_of(root, "images")? {
+        let i = std.json.Cursor.new(i_json)
+        let data = if i.opt_str("uri")? is .Some(uri) { fetch(uri, dir)? } else { d.slice(i.u64_or("bufferView", NO_VIEW)?)? }
+        asset.images.push(TextureData.decode(data)?)
+    }
+    let sources: Vec<Option<u64>> = []
+    for t_json in list_of(root, "textures")? {
+        let t = std.json.Cursor.new(t_json)
+        sources.push(t.opt_u64("source")?)
+    }
+    for m_json in list_of(root, "materials")? {
+        let m = std.json.Cursor.new(m_json)
+        asset.materials.push(read_material(m, sources)?)
+    }
+    for m_json in list_of(root, "meshes")? {
+        let m = std.json.Cursor.new(m_json)
+        let parts: Vec<AssetPart> = []
+        for p_json in list_of(m, "primitives")? {
+            let p = std.json.Cursor.new(p_json)
+            // Triangle lists only; points and lines have no surface to shade.
+            if p.u64_or("mode", 4)? == 4 { parts.push(read_part(d, p)?) }
+        }
+        asset.meshes.push(parts)
+    }
+    for s_json in list_of(root, "skins")? {
+        let s = std.json.Cursor.new(s_json)
+        let joints: Vec<u64> = []
+        for j_json in list_of(s, "joints")? {
+            let j = std.json.Cursor.new(j_json)
+            joints.push(j.as_u64()?)
+        }
+        let inverse_bind: Vec<Mat4> = [IDENTITY for _ in 0..joints.len()]
+        if s.opt_u64("inverseBindMatrices")? is .Some(at) {
+            let f = d.floats(at)?
+            for i in 0..std.num.min(joints.len(), f.len() / 16) {
+                for k in 0..16 { inverse_bind[i].m[k] = f[i * 16 + k] }
+            }
+        }
+        asset.skins.push(AssetSkin { joints, inverse_bind })
+    }
+    for a_json in list_of(root, "animations")? {
+        let a = std.json.Cursor.new(a_json)
+        asset.clips.push(read_clip(d, a)?)
+    }
+    read_nodes(root, mut asset)?
+    asset
+}
+
+priv fn read_material(m: std.json.Cursor, sources: [Option<u64>]) -> AssetMaterial fails { std.json.Bad } {
+    let base = Material { roughness: 1.0, metallic: 1.0 }
+    let color_image: Option<u64> = .None
+    let surface_image: Option<u64> = .None
+    if m.opt_field("pbrMetallicRoughness")? is .Some(p) {
+        let c = numbers(p, "baseColorFactor")?
+        if c.len() >= 4 {
+            base.color = vec3(c[0], c[1], c[2])
+            base.alpha = c[3]
+        }
+        base.metallic = p.f64_or("metallicFactor", 1.0)?.to_f32()
+        base.roughness = p.f64_or("roughnessFactor", 1.0)?.to_f32()
+        color_image = image_of(p, "baseColorTexture", sources)?
+        surface_image = image_of(p, "metallicRoughnessTexture", sources)?
+        if p.opt_field("baseColorTexture")? is .Some(t) {
+            if t.opt_field("extensions")? is .Some(x) {
+                if x.opt_field("KHR_texture_transform")? is .Some(k) {
+                    let s = numbers(k, "scale")?
+                    if s.len() >= 2 { base.uv_scale = vec2(s[0], s[1]) }
+                }
+            }
+        }
+    }
+    if m.opt_field("normalTexture")? is .Some(t) { base.normal_strength = t.f64_or("scale", 1.0)?.to_f32() }
+    if m.opt_field("occlusionTexture")? is .Some(t) { base.occlusion_strength = t.f64_or("strength", 1.0)?.to_f32() }
+    base.emissive = vec3_or(m, "emissiveFactor", ZERO3)?
+    base.double_sided = m.bool_or("doubleSided", false)?
+    base.blend = match m.str_or("alphaMode", "OPAQUE")? {
+        "MASK" => Blend.Masked(m.f64_or("alphaCutoff", 0.5)?.to_f32()),
+        "BLEND" => .Transparent,
+        _ => .Opaque,
+    }
+    if m.opt_field("extensions")? is .Some(x) {
+        if x.opt_field("KHR_materials_emissive_strength")? is .Some(e) { base.emissive = base.emissive.scale(e.f64_or("emissiveStrength", 1.0)?.to_f32()) }
+        if x.opt_field("KHR_materials_clearcoat")? is .Some(e) { base.model = .Clearcoat(e.f64_or("clearcoatFactor", 0.0)?.to_f32()) }
+    }
+    AssetMaterial {
+        base, color_image, surface_image,
+        normal_image: image_of(m, "normalTexture", sources)?,
+        occlusion_image: image_of(m, "occlusionTexture", sources)?,
+        emissive_image: image_of(m, "emissiveTexture", sources)?,
+    }
+}
+
+priv fn read_part(d: GltfData, p: std.json.Cursor) -> AssetPart fails { GltfError, std.json.Bad } {
+    let attributes = p.field("attributes")?
+    let m = MeshData.empty()
+    let pos = d.floats(attributes.u64_or("POSITION", NO_VIEW)?)?
+    let n = pos.len() / 3
+    for i in 0..n { m.positions.push(vec3(pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2])) }
+    if attributes.opt_u64("NORMAL")? is .Some(a) {
+        let f = d.floats(a)?
+        for i in 0..f.len() / 3 { m.normals.push(vec3(f[i * 3], f[i * 3 + 1], f[i * 3 + 2])) }
+    }
+    if attributes.opt_u64("TANGENT")? is .Some(a) {
+        let f = d.floats(a)?
+        for i in 0..f.len() / 4 { m.tangents.push(Tangent { dir: vec3(f[i * 4], f[i * 4 + 1], f[i * 4 + 2]), sign: f[i * 4 + 3] }) }
+    }
+    if attributes.opt_u64("TEXCOORD_0")? is .Some(a) {
+        let f = d.floats(a)?
+        for i in 0..f.len() / 2 { m.uvs.push(vec2(f[i * 2], f[i * 2 + 1])) }
+    }
+    if attributes.opt_u64("JOINTS_0")? is .Some(a) {
+        let j = d.integers(a)?
+        let w = d.floats(attributes.u64_or("WEIGHTS_0", NO_VIEW)?)?
+        if j.len() != n * 4 || w.len() != n * 4 { fail GltfError { message: "joints and weights must match the vertex count" } }
+        for i in 0..n {
+            let joints: u32 = 0
+            for k in 0u32..4 { joints |= std.num.min(j[i * 4 + k.to_u64()], 255) << (k * 8) }
+            m.joints.push(joints)
+            m.weights.push(pack_weights([w[i * 4], w[i * 4 + 1], w[i * 4 + 2], w[i * 4 + 3]]))
+        }
+    }
+    if p.opt_u64("indices")? is .Some(a) {
+        m.indices = d.integers(a)?
+    } else {
+        for i in 0..n { m.indices.push(i.to_u32()) }
+    }
+    m.indices.truncate(m.indices.len() / 3 * 3)
+    for i in m.indices { if i.to_u64() >= n { fail GltfError { message: "index past the last vertex" } } }
+    AssetPart { geometry: m, material: p.opt_u64("material")? }
+}
+
+/// Four weights as unorm bytes that sum to exactly 255, so skinned vertices never drift.
+priv fn pack_weights(w: [f32; 4]) -> u32 {
+    let sum = (w[0] + w[1] + w[2] + w[3]).max(1.0e-6)
+    let q: [u32; 4] = [0; 4]
+    let left: u32 = 255
+    let largest: u64 = 0
+    for k in 0..4 {
+        q[k] = std.num.min((w[k].max(0.0) / sum * 255.0).to_u32(), left)
+        left -= q[k]
+        if w[k] > w[largest] { largest = k }
+    }
+    q[largest] += left
+    q[0] | (q[1] << 8) | (q[2] << 16) | (q[3] << 24)
+}
+
+priv fn read_clip(d: GltfData, a: std.json.Cursor) -> Clip fails { GltfError, std.json.Bad } {
+    let samplers = list_of(a, "samplers")?
+    let clip = Clip { name: a.str_or("name", "")?, duration: 0.0, channels: [] }
+    for c_json in list_of(a, "channels")? {
+        let c = std.json.Cursor.new(c_json)
+        let target = c.field("target")?
+        let s = c.u64_or("sampler", NO_VIEW)?
+        let node = target.u64_or("node", NO_VIEW)?
+        if s >= samplers.len() || node == NO_VIEW { continue }
+        let track: Track = match target.str_or("path", "")? { "translation" => .Position, "rotation" => .Rotation, "scale" => .Scale, _ => continue }
+        let sampler = std.json.Cursor.new(samplers[s])
+        let times = d.floats(sampler.u64_or("input", NO_VIEW)?)?
+        let values = d.floats(sampler.u64_or("output", NO_VIEW)?)?
+        let mode = sampler.str_or("interpolation", "LINEAR")?
+        let width: u64 = if track == Track.Rotation { 4 } else { 3 }
+        if mode == "CUBICSPLINE" {
+            // Keep the key values and drop the tangents: close enough at usual key rates.
+            let keys: Vec<f32> = []
+            for i in 0..values.len() / (width * 3) {
+                for k in 0..width { keys.push(values[(i * 3 + 1) * width + k]) }
+            }
+            values = keys
+        }
+        if times.len() == 0 || values.len() < times.len() * width { continue }
+        clip.duration = clip.duration.max(times[times.len() - 1])
+        clip.channels.push(Channel { node, track, stepped: mode == "STEP", times, values })
+    }
+    clip
+}
+
+/// Read the node tree and reorder it so parents precede children.
+priv fn read_nodes(root: std.json.Cursor, mut asset: Asset) fails { GltfError, std.json.Bad } {
+    let nodes = list_of(root, "nodes")?
+    let n = nodes.len()
+    let parent: Vec<u64> = [NO_VIEW for _ in 0..n]
+    for i in 0..n {
+        for c_json in list_of(std.json.Cursor.new(nodes[i]), "children")? {
+            let c = std.json.Cursor.new(c_json)
+            let k = c.as_u64()?
+            if k >= n || parent[k] != NO_VIEW { fail GltfError { message: "the node hierarchy is not a tree" } }
+            parent[k] = i
+        }
+    }
+    let place: Vec<u64> = [NO_VIEW for _ in 0..n]
+    let order: Vec<u64> = []
+    let grew = true
+    while grew {
+        grew = false
+        for i in 0..n {
+            if place[i] == NO_VIEW && (parent[i] == NO_VIEW || place[parent[i]] != NO_VIEW) {
+                place[i] = order.len()
+                order.push(i)
+                grew = true
+            }
+        }
+    }
+    if order.len() != n { fail GltfError { message: "the node hierarchy has a cycle" } }
+    for i in order {
+        let c = std.json.Cursor.new(nodes[i])
+        let m = numbers(c, "matrix")?
+        let position = vec3_or(c, "translation", ZERO3)?
+        let scale = vec3_or(c, "scale", vec3(1.0, 1.0, 1.0))?
+        let r = numbers(c, "rotation")?
+        let rotation = if r.len() >= 4 { Quat { x: r[0], y: r[1], z: r[2], w: r[3] } } else { IDENTITY_QUAT }
+        if m.len() >= 16 {
+            position = vec3(m[12], m[13], m[14])
+            let ax = vec3(m[0], m[1], m[2])
+            let ay = vec3(m[4], m[5], m[6])
+            let az = vec3(m[8], m[9], m[10])
+            // A mirrored basis keeps its handedness in one negated axis.
+            let sx = if ax.cross(ay).dot(az) < 0.0 { -ax.length() } else { ax.length() }
+            scale = vec3(sx, ay.length(), az.length())
+            rotation = Quat.from_axes(ax.scale(1.0 / non_zero(scale.x)), ay.scale(1.0 / non_zero(scale.y)), az.scale(1.0 / non_zero(scale.z)))
+        }
+        asset.nodes.push(AssetNode {
+            name: c.str_or("name", "")?, parent: if parent[i] == NO_VIEW { .None } else { .Some(place[parent[i]]) },
+            position, rotation, scale, mesh: c.opt_u64("mesh")?, skin: c.opt_u64("skin")?,
+        })
+    }
+    // Everything that names a node must follow the new order.
+    for s in mut asset.skins {
+        for j in mut s.joints {
+            if j >= n { fail GltfError { message: "a skin names a missing node" } }
+            j = place[j]
+        }
+    }
+    for clip in mut asset.clips {
+        for c in mut clip.channels {
+            if c.node >= n { fail GltfError { message: "an animation names a missing node" } }
+            c.node = place[c.node]
+        }
+    }
+    for node in asset.nodes {
+        if (node.mesh ?? 0) >= std.num.max(asset.meshes.len(), 1) || (node.skin ?? 0) >= std.num.max(asset.skins.len(), 1) {
+            fail GltfError { message: "a node names a missing mesh or skin" }
+        }
+    }
+}
+
+priv fn non_zero(v: f32) -> f32 { if v.abs() < 1.0e-9 { 1.0 } else { v } }

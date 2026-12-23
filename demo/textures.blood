@@ -1,0 +1,258 @@
+namespace crimson.demo
+
+// Procedural, seamlessly tiling surfaces, so the demo needs no asset files.
+
+@overflow(wrap)
+priv fn hash(x: u32, y: u32, seed: u32) -> f32 {
+    let h = (x * 0x8DA6_B343) ^ (y * 0xD816_3841) ^ (seed * 0xCB1A_B31F)
+    h = (h ^ (h >> 13)) * 0x5BD1_E995
+    h = (h ^ (h >> 15)) * 0x2745_937F
+    ((h ^ (h >> 16)) & 0xFF_FFFF).to_f32() / 16_777_215.0
+}
+
+/// Smooth value noise repeating every `period` cells.
+pub fn noise(u: f32, v: f32, period: u32, seed: u32) -> f32 {
+    let x = u * period.to_f32()
+    let y = v * period.to_f32()
+    let fx = x - x.floor()
+    let fy = y - y.floor()
+    let n = period.to_i32()
+    let x0 = ((x.floor().to_i32() % n + n) % n).to_u32()
+    let y0 = ((y.floor().to_i32() % n + n) % n).to_u32()
+    let x1 = (x0 + 1) % period
+    let y1 = (y0 + 1) % period
+    let sx = fx * fx * (3.0 - 2.0 * fx)
+    let sy = fy * fy * (3.0 - 2.0 * fy)
+    let a = hash(x0, y0, seed)
+    let b = hash(x1, y0, seed)
+    let c = hash(x0, y1, seed)
+    let d = hash(x1, y1, seed)
+    a + (b - a) * sx + (c - a) * sy + (a - b - c + d) * sx * sy
+}
+
+/// Fractal noise in [0, 1].
+pub fn fbm(u: f32, v: f32, period: u32, octaves: u32, seed: u32) -> f32 {
+    let sum: f32 = 0.0
+    let weight: f32 = 0.5
+    let total: f32 = 0.0
+    let p = period
+    for o in 0..octaves {
+        sum += noise(u, v, p, seed + o) * weight
+        total += weight
+        weight *= 0.5
+        p *= 2
+    }
+    sum / total
+}
+
+priv fn smooth(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).max(0.0).min(1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// One texel of a surface: base color, roughness, metalness, height and occlusion.
+@derive(Copy)
+pub struct Texel {
+    color: crimson.Vec3
+    roughness: f32 = 0.5
+    metallic: f32 = 0.0
+    height: f32 = 0.0
+}
+
+pub struct Surface {
+    color: crimson.TextureData
+    data: crimson.TextureData
+    normal: crimson.TextureData
+}
+
+/// Bake color, roughness/metalness and a normal map derived from the height field.
+pub fn bake(size: u32, relief: f32, texel: (f32, f32) -> Texel) -> Surface {
+    let n = size.to_u64()
+    let color: Vec<u8> = Vec.with_capacity(n * n * 4)
+    let data: Vec<u8> = Vec.with_capacity(n * n * 4)
+    let normal: Vec<u8> = Vec.with_capacity(n * n * 4)
+    let heights: Vec<f32> = Vec.with_capacity(n * n)
+    let inv = 1.0 / size.to_f32()
+    let byte = 255.0
+    for y in 0..size {
+        for x in 0..size {
+            let t = texel((x.to_f32() + 0.5) * inv, (y.to_f32() + 0.5) * inv)
+            // The color map stores sRGB; authoring happens in linear.
+            for c in [t.color.x, t.color.y, t.color.z] {
+                color.push((c.max(0.0).min(1.0).pow(1.0 / 2.2) * byte + 0.5).to_u8())
+            }
+            color.push(255)
+            data.push(255)
+            data.push((t.roughness.max(0.0).min(1.0) * byte + 0.5).to_u8())
+            data.push((t.metallic.max(0.0).min(1.0) * byte + 0.5).to_u8())
+            data.push(255)
+            heights.push(t.height)
+        }
+    }
+    for y in 0..n {
+        for x in 0..n {
+            let dx = heights[y * n + (x + 1) % n] - heights[y * n + (x + n - 1) % n]
+            let dy = heights[(y + 1) % n * n + x] - heights[(y + n - 1) % n * n + x]
+            // Texture rows run downwards while +Y in the normal map points up.
+            let v = crimson.vec3(-dx * relief, dy * relief, 1.0).normalize()
+            normal.push(((v.x * 0.5 + 0.5) * byte + 0.5).to_u8())
+            normal.push(((v.y * 0.5 + 0.5) * byte + 0.5).to_u8())
+            normal.push(((v.z * 0.5 + 0.5) * byte + 0.5).to_u8())
+            normal.push(255)
+        }
+    }
+    Surface {
+        color: crimson.TextureData { width: size, height: size, pixels: color },
+        data: crimson.TextureData { width: size, height: size, pixels: data },
+        normal: crimson.TextureData { width: size, height: size, pixels: normal },
+    }
+}
+
+/// Upload a baked surface and wrap it in a material.
+pub fn add_surface(mut r: crimson.Renderer, s: Surface, uv_scale: f32) -> crimson.Material needs { crimson.Gl } fails { image.Error } {
+    crimson.Material {
+        roughness: 1.0,
+        metallic: 1.0,
+        uv_scale: crimson.vec2(uv_scale, uv_scale),
+        color_map: r.add_texture(s.color, .Color)?,
+        surface_map: r.add_texture(s.data, .Data)?,
+        normal_map: r.add_texture(s.normal, .Data)?,
+    }
+}
+
+/// Polished stone slabs with dark joints; a few slabs are damp and mirror-like.
+pub fn slabs() -> Surface {
+    bake(1024, 9.0, |u, v| {
+        let n: f32 = 4.0
+        let row = (v * n).floor()
+        let shift = if row.to_i32() % 2 == 0 { 0.0 } else { 0.5 }
+        let x = u * n + shift
+        let cell = hash((x.floor().to_i32() % 4).to_u32(), row.to_u32(), 7)
+        let ex = (x - x.floor() - 0.5).abs()
+        let ey = (v * n - row - 0.5).abs()
+        let edge = 0.5 - ex.max(ey)
+        let joint = smooth(0.006, 0.022, edge)
+        let grain = fbm(u, v, 8, 6, 31)
+        let vein = 1.0 - ((fbm(u, v, 4, 5, 3) - 0.5).abs() * 14.0).min(1.0)
+        let base = crimson.vec3(0.36, 0.33, 0.29).scale(0.62 + cell * 0.4 + grain * 0.35)
+        let tone = base.lerp(crimson.vec3(0.75, 0.7, 0.62), vein * 0.35)
+        Texel {
+            color: crimson.vec3(0.05, 0.045, 0.04).lerp(tone, joint),
+            roughness: 0.92 + (0.16 + grain * 0.34 + cell * 0.12 - 0.92) * joint,
+            height: joint * 0.55 + grain * 0.10,
+        }
+    })
+}
+
+/// Rough limestone blocks for walls and columns.
+pub fn limestone() -> Surface {
+    bake(1024, 7.0, |u, v| {
+        let grain = fbm(u, v, 6, 7, 91)
+        let pits = smooth(0.62, 0.74, fbm(u, v, 24, 4, 17))
+        let stain = smooth(0.35, 0.8, fbm(u, v, 3, 4, 53))
+        let c = crimson.vec3(0.62, 0.54, 0.42).scale(0.72 + grain * 0.45)
+        Texel {
+            color: c.lerp(crimson.vec3(0.32, 0.27, 0.2), stain * 0.45 + pits * 0.4),
+            roughness: 0.72 + grain * 0.25,
+            height: grain * 0.9 - pits * 0.35,
+        }
+    })
+}
+
+/// Iron with flaking rust: metalness varies per texel.
+pub fn rusty_iron() -> Surface {
+    bake(1024, 6.0, |u, v| {
+        let m = fbm(u, v, 5, 7, 201)
+        let rust = smooth(0.46, 0.56, m)
+        let fine = fbm(u, v, 40, 4, 77)
+        let metal = crimson.vec3(0.42, 0.41, 0.4).scale(0.75 + fine * 0.5)
+        let oxide = crimson.vec3(0.36, 0.13, 0.045).scale(0.5 + fine * 1.1)
+        Texel {
+            color: metal.lerp(oxide, rust),
+            roughness: 0.28 + fine * 0.2 + rust * 0.42,
+            metallic: 1.0 - rust,
+            height: rust * (0.35 + fine * 0.5),
+        }
+    })
+}
+
+/// White marble with grey veins.
+pub fn marble() -> Surface {
+    bake(1024, 0.0, |u, v| {
+        let warp = fbm(u, v, 3, 5, 5) * 1.6
+        let a = 1.0 - ((fbm(u + warp * 0.13, v, 4, 6, 11) - 0.5).abs() * 11.0).min(1.0)
+        let b = 1.0 - ((fbm(u, v + warp * 0.2, 9, 5, 29) - 0.5).abs() * 16.0).min(1.0)
+        let vein = (a * a * 0.75 + b * b * 0.3).min(1.0)
+        Texel {
+            color: crimson.vec3(0.83, 0.81, 0.77).lerp(crimson.vec3(0.2, 0.2, 0.23), vein),
+            roughness: 0.12 + vein * 0.1,
+        }
+    })
+}
+
+/// Hammered gold leaf.
+pub fn hammered() -> Surface {
+    bake(512, 5.0, |u, v| {
+        let near: f32 = 9.0
+        let cells: f32 = 9.0
+        for dy in -1i32..2 {
+            for dx in -1i32..2 {
+                let cx = (u * cells).floor().to_i32() + dx
+                let cy = (v * cells).floor().to_i32() + dy
+                let wx = ((cx + 9) % 9).to_u32()
+                let wy = ((cy + 9) % 9).to_u32()
+                let px = cx.to_f32() + hash(wx, wy, 1)
+                let py = cy.to_f32() + hash(wx, wy, 2)
+                let d = (px - u * cells) * (px - u * cells) + (py - v * cells) * (py - v * cells)
+                near = near.min(d)
+            }
+        }
+        Texel {
+            color: crimson.vec3(1.0, 0.77, 0.34),
+            roughness: 0.18 + fbm(u, v, 16, 4, 3) * 0.18,
+            metallic: 1.0,
+            height: near.min(1.0) * 1.4,
+        }
+    })
+}
+
+/// Dry soil and scrub for the terrain.
+pub fn soil() -> Surface {
+    bake(1024, 6.0, |u, v| {
+        let grain = fbm(u, v, 12, 7, 301)
+        let grass = smooth(0.45, 0.62, fbm(u, v, 5, 5, 71))
+        let dirt = crimson.vec3(0.33, 0.24, 0.15).scale(0.55 + grain * 0.8)
+        let green = crimson.vec3(0.16, 0.2, 0.06).scale(0.5 + fbm(u, v, 60, 3, 9) * 1.1)
+        Texel {
+            color: dirt.lerp(green, grass),
+            roughness: 0.85 + grain * 0.15,
+            height: grain + grass * 0.25 * fbm(u, v, 80, 2, 40),
+        }
+    })
+}
+
+/// A cluster of leaves on a transparent background, for alpha-tested cards.
+pub fn leaf_card() -> crimson.TextureData {
+    crimson.TextureData.generate(512, |u, v| {
+        let alpha: f32 = 0.0
+        let shade: f32 = 0.0
+        for i in 0u32..34 {
+            let a = hash(i, 1, 5) * std.f32.TAU
+            let dist = hash(i, 2, 5).sqrt() * 0.36
+            let cx = 0.5 + a.cos() * dist
+            let cy = 0.5 + a.sin() * dist
+            let t = a + (hash(i, 3, 5) - 0.5) * 1.6
+            let (s, c) = t.sin_cos()
+            let x = (u - cx) * c + (v - cy) * s
+            let y = (v - cy) * c - (u - cx) * s
+            let half = 0.032 * (1.0 - (x / 0.1) * (x / 0.1))
+            if x.abs() < 0.1 && y.abs() < half {
+                alpha = 1.0
+                let rib = if y.abs() < 0.0025 { 0.25 } else { 0.0 }
+                shade = 0.55 + hash(i, 4, 5) * 0.45 + rib
+            }
+        }
+        let g = shade.max(0.5)
+        [0.34 * g, 0.52 * g, 0.16 * g, alpha]
+    })
+}

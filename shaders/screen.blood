@@ -1,0 +1,346 @@
+namespace crimson
+
+/// Froxel fog lookup plus an analytic tail past the froxel range. Needs GLSL_SHADOW for the sky.
+pub const GLSL_FOG: str = r#"
+layout(binding = 22) uniform sampler3D t_fog;
+float hg(float c, float g) { return (1.0 - g * g) / (4.0 * PI * pow(max(1e-4, 1.0 + g * g - 2.0 * g * c), 1.5)); }
+float fog_density(float y) { return F.fog.x * exp(-max(y - F.fog.z, 0.0) * F.fog.y); }
+// Optical depth of the exponential height fog between two points `len` apart.
+float fog_depth(float y0, float y1, float len) {
+    float dy = y1 - y0;
+    if (abs(dy * F.fog.y) < 1e-3) return fog_density(0.5 * (y0 + y1)) * len;
+    float a = max(y0 - F.fog.z, 0.0), b = max(y1 - F.fog.z, 0.0);
+    float below = (max(F.fog.z - min(y0, y1), 0.0) - max(F.fog.z - max(y0, y1), 0.0));
+    float above = abs(exp(-a * F.fog.y) - exp(-b * F.fog.y)) / F.fog.y;
+    return F.fog.x * (below + above) * len / abs(dy);
+}
+vec3 apply_fog(vec3 color, vec3 world, vec2 uv, float z) {
+    if (F.fog.x <= 0.0) return color;
+    vec3 ray = world - F.camera.xyz;
+    float range = F.fog_color.w;
+    if (z > range) {
+        vec3 from = F.camera.xyz + ray * (range / z);
+        float len = length(world - from);
+        float T = exp(-fog_depth(from.y, world.y, len));
+        float c = dot(normalize(ray), F.sun_dir.xyz);
+        vec3 glow = F.fog_color.rgb * (F.sun_color.rgb * hg(c, F.fog.w) + sky_irradiance(vec3(0.0, 1.0, 0.0)) * 0.7);
+        color = color * T + glow * (1.0 - T);
+    }
+    vec4 fog = textureLod(t_fog, vec3(uv, sqrt(min(z / range, 1.0))), 0.0);
+    return color * fog.a + fog.rgb;
+}
+"#
+
+/// Distant geometry fades into the sky behind it.
+pub const GLSL_AERIAL: str = r#"
+vec3 aerial_perspective(vec3 color, vec3 world) {
+    if (F.ambient.w <= 0.0) return color;
+    vec3 ray = world - F.camera.xyz;
+    float dist = length(ray);
+    vec3 d = ray / dist;
+    d.y = max(d.y, 0.02);
+    float k = 1.0 - exp(-dist * F.ambient.w);
+    return mix(color, sky_radiance(normalize(d)) * pc[0].rgb * F.ambient.rgb, k);
+}
+"#
+
+/// Volumetric scattering into a 3D grid, slices spaced quadratically, reprojected over time.
+pub const FOG_INJECT_CS: str = r#"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0, rgba16f) writeonly uniform image3D dst;
+layout(binding = 27) uniform sampler3D t_before;
+float hg(float c, float g) { return (1.0 - g * g) / (4.0 * PI * pow(max(1e-4, 1.0 + g * g - 2.0 * g * c), 1.5)); }
+void main() {
+    ivec3 id = ivec3(gl_GlobalInvocationID);
+    ivec3 dim = imageSize(dst);
+    vec2 xi = noise2(vec2(id.xy) + float(id.z) * vec2(7.3, 3.1), F.clip.z);
+    float jitter = ign(vec2(id.xy) + float(id.z) * 11.7, F.clip.z);
+    vec3 uvw = (vec3(id) + vec3(xi, jitter)) / vec3(dim);
+    float z = uvw.z * uvw.z * F.fog_color.w;
+    vec3 view_pos = view_from_linear(uvw.xy, max(z, 0.01));
+    vec3 world = (F.inv_view * vec4(view_pos, 1.0)).xyz;
+    vec3 ray = normalize(world - F.camera.xyz);
+    float density = F.fog.x * exp(-max(world.y - F.fog.z, 0.0) * F.fog.y);
+    vec3 S = F.sun_color.rgb * sun_shadow_fast(world) * hg(dot(ray, F.sun_dir.xyz), F.fog.w);
+    S += sky_irradiance(vec3(0.0, 1.0, 0.0)) * 0.7;
+    uint base = cluster_at(uvw.xy, z);
+    uint n = min(clusters[base], CLUSTER_MAX);
+    for (uint k = 0u; k < n; k++) {
+        Light l = lights[clusters[base + 1u + k]];
+        vec3 d = l.position.xyz - world;
+        float d2 = max(dot(d, d), 0.04);
+        if (d2 > l.position.w * l.position.w) continue;
+        float dist = sqrt(d2);
+        vec3 to = d / dist;
+        S += l.color.rgb * light_falloff(l, to, d2) * hg(dot(ray, to), F.fog.w * 0.6) * local_shadow(l, world, vec3(0.0), to, dist, 0.0, 1);
+    }
+    vec4 now = vec4(S * F.fog_color.rgb * density, density);
+    // Reproject the froxel center, not the jittered sample.
+    vec3 c = (vec3(id) + 0.5) / vec3(dim);
+    float zc = c.z * c.z * F.fog_color.w;
+    vec4 p = F.prev_view_proj * vec4((F.inv_view * vec4(view_from_linear(c.xy, zc), 1.0)).xyz, 1.0);
+    vec3 q = vec3(p.xy / p.w * 0.5 + 0.5, sqrt(max(p.w, 0.0) / F.fog_color.w));
+    float keep = pc[0].x;
+    if (any(lessThan(q, vec3(0.0))) || any(greaterThan(q, vec3(1.0)))) keep = 0.0;
+    vec4 was = textureLod(t_before, q, 0.0);
+    imageStore(dst, id, mix(now, was, keep));
+}
+"#
+
+pub const FOG_INTEGRATE_CS: str = r#"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0, rgba16f) writeonly uniform image3D dst;
+layout(binding = 26) uniform sampler3D src;
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    ivec3 dim = imageSize(dst);
+    vec2 uv = (vec2(at) + 0.5) / vec2(dim.xy);
+    float stretch = length(view_from_linear(uv, 1.0));
+    vec3 L = vec3(0.0);
+    float T = 1.0, before = 0.0;
+    for (int k = 0; k < dim.z; k++) {
+        float s = (float(k) + 1.0) / float(dim.z);
+        float z = s * s * F.fog_color.w;
+        float len = (z - before) * stretch;
+        before = z;
+        vec4 m = texelFetch(src, ivec3(at, k), 0);
+        float Ts = exp(-m.a * len);
+        L += T * m.rgb * (1.0 - Ts) / max(m.a, 1e-7);
+        T *= Ts;
+        imageStore(dst, ivec3(at, k), vec4(L, T));
+    }
+}
+"#
+
+/// Horizon-based visibility and one bounce of diffuse light in a single half-resolution pass
+/// (visibility bitmasks: Therrien, Levesque and Gilbert 2023).
+/// pc[0]: radius in world units, thickness, 1 if the history is valid
+pub const INDIRECT_CS: str = r#"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0, rgba16f) writeonly uniform image2D dst;
+layout(binding = 25) uniform sampler2D t_history;
+uint sectors(float lo, float hi, uint mask) {
+    uint a = min(uint(lo * 32.0), 31u);
+    uint n = uint(ceil(saturate(hi - lo) * 32.0));
+    uint bits = n >= 32u ? 0xFFFFFFFFu : ((1u << n) - 1u);
+    return mask | (bits << a);
+}
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 full = min(at * 2 + 1, ivec2(F.screen.xy) - 1);
+    float d = texelFetch(t_depth, full, 0).r;
+    if (d == 0.0) { imageStore(dst, at, vec4(0.0, 0.0, 0.0, 1.0)); return; }
+    vec2 uv = (vec2(full) + 0.5) * F.screen.zw;
+    float z = linear_depth(d);
+    vec3 P = view_from_linear(uv, z);
+    vec3 N = normalize(mat3(F.view) * oct_decode(texelFetch(t_normal, full, 0).rg));
+    P += N * z * 0.001;
+    vec3 V = normalize(-P);
+    vec2 xi = noise2(vec2(at), F.clip.z);
+    float radius_px = clamp(pc[0].x * F.proj[1][1] * 0.5 * F.screen.y / z, 8.0, 0.4 * F.screen.y);
+    const int SLICES = 2;
+    const int STEPS = 6;
+    float open = 0.0;
+    vec3 light = vec3(0.0);
+    for (int s = 0; s < SLICES; s++) {
+        float phi = (float(s) + xi.x) * PI / float(SLICES);
+        vec2 w = vec2(cos(phi), sin(phi));
+        vec3 dir = vec3(w, 0.0);
+        vec3 ortho = dir - dot(dir, V) * V;
+        vec3 axis = normalize(cross(dir, V));
+        vec3 pn = N - axis * dot(N, axis);
+        float len = max(length(pn), 1e-4);
+        float n = sign(dot(ortho, pn)) * acos(clamp(dot(pn, V) / len, 0.0, 1.0));
+        uint mask = 0u;
+        for (int side = 0; side < 2; side++) {
+            float sgn = side == 0 ? 1.0 : -1.0;
+            for (int i = 0; i < STEPS; i++) {
+                float t = (float(i) + xi.y) / float(STEPS);
+                vec2 q = uv + sgn * w * (t * t * radius_px + 1.5) * F.screen.zw;
+                if (any(lessThan(q, vec2(0.0))) || any(greaterThan(q, vec2(1.0)))) break;
+                float dq = textureLod(t_depth, q, 0.0).r;
+                if (dq == 0.0) continue;
+                vec3 S = view_from_linear(q, linear_depth(dq));
+                vec3 delta = S - P;
+                float dist = length(delta);
+                vec3 l = delta / max(dist, 1e-5);
+                vec3 back = normalize(delta - V * pc[0].y);
+                vec2 fb = acos(clamp(vec2(dot(l, V), dot(back, V)), -1.0, 1.0));
+                fb = clamp((sgn * fb + n + PI * 0.5) / PI, 0.0, 1.0);
+                vec2 lh = sgn > 0.0 ? fb : fb.yx;
+                uint bits = sectors(min(lh.x, lh.y), max(lh.x, lh.y), 0u);
+                uint fresh = bits & ~mask;
+                mask |= bits;
+                if (fresh != 0u && pc[0].z > 0.5) {
+                    vec3 nq = normalize(mat3(F.view) * oct_decode(textureLod(t_normal, q, 0.0).rg));
+                    float facing = saturate(dot(N, l)) * smoothstep(-0.1, 0.3, dot(nq, -l));
+                    if (facing > 0.0) {
+                        vec2 vel = textureLod(t_velocity, q, 0.0).rg;
+                        vec3 c = textureLod(t_history, q - F.jitter.xy - vel, 0.0).rgb;
+                        light += c * facing * float(bitCount(fresh)) / 32.0 * (len);
+                    }
+                }
+            }
+        }
+        open += 1.0 - float(bitCount(mask)) / 32.0;
+    }
+    // A cosine over uniform sectors integrates to 2/pi; scale back to the Lambert result.
+    light *= 0.5 * PI / float(SLICES);
+    imageStore(dst, at, vec4(min(light, vec3(6e4)), open / float(SLICES)));
+}
+"#
+
+/// Edge-aware blur of the half-resolution indirect buffer.
+pub const INDIRECT_BLUR_CS: str = r#"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0, rgba16f) writeonly uniform image2D dst;
+layout(binding = 26) uniform sampler2D src;
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dim = textureSize(src, 0);
+    ivec2 last = ivec2(F.screen.xy) - 1;
+    float z = linear_depth(texelFetch(t_depth, min(at * 2 + 1, last), 0).r);
+    vec3 n = oct_decode(texelFetch(t_normal, min(at * 2 + 1, last), 0).rg);
+    vec4 sum = vec4(0.0);
+    float total = 0.0;
+    int stride = int(pc[0].x);
+    for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) {
+        ivec2 q = clamp(at + ivec2(x, y) * stride, ivec2(0), dim - 1);
+        ivec2 f = min(q * 2 + 1, last);
+        float zq = linear_depth(texelFetch(t_depth, f, 0).r);
+        vec3 nq = oct_decode(texelFetch(t_normal, f, 0).rg);
+        float w = exp(-abs(zq - z) / z * 30.0) * pow(saturate(dot(n, nq)), 16.0) * exp(-0.2 * float(x * x + y * y)) + 1e-6;
+        vec4 c = texelFetch(src, q, 0);
+        // Tame fireflies before averaging.
+        float k = w / (1.0 + luminance(c.rgb) * pc[0].y);
+        sum += vec4(c.rgb * k, c.a * w);
+        total += w;
+    }
+    vec3 rgb = sum.rgb / total;
+    imageStore(dst, at, vec4(rgb / max(1.0 - luminance(rgb) * pc[0].y, 0.05), sum.a / total));
+}
+"#
+
+/// Stochastic screen-space reflections. rgb is last frame's color at the hit, alpha confidence.
+/// pc[0]: roughness cutoff, thickness scale, 1 if the history is valid
+pub const REFLECT_CS: str = r#"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0, rgba16f) writeonly uniform image2D dst;
+layout(binding = 25) uniform sampler2D t_history;
+layout(std430, binding = 10) readonly buffer Exposure { float exposure; float average; };
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(at, ivec2(F.screen.xy)))) return;
+    float d = texelFetch(t_depth, at, 0).r;
+    vec4 mat = texelFetch(t_material, at, 0);
+    float rough = round(mat.a * 4.0) == MODEL_CLEARCOAT ? 0.05 : mat.r;
+    if (d == 0.0 || rough > pc[0].x || pc[0].z < 0.5) { imageStore(dst, at, vec4(0.0)); return; }
+    vec2 uv = (vec2(at) + 0.5) * F.screen.zw;
+    float z = linear_depth(d);
+    vec3 P = view_from_linear(uv, z);
+    vec3 N = normalize(mat3(F.view) * oct_decode(texelFetch(t_normal, at, 0).rg));
+    vec3 V = normalize(-P);
+    // Sample the GGX lobe of visible normals, pulled in a little to keep noise down.
+    float a = rough * rough * 0.7;
+    vec2 xi = noise2(vec2(at), F.clip.z);
+    mat3 B = basis_from(N);
+    vec3 ve = V * B;
+    vec3 vh = normalize(vec3(a * ve.xy, ve.z));
+    float phi = 6.2831853 * xi.x;
+    float zc = fma(1.0 - xi.y, 1.0 + vh.z, -vh.z);
+    vec3 h = vec3(sqrt(saturate(1.0 - zc * zc)) * vec2(cos(phi), sin(phi)), zc) + vh;
+    vec3 H = B * normalize(vec3(a * h.xy, max(h.z, 1e-4)));
+    vec3 R = reflect(-V, H);
+    if (dot(R, N) < 0.0) R = reflect(R, N);
+    float far = min(200.0, z * 4.0 + 10.0);
+    if (R.z > 0.0) far = min(far, (z - F.clip.x) / R.z * 0.95);
+    P += N * z * 0.002;
+    vec4 c0 = F.proj * vec4(P, 1.0), c1 = F.proj * vec4(P + R * far, 1.0);
+    // Clip the segment to the screen so every step counts.
+    vec3 s0 = vec3(c0.xy / c0.w * 0.5 + 0.5, 1.0 / c0.w), s1 = vec3(c1.xy / c1.w * 0.5 + 0.5, 1.0 / c1.w);
+    vec2 delta = s1.xy - s0.xy;
+    float clip_t = 1.0;
+    for (int i = 0; i < 2; i++) {
+        if (s1[i] > 1.0) clip_t = min(clip_t, (1.0 - s0[i]) / delta[i]);
+        if (s1[i] < 0.0) clip_t = min(clip_t, -s0[i] / delta[i]);
+    }
+    s1 = mix(s0, s1, clip_t);
+    float pixels = length((s1.xy - s0.xy) * F.screen.xy);
+    int steps = int(clamp(pixels * 0.5, 4.0, 48.0));
+    float jitter = ign(vec2(at), F.clip.z + 11.0);
+    float t = 0.0, last = 0.0;
+    bool hit = false;
+    for (int i = 0; i < steps; i++) {
+        // Quadratic spacing resolves contact reflections first.
+        float k = (float(i) + jitter + 0.2) / float(steps);
+        last = t;
+        t = k * mix(k, 1.0, 0.35);
+        vec3 p = mix(s0, s1, t);
+        float ray = 1.0 / p.z;
+        float scene = linear_depth(textureLod(t_depth, p.xy, 0.0).r);
+        float gap = ray - scene;
+        float allow = pc[0].y * scene + abs(ray - 1.0 / mix(s0, s1, last).z);
+        if (gap > 0.0 && gap < allow) { hit = true; break; }
+    }
+    if (!hit) { imageStore(dst, at, vec4(0.0)); return; }
+    float lo = last, hi = t;
+    for (int i = 0; i < 5; i++) {
+        float m = 0.5 * (lo + hi);
+        vec3 p = mix(s0, s1, m);
+        if (1.0 / p.z > linear_depth(textureLod(t_depth, p.xy, 0.0).r)) hi = m; else lo = m;
+    }
+    vec2 q = mix(s0, s1, hi).xy;
+    vec3 hit_n = normalize(mat3(F.view) * oct_decode(textureLod(t_normal, q, 0.0).rg));
+    vec2 before = q - F.jitter.xy - textureLod(t_velocity, q, 0.0).rg;
+    vec2 edge = smoothstep(vec2(0.0), vec2(0.08), before) * smoothstep(vec2(0.0), vec2(0.08), 1.0 - before);
+    float conf = edge.x * edge.y * (1.0 - smoothstep(pc[0].x * 0.6, pc[0].x, rough));
+    conf *= (1.0 - smoothstep(-0.1, 0.1, dot(hit_n, R))) * (1.0 - smoothstep(0.7, 1.0, R.z));
+    vec3 c = textureLod(t_history, before, 0.0).rgb;
+    // A blurry lobe that finds a tiny bright source would sparkle for seconds: cap what it may see.
+    float cap = mix(60.0, 2.0, saturate(rough * 5.0)) / max(exposure, 1e-6);
+    c *= min(1.0, cap / max(luminance(c), 1e-6));
+    imageStore(dst, at, vec4(c, conf));
+}
+"#
+
+/// Velocity including the sky, which has no geometry to write it.
+pub const GLSL_REPROJECT: str = r#"
+vec2 velocity_at(ivec2 p) {
+    float d = texelFetch(t_depth, p, 0).r;
+    if (d > 0.0) return texelFetch(t_velocity, p, 0).rg;
+    vec2 uv = (vec2(p) + 0.5) * F.screen.zw;
+    vec4 b = F.prev_view_proj * vec4(view_ray(uv), 0.0);
+    return uv - F.jitter.xy - (b.xy / b.w * 0.5 + 0.5);
+}
+"#
+
+/// Temporal accumulation for the noisy screen-space buffers.
+/// pc[0]: history weight, neighbourhood spread, full-res pixels per texel, spatial mix by roughness
+pub const TEMPORAL_CS: str = r#"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0, rgba16f) writeonly uniform image2D dst;
+layout(binding = 26) uniform sampler2D src;
+layout(binding = 27) uniform sampler2D was;
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dim = textureSize(src, 0);
+    if (any(greaterThanEqual(at, dim))) return;
+    vec4 c = texelFetch(src, at, 0);
+    vec4 m1 = vec4(0.0), m2 = vec4(0.0);
+    for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+        vec4 s = texelFetch(src, clamp(at + ivec2(x, y), ivec2(0), dim - 1), 0);
+        m1 += s; m2 += s * s;
+    }
+    m1 /= 9.0;
+    vec4 dev = sqrt(max(m2 / 9.0 - m1 * m1, vec4(0.0)));
+    ivec2 full = min(at * int(pc[0].z) + int(pc[0].z) / 2, ivec2(F.screen.xy) - 1);
+    if (pc[0].w > 0.0) c = mix(c, m1, saturate(texelFetch(t_material, full, 0).r * pc[0].w));
+    vec2 uv = (vec2(at) + 0.5) / vec2(dim);
+    vec2 before = uv - velocity_at(full);
+    float keep = pc[0].x;
+    if (any(lessThan(before, vec2(0.0))) || any(greaterThan(before, vec2(1.0)))) keep = 0.0;
+    vec4 h = textureLod(was, before, 0.0);
+    h = clamp(h, m1 - dev * pc[0].y, m1 + dev * pc[0].y);
+    imageStore(dst, at, max(mix(c, h, keep), vec4(0.0)));
+}
+"#

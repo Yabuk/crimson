@@ -1,0 +1,332 @@
+namespace crimson
+
+/// Where the picture is taken from.
+@derive(Copy)
+pub struct Camera {
+    pub position: Vec3
+    /// World to view.
+    pub view: Mat4
+    /// Vertical field of view in radians.
+    pub fov_y: f32 = 0.9
+    pub near: f32 = 0.05
+}
+
+pub fn Camera.look_at(eye: Vec3, target: Vec3, fov_y: f32) -> Camera {
+    Camera { position: eye, view: Mat4.look_at(eye, target, UP), fov_y }
+}
+
+/// First-person camera from yaw (0 looks down -Z, positive turns left) and pitch, in radians.
+pub fn Camera.from_angles(eye: Vec3, yaw: f32, pitch: f32, fov_y: f32) -> Camera {
+    let (sy, cy) = yaw.sin_cos()
+    let (sp, cp) = pitch.sin_cos()
+    Camera.look_at(eye, eye.add(vec3(-sy * cp, sp, -cy * cp)), fov_y)
+}
+
+@derive(Copy, Eq)
+pub enum ToneMapper {
+    /// Filmic with a graceful path to white; the default for games.
+    Agx
+    /// Punchier and more saturated.
+    Aces
+    /// Keeps base colors faithful: product shots and stylized art.
+    Neutral
+    Linear
+}
+
+/// Post-processing and quality switches. Safe to change every frame.
+@derive(Copy)
+pub struct Settings {
+    /// Stops added on top of the automatic exposure.
+    pub exposure: f32 = 0.0
+    /// A fixed exposure multiplier; 0 meters the scene instead.
+    pub manual_exposure: f32 = 0.0
+    pub min_ev: f32 = -7.0
+    pub max_ev: f32 = 8.0
+    pub adaptation_speed: f32 = 1.5
+    pub tone_mapper: ToneMapper = ToneMapper.Agx
+    pub bloom: f32 = 0.05
+    pub saturation: f32 = 1.12
+    pub contrast: f32 = 0.18
+    pub vignette: f32 = 0.35
+    pub sharpness: f32 = 0.5
+    pub grain: f32 = 0.0
+    pub antialiasing: bool = true
+    pub ambient_occlusion: f32 = 1.0
+    /// Strength of one-bounce indirect diffuse light.
+    pub bounce: f32 = 1.0
+    /// How far occluders and bounce light reach, in world units.
+    pub occlusion_radius: f32 = 1.6
+    pub reflections: bool = true
+    /// Surfaces rougher than this rely on the sky alone for reflections.
+    pub reflection_roughness: f32 = 0.55
+    pub contact_shadows: bool = true
+    pub shadow_distance: f32 = 120.0
+    /// Screen-space error, in pixels, allowed when picking levels of detail.
+    pub lod_error: f32 = 1.0
+    pub occlusion_culling: bool = true
+}
+
+/// Sun, sky and air.
+@derive(Copy)
+pub struct Environment {
+    /// Direction towards the sun (or moon). Need not be normalized.
+    pub sun: Vec3 = Vec3 { x: 0.4, y: 0.7, z: 0.3 }
+    /// Sunlight above the atmosphere. Everything else is relative to it.
+    pub sun_illuminance: f32 = 20.0
+    pub sun_tint: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    /// Apparent radius of the sun in degrees; larger gives softer shadows.
+    pub sun_radius: f32 = 0.27
+    pub sun_shadows: bool = true
+    pub sky_tint: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    /// Night glow and stars.
+    pub night: f32 = 0.0015
+    pub ground: Vec3 = Vec3 { x: 0.25, y: 0.23, z: 0.2 }
+    /// Extinction per world unit at `fog_base`; 0 disables fog.
+    pub fog_density: f32 = 0.0
+    pub fog_falloff: f32 = 0.15
+    pub fog_base: f32 = 0.0
+    pub fog_color: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    /// Forward scattering: 0 is even, towards 1 gives strong light shafts.
+    pub fog_anisotropy: f32 = 0.55
+    /// Reach of the volumetric grid; an analytic term continues beyond it.
+    pub fog_range: f32 = 80.0
+    /// Fade of distant geometry into the sky, per world unit.
+    pub haze: f32 = 0.0002
+}
+
+// Atmosphere constants shared with GLSL_ATMOSPHERE, in kilometres.
+const GROUND_KM: f64 = 6360.0
+const TOP_KM: f64 = 6460.0
+
+/// Fraction of sunlight that reaches the ground, integrated on the CPU for the direct light.
+pub fn sun_transmittance(sun: Vec3) -> Vec3 {
+    let mu = sun.y.to_f64()
+    let r0 = GROUND_KM + 0.1
+    // Below the horizon the planet is in the way.
+    let horizon = -(1.0 - (GROUND_KM / r0) * (GROUND_KM / r0)).sqrt()
+    if mu <= horizon { return ZERO3 }
+    let len = -r0 * mu + (r0 * r0 * (mu * mu - 1.0) + TOP_KM * TOP_KM).sqrt()
+    let depth: [f64; 3] = [0.0; 3]
+    let rayleigh: [f64; 3] = [5.802e-3, 13.558e-3, 33.1e-3]
+    let ozone: [f64; 3] = [0.650e-3, 1.881e-3, 0.085e-3]
+    let steps: u64 = 64
+    let before: f64 = 0.0
+    for i in 0..steps {
+        // Denser steps near the ground, where the air is.
+        let k = (i + 1).to_f64() / steps.to_f64()
+        let t = len * k * k
+        let mid = 0.5 * (t + before)
+        let dt = t - before
+        before = t
+        let h = (r0 * r0 + mid * mid + 2.0 * r0 * mid * mu).sqrt() - GROUND_KM
+        let dr = (-h / 8.0).exp()
+        let dm = (-h / 1.2).exp()
+        let dz = (1.0 - (h - 25.0).abs() / 15.0).max(0.0)
+        for c in 0..3 { depth[c] += (rayleigh[c] * dr + 4.44e-3 * dm + ozone[c] * dz) * dt }
+    }
+    let fade = ((mu - horizon) / 0.01).min(1.0)
+    vec3(((-depth[0]).exp() * fade).to_f32(), ((-depth[1]).exp() * fade).to_f32(), ((-depth[2]).exp() * fade).to_f32())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shadow views
+
+@derive(Copy)
+priv struct Cascade {
+    view_proj: Mat4
+    far: f32
+    texel: f32
+    range: f32
+    half: f32
+}
+
+const CASCADE_REACH: f32 = 150.0
+
+/// Four stable cascades. Each is a sphere around its frustum slice, so its size never changes with
+/// rotation, and it moves in whole texels, so edges do not crawl.
+priv fn fit_cascades(cam: Camera, aspect: f32, sun: Vec3, distance: f32, resolution: u32) -> Vec<Cascade> {
+    let out: Vec<Cascade> = []
+    let tan_y = (cam.fov_y * 0.5).tan()
+    let k = tan_y * tan_y * (1.0 + aspect * aspect)
+    let forward = vec3(-cam.view.m[2], -cam.view.m[6], -cam.view.m[10])
+    let near: f32 = cam.near
+    let slice_near = near
+    let light = Mat4.look_at(ZERO3, sun.neg(), if sun.y.abs() > 0.99 { vec3(0.0, 0.0, 1.0) } else { UP })
+    let light_inv = light.inverse()
+    for i in 0..4 {
+        let f = (i + 1).to_f32() / 4.0
+        let base = near.max(0.5)
+        let log = base * (distance / base).pow(f)
+        let far = log * 0.8 + (near + (distance - near) * f) * 0.2
+        // Smallest sphere centered on the view axis through the slice's eight corners.
+        let mid = ((slice_near + far) * 0.5 * (1.0 + k)).min(far)
+        let dn = mid - slice_near
+        let df = far - mid
+        let radius0 = (df * df + far * far * k).max(dn * dn + slice_near * slice_near * k).sqrt()
+        let radius = (radius0 * 16.0).ceil() / 16.0
+        let texel = 2.0 * radius / resolution.to_f32()
+        let center = light.point(cam.position.add(forward.scale(mid)))
+        let snapped = vec3((center.x / texel).floor() * texel, (center.y / texel).floor() * texel, center.z)
+        let world = light_inv.point(snapped)
+        let range = radius * 2.0 + CASCADE_REACH
+        let eye = world.add(sun.scale(radius + CASCADE_REACH))
+        let view = Mat4.translation(light.point(eye).neg()).mul(light)
+        out.push(Cascade { view_proj: Mat4.ortho(radius, radius, 0.0, range).mul(view), far, texel, range, half: radius })
+        slice_near = far
+    }
+    out
+}
+
+/// View-projection of one shadow face: a spot light has one, a point light six (+X -X +Y -Y +Z -Z).
+priv fn local_shadow_view(position: Vec3, direction: Vec3, cos_outer: f32, range: f32, face: u64) -> Mat4 {
+    let near = (range * 0.005).max(0.02)
+    if cos_outer > -1.5 {
+        let fov = (cos_outer.max(-0.99).min(0.9999).acos() * 2.0 * 1.05).min(3.0)
+        return Mat4.perspective_far(fov, 1.0, near, range).mul(Mat4.look_at(position, position.add(direction), UP))
+    }
+    let axes: [Vec3; 6] = [
+        vec3(1.0, 0.0, 0.0), vec3(-1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0),
+        vec3(0.0, -1.0, 0.0), vec3(0.0, 0.0, 1.0), vec3(0.0, 0.0, -1.0),
+    ]
+    Mat4.perspective_far(std.f32.HALF_PI, 1.0, near, range).mul(Mat4.look_at(position, position.add(axes[face]), UP))
+}
+
+// ---------------------------------------------------------------------------------------------
+// The per-frame uniform block
+
+priv struct FrameWriter { data: Vec<f32> }
+
+priv fn FrameWriter.mat(mut w: FrameWriter, m: Mat4) {
+    for i in 0..16 { w.data.push(m.m[i]) }
+}
+
+priv fn FrameWriter.vec4(mut w: FrameWriter, x: f32, y: f32, z: f32, v: f32) {
+    w.data.push(x)
+    w.data.push(y)
+    w.data.push(z)
+    w.data.push(v)
+}
+
+priv fn FrameWriter.vec3(mut w: FrameWriter, a: Vec3, v: f32) { w.vec4(a.x, a.y, a.z, v) }
+
+const CLUSTER_NEAR: f32 = 0.6
+
+/// Everything `Frame` in GLSL_COMMON holds, in declaration order.
+struct FrameData {
+    view: Mat4
+    proj: Mat4
+    proj_steady: Mat4
+    before: Mat4
+    cascades: Vec<Cascade>
+    camera: Camera
+    jitter: Vec2
+    jitter_before: Vec2
+    render_size: Vec2
+    output_size: Vec2
+    time: f32
+    dt: f32
+    index: u64
+    light_count: u32
+    local_resolution: u32
+    cluster_far: f32
+}
+
+fn FrameData.pack(f: FrameData, s: Settings, e: Environment, sun: Vec3, sun_light: Vec3) -> Vec<f32> {
+    let w = FrameWriter { data: Vec.with_capacity(320) }
+    let vp = f.proj.mul(f.view)
+    w.mat(f.view)
+    w.mat(f.proj)
+    w.mat(vp)
+    w.mat(vp.inverse())
+    w.mat(f.view.inverse())
+    w.mat(f.before)
+    w.mat(f.proj_steady.mul(f.view))
+    for c in f.cascades { w.mat(c.view_proj) }
+    w.vec3(f.camera.position, f.time)
+    w.vec4(f.jitter.x, f.jitter.y, f.jitter_before.x, f.jitter_before.y)
+    w.vec4(f.render_size.x, f.render_size.y, 1.0 / f.render_size.x, 1.0 / f.render_size.y)
+    w.vec4(f.output_size.x, f.output_size.y, 1.0 / f.output_size.x, 1.0 / f.output_size.y)
+    w.vec4(f.camera.near, f.cluster_far, (f.index % 65536).to_f32(), f.dt)
+    w.vec3(sun, radians(e.sun_radius).tan())
+    let shadowed = e.sun_shadows && sun_light.length() > 0.0
+    w.vec3(sun_light, if shadowed { 1.0 } else { 0.0 })
+    let c = f.cascades.view_of()
+    w.vec4(c[0].far, c[1].far, c[2].far, c[3].far)
+    w.vec4(c[0].texel, c[1].texel, c[2].texel, c[3].texel)
+    w.vec4(c[0].range, c[1].range, c[2].range, c[3].range)
+    let scale = 24.0 / (f.cluster_far / CLUSTER_NEAR).log2()
+    w.vec4(scale, -CLUSTER_NEAR.log2() * scale, f.light_count.to_f32(), 1.0 / f.local_resolution.to_f32())
+    w.vec4(e.fog_density, e.fog_falloff.max(1.0e-4), e.fog_base, e.fog_anisotropy)
+    w.vec3(e.fog_color, e.fog_range)
+    w.vec4(s.exposure, s.bloom, s.saturation, s.contrast)
+    let mapper: f32 = match s.tone_mapper { .Agx => 0.0, .Aces => 1.0, .Neutral => 2.0, .Linear => 3.0 }
+    w.vec4(s.vignette, s.sharpness, s.grain, mapper)
+    w.vec3(e.sky_tint, e.haze)
+    w.vec4(s.ambient_occlusion, s.bounce, if s.reflections { 1.0 } else { 0.0 }, if s.contact_shadows { 1.0 } else { 0.0 })
+    w.vec3(e.ground, e.night)
+    w.vec4(s.min_ev, s.max_ev, s.adaptation_speed, s.manual_exposure)
+    w.data
+}
+
+test "sunlight reddens at the horizon and vanishes below it" {
+    let noon = sun_transmittance(vec3(0.0, 1.0, 0.0))
+    let dusk = sun_transmittance(vec3(1.0, 0.03, 0.0).normalize())
+    assert noon.x > 0.9 && noon.z > 0.7
+    assert dusk.x > 5.0 * dusk.z
+    assert dusk.x < noon.x
+    assert sun_transmittance(vec3(1.0, -0.2, 0.0).normalize()) == ZERO3
+}
+
+test "cascades cover their slice and stay put under sub-texel motion" {
+    let sun = vec3(0.3, 0.8, 0.2).normalize()
+    let cam = Camera.look_at(vec3(1.0, 2.0, 3.0), vec3(0.0, 1.0, -8.0), 1.0)
+    let c = fit_cascades(cam, 1.6, sun, 100.0, 2048)
+    assert c.len() == 4 && c[3].far > 99.0
+    let forward = vec3(0.0, 1.0, -8.0).sub(cam.position).normalize()
+    for i in 0..4 {
+        let p = c[i].view_proj.project(cam.position.add(forward.scale(c[i].far)))
+        assert p.x.abs() <= 1.0 && p.y.abs() <= 1.0 && p.z > 0.0 && p.z < 1.0
+    }
+    // Origin offsets between two nearby cameras are whole texels.
+    let moved = Camera.look_at(vec3(1.013, 2.0, 3.021), vec3(0.013, 1.0, -7.979), 1.0)
+    let d = fit_cascades(moved, 1.6, sun, 100.0, 2048)
+    let a = c[1].view_proj.project(ZERO3)
+    let b = d[1].view_proj.project(ZERO3)
+    let texels = (a.x - b.x) * 1024.0
+    assert (texels - texels.round()).abs() < 0.02
+}
+
+test "point light faces see their own axis" {
+    let axes: [Vec3; 6] = [vec3(1.0, 0.0, 0.0), vec3(-1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), vec3(0.0, -1.0, 0.0), vec3(0.0, 0.0, 1.0), vec3(0.0, 0.0, -1.0)]
+    for i in 0..6 {
+        let vp = local_shadow_view(vec3(1.0, 2.0, 3.0), UP, -2.0, 10.0, i)
+        let p = vp.project(vec3(1.0, 2.0, 3.0).add(axes[i].scale(4.0)))
+        assert p.x.abs() < 1.0e-4 && p.y.abs() < 1.0e-4 && p.z > 0.0 && p.z < 1.0
+    }
+}
+
+test "the frame block matches its GLSL declaration" {
+    let cam = Camera.look_at(vec3(0.0, 1.0, 5.0), ZERO3, 1.0)
+    let p = Mat4.perspective(1.0, 1.5, 0.1)
+    let f = FrameData {
+        view: cam.view, proj: p, proj_steady: p, before: p, camera: cam, jitter: vec2(0.0, 0.0), jitter_before: vec2(0.0, 0.0),
+        cascades: fit_cascades(cam, 1.5, UP, 100.0, 1024), render_size: vec2(64.0, 64.0), output_size: vec2(64.0, 64.0),
+        time: 0.0, dt: 0.0, index: 0, light_count: 0, local_resolution: 512, cluster_far: 200.0,
+    }
+    let floats = f.pack(Settings {}, Environment {}, UP, ONE3)
+    // Count the members between "uniform Frame {" and "} F;".
+    let text: str = GLSL_COMMON
+    let from = text.find("uniform Frame {")?
+    let to = text.find("} F;")?
+    let expected: u64 = 0
+    for line in text[from..to].lines() {
+        if line.trim().starts_with("mat4 cascade_vp[4]") {
+            expected += 64
+        } else if line.trim().starts_with("mat4 ") {
+            expected += 16
+        } else if line.trim().starts_with("vec4 ") {
+            expected += 4
+        }
+    }
+    assert floats.len() == expected
+}

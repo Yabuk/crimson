@@ -1,0 +1,264 @@
+namespace crimson
+
+/// OpenGL 4.6 core, direct-state-access style. Bound straight to the GLVND `libGL.so.1`.
+pub extern service Gl {
+    fn get_string(name: u32) -> Option<std.ffi.CStr> = "glGetString";
+    fn get_integerv(name: u32, @ptr mut out: [i32]) = "glGetIntegerv";
+    fn get_error() -> u32 = "glGetError";
+    fn enable(cap: u32) = "glEnable";
+    fn disable(cap: u32) = "glDisable";
+    fn viewport(x: i32, y: i32, w: i32, h: i32) = "glViewport";
+    fn clip_control(origin: u32, depth: u32) = "glClipControl";
+    fn depth_func(f: u32) = "glDepthFunc";
+    fn depth_mask(on: u8) = "glDepthMask";
+    fn color_mask(r: u8, g: u8, b: u8, a: u8) = "glColorMask";
+    fn cull_face(mode: u32) = "glCullFace";
+    fn front_face(mode: u32) = "glFrontFace";
+    fn polygon_offset(factor: f32, units: f32) = "glPolygonOffset";
+    fn blend_func(src: u32, dst: u32) = "glBlendFunc";
+    fn blend_func_i(buf: u32, src: u32, dst: u32) = "glBlendFunci";
+    fn line_width(w: f32) = "glLineWidth";
+    fn finish() = "glFinish";
+    fn flush() = "glFlush";
+    fn get_debug_log(count: u32, size: i32, @ptr mut sources: [u32], @ptr mut types: [u32], @ptr mut ids: [u32], @ptr mut severities: [u32], @ptr mut lengths: [i32], @ptr mut log: [u8]) -> u32 = "glGetDebugMessageLog";
+    fn debug_control(source: u32, kind: u32, severity: u32, count: i32, @ptr ids: Option<[u32]>, enabled: u8) = "glDebugMessageControl";
+    fn object_label(kind: u32, name: u32, len: i32, @ptr label: [u8]) = "glObjectLabel";
+    fn push_group(source: u32, id: u32, len: i32, @ptr label: [u8]) = "glPushDebugGroup";
+    fn pop_group() = "glPopDebugGroup";
+    fn create_buffers(n: i32, @ptr mut out: [u32]) = "glCreateBuffers";
+    fn delete_buffers(n: i32, @ptr ids: [u32]) = "glDeleteBuffers";
+    fn buffer_storage(b: u32, size: i64, @ptr data: Option<[u8]>, flags: u32) = "glNamedBufferStorage";
+    fn buffer_sub_u8(b: u32, off: i64, size: i64, @ptr data: [u8]) = "glNamedBufferSubData";
+    fn buffer_sub_u32(b: u32, off: i64, size: i64, @ptr data: [u32]) = "glNamedBufferSubData";
+    fn buffer_sub_f32(b: u32, off: i64, size: i64, @ptr data: [f32]) = "glNamedBufferSubData";
+    fn buffer_get_u32(b: u32, off: i64, size: i64, @ptr mut data: [u32]) = "glGetNamedBufferSubData";
+    fn buffer_get_f32(b: u32, off: i64, size: i64, @ptr mut data: [f32]) = "glGetNamedBufferSubData";
+    fn buffer_copy(src: u32, dst: u32, src_off: i64, dst_off: i64, size: i64) = "glCopyNamedBufferSubData";
+    fn buffer_clear(b: u32, internal: u32, off: i64, size: i64, format: u32, kind: u32, @ptr data: Option<[u32]>) = "glClearNamedBufferSubData";
+    fn bind_buffer(target: u32, b: u32) = "glBindBuffer";
+    fn bind_buffer_base(target: u32, slot: u32, b: u32) = "glBindBufferBase";
+    fn create_textures(target: u32, n: i32, @ptr mut out: [u32]) = "glCreateTextures";
+    fn gen_textures(n: i32, @ptr mut out: [u32]) = "glGenTextures";
+    fn delete_textures(n: i32, @ptr ids: [u32]) = "glDeleteTextures";
+    fn texture_storage_2d(t: u32, levels: i32, internal: u32, w: i32, h: i32) = "glTextureStorage2D";
+    fn texture_storage_3d(t: u32, levels: i32, internal: u32, w: i32, h: i32, d: i32) = "glTextureStorage3D";
+    fn texture_view(t: u32, target: u32, orig: u32, internal: u32, min_level: u32, levels: u32, min_layer: u32, layers: u32) = "glTextureView";
+    fn texture_sub_2d(t: u32, level: i32, x: i32, y: i32, w: i32, h: i32, format: u32, kind: u32, @ptr data: [u8]) = "glTextureSubImage2D";
+    fn texture_sub_3d(t: u32, level: i32, x: i32, y: i32, z: i32, w: i32, h: i32, d: i32, format: u32, kind: u32, @ptr data: [u8]) = "glTextureSubImage3D";
+    fn texture_sub_2d_f32(t: u32, level: i32, x: i32, y: i32, w: i32, h: i32, format: u32, kind: u32, @ptr data: [f32]) = "glTextureSubImage2D";
+    fn texture_param_i(t: u32, name: u32, v: i32) = "glTextureParameteri";
+    fn generate_mipmap(t: u32) = "glGenerateTextureMipmap";
+    fn bind_texture_unit(unit: u32, t: u32) = "glBindTextureUnit";
+    fn bind_image(unit: u32, t: u32, level: i32, layered: u8, layer: i32, access: u32, format: u32) = "glBindImageTexture";
+    fn get_texture_u8(t: u32, level: i32, format: u32, kind: u32, size: i32, @ptr mut out: [u8]) = "glGetTextureImage";
+    fn get_texture_f32(t: u32, level: i32, format: u32, kind: u32, size: i32, @ptr mut out: [f32]) = "glGetTextureImage";
+    fn copy_image(src: u32, src_target: u32, src_level: i32, sx: i32, sy: i32, sz: i32, dst: u32, dst_target: u32, dst_level: i32, dx: i32, dy: i32, dz: i32, w: i32, h: i32, d: i32) = "glCopyImageSubData";
+    fn clear_tex_f32(t: u32, level: i32, format: u32, kind: u32, @ptr data: Option<[f32]>) = "glClearTexImage";
+    fn create_samplers(n: i32, @ptr mut out: [u32]) = "glCreateSamplers";
+    fn delete_samplers(n: i32, @ptr ids: [u32]) = "glDeleteSamplers";
+    fn sampler_param_i(s: u32, name: u32, v: i32) = "glSamplerParameteri";
+    fn sampler_param_f(s: u32, name: u32, v: f32) = "glSamplerParameterf";
+    fn sampler_param_fv(s: u32, name: u32, @ptr v: [f32]) = "glSamplerParameterfv";
+    fn bind_sampler(unit: u32, s: u32) = "glBindSampler";
+    fn create_framebuffers(n: i32, @ptr mut out: [u32]) = "glCreateFramebuffers";
+    fn delete_framebuffers(n: i32, @ptr ids: [u32]) = "glDeleteFramebuffers";
+    fn framebuffer_texture(f: u32, attachment: u32, t: u32, level: i32) = "glNamedFramebufferTexture";
+    fn framebuffer_layer(f: u32, attachment: u32, t: u32, level: i32, layer: i32) = "glNamedFramebufferTextureLayer";
+    fn framebuffer_draw_buffers(f: u32, n: i32, @ptr bufs: [u32]) = "glNamedFramebufferDrawBuffers";
+    fn framebuffer_status(f: u32, target: u32) -> u32 = "glCheckNamedFramebufferStatus";
+    fn clear_framebuffer_fv(f: u32, buffer: u32, index: i32, @ptr v: [f32]) = "glClearNamedFramebufferfv";
+    fn bind_framebuffer(target: u32, f: u32) = "glBindFramebuffer";
+    fn blit_framebuffer(src: u32, dst: u32, sx0: i32, sy0: i32, sx1: i32, sy1: i32, dx0: i32, dy0: i32, dx1: i32, dy1: i32, mask: u32, filter: u32) = "glBlitNamedFramebuffer";
+    fn create_vertex_arrays(n: i32, @ptr mut out: [u32]) = "glCreateVertexArrays";
+    fn delete_vertex_arrays(n: i32, @ptr ids: [u32]) = "glDeleteVertexArrays";
+    fn bind_vertex_array(v: u32) = "glBindVertexArray";
+    fn va_vertex_buffer(v: u32, binding: u32, b: u32, off: i64, stride: i32) = "glVertexArrayVertexBuffer";
+    fn va_element_buffer(v: u32, b: u32) = "glVertexArrayElementBuffer";
+    fn va_attrib(v: u32, index: u32) = "glEnableVertexArrayAttrib";
+    fn va_format(v: u32, index: u32, size: i32, kind: u32, normalized: u8, rel: u32) = "glVertexArrayAttribFormat";
+    fn va_format_i(v: u32, index: u32, size: i32, kind: u32, rel: u32) = "glVertexArrayAttribIFormat";
+    fn va_binding(v: u32, index: u32, binding: u32) = "glVertexArrayAttribBinding";
+    fn va_divisor(v: u32, binding: u32, divisor: u32) = "glVertexArrayBindingDivisor";
+    fn create_shader(kind: u32) -> u32 = "glCreateShader";
+    fn shader_source(s: u32, n: i32, @ptr parts: [u64], @ptr lengths: [i32]) = "glShaderSource";
+    fn compile_shader(s: u32) = "glCompileShader";
+    fn get_shader_iv(s: u32, name: u32, @ptr mut out: [i32]) = "glGetShaderiv";
+    fn get_shader_log(s: u32, size: i32, @ptr mut len: [i32], @ptr mut log: [u8]) = "glGetShaderInfoLog";
+    fn delete_shader(s: u32) = "glDeleteShader";
+    fn create_program() -> u32 = "glCreateProgram";
+    fn attach_shader(p: u32, s: u32) = "glAttachShader";
+    fn link_program(p: u32) = "glLinkProgram";
+    fn get_program_iv(p: u32, name: u32, @ptr mut out: [i32]) = "glGetProgramiv";
+    fn get_program_log(p: u32, size: i32, @ptr mut len: [i32], @ptr mut log: [u8]) = "glGetProgramInfoLog";
+    fn delete_program(p: u32) = "glDeleteProgram";
+    fn use_program(p: u32) = "glUseProgram";
+    fn program_uniform_4fv(p: u32, loc: i32, n: i32, @ptr v: [f32]) = "glProgramUniform4fv";
+    fn draw_arrays(mode: u32, first: i32, count: i32) = "glDrawArrays";
+    fn draw_arrays_instanced(mode: u32, first: i32, count: i32, instances: i32) = "glDrawArraysInstanced";
+    fn multi_draw_indirect(mode: u32, kind: u32, offset: u64, count: i32, stride: i32) = "glMultiDrawElementsIndirect";
+    fn dispatch(x: u32, y: u32, z: u32) = "glDispatchCompute";
+    fn barrier(bits: u32) = "glMemoryBarrier";
+    fn create_queries(target: u32, n: i32, @ptr mut out: [u32]) = "glCreateQueries";
+    fn begin_query(target: u32, q: u32) = "glBeginQuery";
+    fn end_query(target: u32) = "glEndQuery";
+    fn get_query_iv(q: u32, name: u32, @ptr mut out: [i32]) = "glGetQueryObjectiv";
+    fn get_query_u64(q: u32, name: u32, @ptr mut out: [u64]) = "glGetQueryObjectui64v";
+    fn fence_sync(cond: u32, flags: u32) -> u64 = "glFenceSync";
+    fn client_wait_sync(s: u64, flags: u32, timeout: u64) -> u32 = "glClientWaitSync";
+    fn delete_sync(s: u64) = "glDeleteSync";
+}
+
+/// EGL 1.5: context creation for windows and for surfaceless (headless) rendering.
+pub extern service Egl {
+    fn get_platform_display(platform: u32, native: u64, @ptr attribs: Option<[i64]>) -> u64 = "eglGetPlatformDisplay";
+    fn initialize(d: u64, @ptr mut major: [i32], @ptr mut minor: [i32]) -> u32 = "eglInitialize";
+    fn terminate(d: u64) -> u32 = "eglTerminate";
+    fn bind_api(api: u32) -> u32 = "eglBindAPI";
+    fn choose_config(d: u64, @ptr attribs: [i32], @ptr mut configs: [u64], n: i32, @ptr mut count: [i32]) -> u32 = "eglChooseConfig";
+    fn create_context(d: u64, cfg: u64, share: u64, @ptr attribs: [i32]) -> u64 = "eglCreateContext";
+    fn destroy_context(d: u64, ctx: u64) -> u32 = "eglDestroyContext";
+    fn create_window_surface(d: u64, cfg: u64, win: u64, @ptr attribs: Option<[i32]>) -> u64 = "eglCreateWindowSurface";
+    fn destroy_surface(d: u64, s: u64) -> u32 = "eglDestroySurface";
+    fn make_current(d: u64, draw: u64, read: u64, ctx: u64) -> u32 = "eglMakeCurrent";
+    fn swap_buffers(d: u64, s: u64) -> u32 = "eglSwapBuffers";
+    fn swap_interval(d: u64, n: i32) -> u32 = "eglSwapInterval";
+    fn get_error() -> i32 = "eglGetError";
+}
+
+pub const GL_VENDOR: u32 = 0x1F00
+pub const GL_RENDERER: u32 = 0x1F01
+pub const GL_VERSION: u32 = 0x1F02
+pub const GL_NO_ERROR: u32 = 0
+
+pub const GL_DEBUG_OUTPUT: u32 = 0x92E0
+pub const GL_DEBUG_OUTPUT_SYNCHRONOUS: u32 = 0x8242
+pub const GL_DEBUG_SEVERITY_NOTIFICATION: u32 = 0x826B
+pub const GL_DEBUG_SEVERITY_LOW: u32 = 0x9148
+pub const GL_DONT_CARE: u32 = 0x1100
+pub const GL_DEBUG_SOURCE_APPLICATION: u32 = 0x824A
+
+pub const GL_DEPTH_TEST: u32 = 0x0B71
+pub const GL_CULL_FACE: u32 = 0x0B44
+pub const GL_BLEND: u32 = 0x0BE2
+pub const GL_SCISSOR_TEST: u32 = 0x0C11
+pub const GL_TEXTURE_CUBE_MAP_SEAMLESS: u32 = 0x884F
+pub const GL_DEPTH_CLAMP: u32 = 0x864F
+pub const GL_POLYGON_OFFSET_FILL: u32 = 0x8037
+
+pub const GL_LOWER_LEFT: u32 = 0x8CA1
+pub const GL_ZERO_TO_ONE: u32 = 0x935F
+pub const GL_BACK: u32 = 0x0405
+pub const GL_FRONT: u32 = 0x0404
+pub const GL_CCW: u32 = 0x0901
+
+pub const GL_ALWAYS: u32 = 0x0207
+pub const GL_GREATER: u32 = 0x0204
+pub const GL_GEQUAL: u32 = 0x0206
+pub const GL_EQUAL: u32 = 0x0202
+
+pub const GL_ZERO: u32 = 0
+pub const GL_ONE: u32 = 1
+pub const GL_SRC_ALPHA: u32 = 0x0302
+pub const GL_ONE_MINUS_SRC_ALPHA: u32 = 0x0303
+pub const GL_ONE_MINUS_SRC_COLOR: u32 = 0x0301
+
+pub const GL_POINTS: u32 = 0
+pub const GL_LINES: u32 = 1
+pub const GL_TRIANGLES: u32 = 4
+pub const GL_TRIANGLE_STRIP: u32 = 5
+
+pub const GL_UNSIGNED_BYTE: u32 = 0x1401
+pub const GL_UNSIGNED_INT: u32 = 0x1405
+pub const GL_FLOAT: u32 = 0x1406
+pub const GL_HALF_FLOAT: u32 = 0x140B
+pub const GL_INT_2_10_10_10_REV: u32 = 0x8D9F
+
+pub const GL_RED: u32 = 0x1903
+pub const GL_RG: u32 = 0x8227
+pub const GL_RGB: u32 = 0x1907
+pub const GL_RGBA: u32 = 0x1908
+pub const GL_RED_INTEGER: u32 = 0x8D94
+pub const GL_DEPTH_COMPONENT: u32 = 0x1902
+
+pub const GL_R8: u32 = 0x8229
+pub const GL_R16F: u32 = 0x822D
+pub const GL_R32F: u32 = 0x822E
+pub const GL_R32UI: u32 = 0x8236
+pub const GL_RG16: u32 = 0x822C
+pub const GL_RG16F: u32 = 0x822F
+pub const GL_RG32F: u32 = 0x8230
+pub const GL_RGBA8: u32 = 0x8058
+pub const GL_SRGB8_ALPHA8: u32 = 0x8C43
+pub const GL_RGBA16F: u32 = 0x881A
+pub const GL_RGBA32F: u32 = 0x8814
+pub const GL_R11F_G11F_B10F: u32 = 0x8C3A
+pub const GL_DEPTH_COMPONENT32F: u32 = 0x8CAC
+pub const GL_DEPTH_COMPONENT16: u32 = 0x81A5
+
+pub const GL_TEXTURE_2D: u32 = 0x0DE1
+pub const GL_TEXTURE_3D: u32 = 0x806F
+pub const GL_TEXTURE_2D_ARRAY: u32 = 0x8C1A
+pub const GL_TEXTURE_CUBE_MAP: u32 = 0x8513
+
+pub const GL_TEXTURE_MAG_FILTER: u32 = 0x2800
+pub const GL_TEXTURE_MIN_FILTER: u32 = 0x2801
+pub const GL_TEXTURE_WRAP_S: u32 = 0x2802
+pub const GL_TEXTURE_WRAP_T: u32 = 0x2803
+pub const GL_TEXTURE_WRAP_R: u32 = 0x8072
+pub const GL_TEXTURE_BORDER_COLOR: u32 = 0x1004
+pub const GL_TEXTURE_COMPARE_MODE: u32 = 0x884C
+pub const GL_TEXTURE_COMPARE_FUNC: u32 = 0x884D
+pub const GL_COMPARE_REF_TO_TEXTURE: u32 = 0x884E
+pub const GL_TEXTURE_MAX_ANISOTROPY: u32 = 0x84FE
+pub const GL_TEXTURE_LOD_BIAS: u32 = 0x8501
+
+pub const GL_NEAREST: u32 = 0x2600
+pub const GL_LINEAR: u32 = 0x2601
+pub const GL_NEAREST_MIPMAP_NEAREST: u32 = 0x2700
+pub const GL_LINEAR_MIPMAP_LINEAR: u32 = 0x2703
+pub const GL_REPEAT: u32 = 0x2901
+pub const GL_CLAMP_TO_EDGE: u32 = 0x812F
+pub const GL_CLAMP_TO_BORDER: u32 = 0x812D
+
+pub const GL_READ_ONLY: u32 = 0x88B8
+pub const GL_WRITE_ONLY: u32 = 0x88B9
+pub const GL_READ_WRITE: u32 = 0x88BA
+
+pub const GL_FRAMEBUFFER: u32 = 0x8D40
+pub const GL_COLOR_ATTACHMENT0: u32 = 0x8CE0
+pub const GL_DEPTH_ATTACHMENT: u32 = 0x8D00
+pub const GL_FRAMEBUFFER_COMPLETE: u32 = 0x8CD5
+pub const GL_COLOR: u32 = 0x1800
+pub const GL_DEPTH: u32 = 0x1801
+pub const GL_COLOR_BUFFER_BIT: u32 = 0x4000
+
+pub const GL_UNIFORM_BUFFER: u32 = 0x8A11
+pub const GL_SHADER_STORAGE_BUFFER: u32 = 0x90D2
+pub const GL_DRAW_INDIRECT_BUFFER: u32 = 0x8F3F
+pub const GL_DYNAMIC_STORAGE_BIT: u32 = 0x0100
+
+pub const GL_VERTEX_SHADER: u32 = 0x8B31
+pub const GL_FRAGMENT_SHADER: u32 = 0x8B30
+pub const GL_COMPUTE_SHADER: u32 = 0x91B9
+pub const GL_COMPILE_STATUS: u32 = 0x8B81
+pub const GL_LINK_STATUS: u32 = 0x8B82
+
+pub const GL_BARRIER_VERTEX: u32 = 0x1
+pub const GL_BARRIER_INDEX: u32 = 0x2
+pub const GL_BARRIER_UNIFORM: u32 = 0x4
+pub const GL_BARRIER_TEXTURE: u32 = 0x8
+pub const GL_BARRIER_IMAGE: u32 = 0x20
+pub const GL_BARRIER_COMMAND: u32 = 0x40
+pub const GL_BARRIER_UPDATE: u32 = 0x200
+pub const GL_BARRIER_FRAMEBUFFER: u32 = 0x400
+pub const GL_BARRIER_STORAGE: u32 = 0x2000
+
+pub const GL_TIME_ELAPSED: u32 = 0x88BF
+pub const GL_QUERY_RESULT: u32 = 0x8866
+pub const GL_QUERY_RESULT_AVAILABLE: u32 = 0x8867
+
+pub const GL_SYNC_GPU_COMMANDS_COMPLETE: u32 = 0x9117
+pub const GL_SYNC_FLUSH_COMMANDS_BIT: u32 = 1
+
+pub const GL_OBJ_BUFFER: u32 = 0x82E0
+pub const GL_OBJ_PROGRAM: u32 = 0x82E2

@@ -1,0 +1,110 @@
+namespace crimson
+
+/// The slice of Xlib a game window needs.
+pub extern service X11 {
+    fn open_display(name: Option<std.ffi.CStr>) -> u64 = "XOpenDisplay";
+    fn close_display(d: u64) -> i32 = "XCloseDisplay";
+    fn default_screen(d: u64) -> i32 = "XDefaultScreen";
+    fn root_window(d: u64, screen: i32) -> u64 = "XRootWindow";
+    fn create_simple_window(d: u64, parent: u64, x: i32, y: i32, w: u32, h: u32, border: u32, border_color: u64, background: u64) -> u64 = "XCreateSimpleWindow";
+    fn destroy_window(d: u64, w: u64) -> i32 = "XDestroyWindow";
+    fn store_name(d: u64, w: u64, name: std.ffi.CStr) -> i32 = "XStoreName";
+    fn select_input(d: u64, w: u64, mask: i64) -> i32 = "XSelectInput";
+    fn map_window(d: u64, w: u64) -> i32 = "XMapRaised";
+    fn intern_atom(d: u64, name: std.ffi.CStr, only_if_exists: i32) -> u64 = "XInternAtom";
+    fn set_protocols(d: u64, w: u64, @ptr mut atoms: [u64], n: i32) -> i32 = "XSetWMProtocols";
+    fn pending(d: u64) -> i32 = "XPending";
+    fn next_event(d: u64, @ptr mut event: [u32]) -> i32 = "XNextEvent";
+    fn lookup_keysym(@ptr mut event: [u32], index: i32) -> u64 = "XLookupKeysym";
+    fn warp_pointer(d: u64, src: u64, dst: u64, sx: i32, sy: i32, sw: u32, sh: u32, dx: i32, dy: i32) -> i32 = "XWarpPointer";
+    fn auto_repeat(d: u64, detectable: i32, @ptr mut supported: [i32]) -> i32 = "XkbSetDetectableAutoRepeat";
+    fn flush(d: u64) -> i32 = "XFlush";
+}
+
+/// One input or window event. Keys are X keysyms (`'w'` is 0x77, Escape is 0xFF1B).
+@derive(Copy, Eq)
+pub enum InputEvent {
+    KeyDown { key: u32 }
+    KeyUp { key: u32 }
+    MouseMove { x: i32, y: i32 }
+    MouseDown { button: u32 }
+    MouseUp { button: u32 }
+    Resize { width: u32, height: u32 }
+    Close
+}
+
+@derive(Copy)
+pub struct Window {
+    priv display: u64
+    pub id: u64
+    priv delete_atom: u64
+    pub width: u32
+    pub height: u32
+}
+
+pub const KEY_ESCAPE: u32 = 0xFF1B
+pub const KEY_SPACE: u32 = 0x20
+pub const KEY_TAB: u32 = 0xFF09
+pub const KEY_LEFT: u32 = 0xFF51
+pub const KEY_UP: u32 = 0xFF52
+pub const KEY_RIGHT: u32 = 0xFF53
+pub const KEY_DOWN: u32 = 0xFF54
+pub const KEY_SHIFT: u32 = 0xFFE1
+pub const KEY_CONTROL: u32 = 0xFFE3
+pub const KEY_F1: u32 = 0xFFBE
+
+// Key, button and motion events plus structure notifications.
+const EVENT_MASK: i64 = 0x2004F
+
+priv fn open_window(display: u64, title: str, width: u32, height: u32) -> Window needs { X11 } fails { GpuError } {
+    let screen = X11.default_screen(display)
+    let root = X11.root_window(display, screen)
+    let id = X11.create_simple_window(display, root, 0, 0, width, height, 0, 0, 0)
+    if id == 0 { fail GpuError { stage: "X11 window", message: "XCreateSimpleWindow failed" } }
+    provide { std.mem.Arena } {
+        X11.store_name(display, id, std.ffi.CStr.from_str(title) ?? c"crimson")
+    }
+    X11.select_input(display, id, EVENT_MASK)
+    let atoms: [u64; 1] = [X11.intern_atom(display, c"WM_DELETE_WINDOW", 0)]
+    X11.set_protocols(display, id, mut atoms, 1)
+    let supported: [i32; 1] = [0]
+    X11.auto_repeat(display, 1, mut supported)
+    X11.map_window(display, id)
+    X11.flush(display)
+    Window { display, id, delete_atom: atoms[0], width, height }
+}
+
+pub fn Window.close(w: Window) needs { X11 } {
+    X11.destroy_window(w.display, w.id)
+    let _ = X11.close_display(w.display)
+}
+
+/// Drain pending events into `out` and track the window size.
+pub fn Window.poll(mut w: Window, mut out: Vec<InputEvent>) needs { X11 } {
+    // An XEvent is a union padded to 24 longs; fields are read at their LP64 offsets.
+    let ev: [u32; 48] = [0; 48]
+    while X11.pending(w.display) > 0 {
+        X11.next_event(w.display, mut ev)
+        let kind = ev[0]
+        if kind == 2 || kind == 3 {
+            let key = X11.lookup_keysym(mut ev, 0).to_u32()
+            out.push(if kind == 2 { InputEvent.KeyDown(key) } else { InputEvent.KeyUp(key) })
+        } else if kind == 4 {
+            out.push(.MouseDown(ev[21]))
+        } else if kind == 5 {
+            out.push(.MouseUp(ev[21]))
+        } else if kind == 6 {
+            out.push(.MouseMove { x: ev[16].to_i32(), y: ev[17].to_i32() })
+        } else if kind == 22 {
+            let width = ev[14]
+            let height = ev[15]
+            if (width != w.width || height != w.height) && width > 0 && height > 0 {
+                w.width = width
+                w.height = height
+                out.push(.Resize { width, height })
+            }
+        } else if kind == 33 && ev[14].to_u64() == (w.delete_atom & 0xFFFF_FFFF) {
+            out.push(.Close)
+        }
+    }
+}

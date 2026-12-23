@@ -1,0 +1,264 @@
+namespace crimson
+
+/// One simplified index list over the original vertices.
+pub struct Lod {
+    pub indices: Vec<u32>
+    /// Largest geometric deviation from the source surface, in mesh units.
+    pub error: f32
+}
+
+// Symmetric 4x4 plane quadric (Garland-Heckbert): xx xy xz xw yy yz yw zz zw ww, plus total weight.
+@derive(Copy)
+priv struct Quadric {
+    c: [f64; 11]
+}
+
+priv fn Quadric.zero() -> Quadric { Quadric { c: [0.0; 11] } }
+
+priv fn Quadric.plane(n: Vec3, d: f64, weight: f64) -> Quadric {
+    let x = n.x.to_f64()
+    let y = n.y.to_f64()
+    let z = n.z.to_f64()
+    let w = weight
+    Quadric { c: [x * x * w, x * y * w, x * z * w, x * d * w, y * y * w, y * z * w, y * d * w, z * z * w, z * d * w, d * d * w, w] }
+}
+
+priv fn Quadric.add(a: Quadric, b: Quadric) -> Quadric {
+    let out = a
+    for i in 0..11 { out.c[i] += b.c[i] }
+    out
+}
+
+/// Mean squared distance from `p` to the accumulated planes.
+priv fn Quadric.error(q: Quadric, p: Vec3) -> f64 {
+    let x = p.x.to_f64()
+    let y = p.y.to_f64()
+    let z = p.z.to_f64()
+    let c = q.c
+    let e = x * x * c[0] + 2.0 * x * y * c[1] + 2.0 * x * z * c[2] + 2.0 * x * c[3] + y * y * c[4] + 2.0 * y * z * c[5] + 2.0 * y * c[6] + z * z * c[7] + 2.0 * z * c[8] + c[9]
+    if c[10] > 0.0 { e.abs() / c[10] } else { 0.0 }
+}
+
+@derive(Copy)
+priv struct Collapse {
+    cost: f64
+    from: u32
+    to: u32
+}
+
+@derive(Eq, Hash)
+priv struct PositionKey { x: u32, y: u32, z: u32 }
+
+/// Map every vertex to the first vertex sharing its position, so seams do not look like holes.
+priv fn weld(positions: [Vec3]) -> Vec<u32> {
+    let seen: Map<PositionKey, u32> = Map.new()
+    let out: Vec<u32> = Vec.with_capacity(positions.len())
+    for i in 0..positions.len() {
+        let p = positions[i]
+        // Adding zero folds -0.0 into +0.0.
+        let key = PositionKey { x: (p.x + 0.0).to_bits(), y: (p.y + 0.0).to_bits(), z: (p.z + 0.0).to_bits() }
+        if seen.get_view(key) is .Some(first) {
+            out.push(first.to_owned())
+        } else {
+            out.push(i.to_u32())
+            seen.insert(key, i.to_u32())
+        }
+    }
+    out
+}
+
+/// Vertices that must not move: open borders, and attribute seams (several vertices, one position).
+priv fn find_locked(positions: [Vec3], welded: [u32], indices: [u32]) -> Vec<bool> {
+    let locked: Vec<bool> = [false for _ in 0..positions.len()]
+    let used: Vec<bool> = [false for _ in 0..positions.len()]
+    for i in indices { used[i.to_u64()] = true }
+    let owner: Vec<u32> = [std.u32.MAX for _ in 0..positions.len()]
+    for i in 0..positions.len() {
+        if !used[i] { continue }
+        let r = welded[i].to_u64()
+        if owner[r] == std.u32.MAX { owner[r] = i.to_u32() } else { locked[r] = true }
+    }
+    let edges: Map<u64, u32> = Map.new()
+    for t in 0..indices.len() / 3 {
+        for k in 0..3 {
+            let a = welded[indices[t * 3 + k].to_u64()].to_u64()
+            let b = welded[indices[t * 3 + (k + 1) % 3].to_u64()].to_u64()
+            let key = (std.num.min(a, b) << 32) | std.num.max(a, b)
+            let n = edges.lookup(key) ?? 0
+            edges.insert(key, n + 1)
+        }
+    }
+    edges.for_each { key, n =>
+        if n != 2 {
+            locked[key >> 32] = true
+            locked[key & 0xFFFF_FFFF] = true
+        }
+    }
+    locked
+}
+
+/// Reduce `indices` towards `target` indices by quadric-error half-edge collapse. Output indices
+/// refer to the same vertices, so every level of detail shares one vertex buffer.
+pub fn simplify(positions: [Vec3], indices: [u32], target: u64, max_error: f32) -> Lod {
+    let count = positions.len()
+    let welded = weld(positions)
+    let locked = find_locked(positions, welded, indices)
+    let current = indices.to_vec()
+    let quadrics: Vec<Quadric> = [Quadric.zero() for _ in 0..count]
+    for t in 0..indices.len() / 3 {
+        let a = positions[indices[t * 3].to_u64()]
+        let b = positions[indices[t * 3 + 1].to_u64()]
+        let c = positions[indices[t * 3 + 2].to_u64()]
+        let n = b.sub(a).cross(c.sub(a))
+        let area = n.length()
+        if area <= 0.0 { continue }
+        let unit = n.scale(1.0 / area)
+        let q = Quadric.plane(unit, -unit.dot(a).to_f64(), area.to_f64())
+        for k in 0..3 {
+            let v = welded[indices[t * 3 + k].to_u64()].to_u64()
+            quadrics[v] = quadrics[v].add(q)
+        }
+    }
+    let limit = max_error.to_f64() * max_error.to_f64()
+    let worst: f64 = 0.0
+    while current.len() > target {
+        // Triangles around each welded vertex, in compressed rows.
+        let start: Vec<u32> = [0 for _ in 0..count + 1]
+        for i in current { start[welded[i.to_u64()].to_u64() + 1] += 1 }
+        for v in 0..count { start[v + 1] += start[v] }
+        let cursor = start.clone()
+        let fans: Vec<u32> = [0 for _ in 0..current.len()]
+        for i in 0..current.len() {
+            let v = welded[current[i].to_u64()].to_u64()
+            fans[cursor[v].to_u64()] = (i / 3).to_u32()
+            cursor[v] += 1
+        }
+        let candidates: Vec<Collapse> = []
+        for i in 0..current.len() {
+            let from = current[i]
+            let to = current[if i % 3 == 2 { i - 2 } else { i + 1 }]
+            let back = current[if i % 3 == 0 { i + 2 } else { i - 1 }]
+            let v = welded[from.to_u64()].to_u64()
+            if locked[v] { continue }
+            let targets: [u32; 2] = [to, back]
+            for dst in targets {
+                let w = welded[dst.to_u64()].to_u64()
+                let cost = quadrics[v].add(quadrics[w]).error(positions[w])
+                if cost <= limit { candidates.push(Collapse { cost, from, to: dst }) }
+            }
+        }
+        // Costs are never negative, so their bit patterns sort like the numbers.
+        candidates.sort_by { a, b => a.cost.to_bits().cmp(b.cost.to_bits()) }
+        let touched: Vec<bool> = [false for _ in 0..count]
+        let remap: Vec<u32> = [i.to_u32() for i in 0..count]
+        let remaining = current.len()
+        let collapsed: u64 = 0
+        for c in candidates {
+            if remaining <= target { break }
+            let v = welded[c.from.to_u64()].to_u64()
+            let w = welded[c.to.to_u64()].to_u64()
+            if touched[v] || touched[w] { continue }
+            let fan = fans.view_of()[start[v].to_u64()..start[v + 1].to_u64()]
+            if flips(positions, welded, current, fan, v, w) { continue }
+            for t in fan {
+                for k in 0..3 { touched[welded[current[t.to_u64() * 3 + k].to_u64()].to_u64()] = true }
+            }
+            touched[w] = true
+            remap[c.from.to_u64()] = c.to
+            quadrics[w] = quadrics[w].add(quadrics[v])
+            worst = worst.max(c.cost)
+            remaining -= 6
+            collapsed += 1
+        }
+        if collapsed == 0 { break }
+        let next: Vec<u32> = Vec.with_capacity(current.len())
+        for t in 0..current.len() / 3 {
+            let a = remap[current[t * 3].to_u64()]
+            let b = remap[current[t * 3 + 1].to_u64()]
+            let c = remap[current[t * 3 + 2].to_u64()]
+            let wa = welded[a.to_u64()]
+            let wb = welded[b.to_u64()]
+            let wc = welded[c.to_u64()]
+            if wa != wb && wb != wc && wa != wc {
+                next.push(a)
+                next.push(b)
+                next.push(c)
+            }
+        }
+        current = next
+    }
+    Lod { indices: current, error: worst.sqrt().to_f32() }
+}
+
+/// Would moving `v` onto `w` turn any surviving triangle of the fan over (or nearly so)?
+priv fn flips(positions: [Vec3], welded: [u32], current: [u32], fan: [u32], v: u64, w: u64) -> bool {
+    for t in fan {
+        let p: [Vec3; 3] = [ZERO3; 3]
+        let q: [Vec3; 3] = [ZERO3; 3]
+        let dies = false
+        for k in 0..3 {
+            let i = welded[current[t.to_u64() * 3 + k].to_u64()].to_u64()
+            if i == w { dies = true }
+            p[k] = positions[i]
+            q[k] = if i == v { positions[w] } else { positions[i] }
+        }
+        if dies { continue }
+        let n0 = p[1].sub(p[0]).cross(p[2].sub(p[0])).normalize()
+        let n1 = q[1].sub(q[0]).cross(q[2].sub(q[0])).normalize()
+        if n0.dot(n1) < 0.25 { return true }
+    }
+    false
+}
+
+/// Up to `max_levels` index lists: the source, then halvings while they keep paying off.
+pub fn build_lods(m: MeshData, max_levels: u64) -> Vec<Lod> {
+    let out: Vec<Lod> = [Lod { indices: m.indices.clone(), error: 0.0 }]
+    let radius = m.bounds().radius
+    while out.len() < max_levels {
+        let last = out.len() - 1
+        let have = out[last].indices.len()
+        if have < 384 { break }
+        let next = simplify(m.positions, out[last].indices, have * 2 / 5, radius * 0.08)
+        if next.indices.len() * 5 > have * 4 { break }
+        let total = out[last].error + next.error
+        out.push(Lod { indices: next.indices.clone(), error: total })
+    }
+    out
+}
+
+test "simplify halves a sphere without straying from its surface" {
+    let m = sphere(1.0, 48)
+    let lod = simplify(m.positions, m.indices, m.indices.len() / 2, 0.1)
+    assert lod.indices.len() <= m.indices.len() * 11 / 20
+    assert lod.indices.len() % 3 == 0
+    assert lod.error < 0.05
+    let slim = MeshData { positions: m.positions.clone(), indices: lod.indices.clone() }
+    assert signed_volume(slim) > 4.0
+}
+
+test "simplify leaves hard-edged boxes and open borders alone" {
+    let box = cuboid(ONE3, 1.0)
+    assert simplify(box.positions, box.indices, 6, 1.0).indices.len() == box.indices.len()
+    // A flat grid collapses to little more than its border, with no error.
+    let grid = plane(4.0, 4.0, 16, 1.0)
+    let lod = simplify(grid.positions, grid.indices, 60, 0.01)
+    assert lod.indices.len() < grid.indices.len() / 3
+    assert lod.error < 1.0e-4
+    let area: f32 = 0.0
+    for t in 0..lod.indices.len() / 3 {
+        let a = grid.positions[lod.indices[t * 3].to_u64()]
+        let b = grid.positions[lod.indices[t * 3 + 1].to_u64()]
+        let c = grid.positions[lod.indices[t * 3 + 2].to_u64()]
+        area += b.sub(a).cross(c.sub(a)).length() * 0.5
+    }
+    assert (area - 16.0).abs() < 1.0e-3
+}
+
+test "build_lods gives strictly smaller levels" {
+    let lods = build_lods(sphere(1.0, 64), 5)
+    assert lods.len() >= 4
+    for i in 1..lods.len() {
+        assert lods[i].indices.len() < lods[i - 1].indices.len()
+        assert lods[i].error >= lods[i - 1].error
+    }
+}

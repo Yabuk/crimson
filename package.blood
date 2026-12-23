@@ -1,0 +1,10 @@
+Package {
+    name: "crimson"
+    version: "0.1.0"
+    entry: "crimson.demo.main"
+    deps: [Dep { name: "image", source: .Blood }]
+    ffi: Ffi {
+        symbols: ["egl*", "gl*", "X*", "setenv", "getenv"]
+        linux: Link { libs: ["crimson_native"], lib_dirs: ["link"] }
+    }
+}

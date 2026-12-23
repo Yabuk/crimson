@@ -1,0 +1,121 @@
+namespace crimson
+
+// These need a working EGL + OpenGL 4.6 driver; without one they pass without checking anything.
+
+/// Mean absolute difference per channel between two images, 0 to 255.
+priv fn difference(a: [u8], b: [u8]) -> f64 {
+    let sum: u64 = 0
+    for i in 0..std.num.min(a.len(), b.len()) { sum += if a[i] > b[i] { (a[i] - b[i]).to_u64() } else { (b[i] - a[i]).to_u64() } }
+    sum.to_f64() / std.num.max(a.len(), 1).to_f64()
+}
+
+priv fn texel(p: [u8], width: u64, x: u64, y: u64) -> (i32, i32, i32) {
+    let i = (y * width + x) * 4
+    (p[i].to_i32(), p[i + 1].to_i32(), p[i + 2].to_i32())
+}
+
+priv fn test_camera() -> Camera { Camera.look_at(vec3(0.0, 2.0, 8.0), vec3(0.0, 1.0, 0.0), 0.9) }
+
+/// A floor, a wall with a crowd hidden behind it, and a red ball in front.
+priv fn hidden_crowd(occlusion: bool) -> (Vec<u8>, u32, u32) needs { Gl } fails { GpuError } {
+    let r = Renderer.new(Config { width: 320, height: 180, cascade_resolution: 1024, local_shadow_resolution: 256 })?
+    r.settings.occlusion_culling = occlusion
+    let floor = r.add_mesh(plane(80.0, 80.0, 4, 1.0))
+    let block = r.add_mesh(cuboid(vec3(1.0, 1.0, 1.0), 1.0))
+    let ball = r.add_mesh(sphere(0.5, 32))
+    let grey = r.add_material(Material { color: vec3(0.5, 0.5, 0.5) })
+    let red = r.add_material(Material { color: vec3(0.8, 0.02, 0.02) })
+    let _ = r.spawn(floor, grey, IDENTITY)
+    let _ = r.spawn(block, grey, Mat4.trs(vec3(0.0, 3.0, -2.0), IDENTITY_QUAT, vec3(30.0, 6.0, 0.5)))
+    let hero = r.spawn(ball, red, Mat4.translation(vec3(-3.0, 1.0, 0.0)))
+    for i in 0u32..400 {
+        let _ = r.spawn(ball, red, Mat4.translation(vec3((i % 20).to_f32() - 10.0, 1.0 + (i / 100).to_f32(), -4.0 - (i / 20).to_f32())))
+    }
+    // The ball crosses the view, so culling works from last frame's depth while things move.
+    for f in 0..24 {
+        r.set_transform(hero, Mat4.translation(vec3(-3.0 + std.num.min(f, 20).to_f32() * 0.15, 1.0, 0.0)))
+        r.render(test_camera(), 1.0 / 60.0)
+    }
+    r.read_stats()
+    let shot = r.read_pixels()
+    let drawn = r.stats.visible
+    let total = r.stats.entities
+    r.free()
+    (shot, drawn, total)
+}
+
+priv fn exercise() needs { Gl, Egl, Native, X11, std.sys.Host } fails { GpuError } {
+    let device = Device.headless(.Fastest, true) ?? return
+    let (with, drawn, total) = hidden_crowd(true)?
+    let (without, all, _) = hidden_crowd(false)?
+    assert total == 403
+    // Culling hides the crowd without changing the picture.
+    assert drawn < 40
+    assert all > 350
+    assert difference(with, without) < 0.6
+    // The ball reached the middle; the wall is grey; the sky is above it.
+    let (red, green, blue) = texel(with, 320, 160, 90)
+    assert red > green * 2 && red > blue * 2
+    let (wr, wg, wb) = texel(with, 320, 60, 70)
+    assert (wr - wg).abs() < 40 && (wg - wb).abs() < 40
+    assert device.messages().len() == 0
+
+    // Lifetimes: stale handles do nothing, slots are reused, resizing keeps working.
+    let r = Renderer.new(Config { width: 160, height: 90 })?
+    let ball = r.add_mesh(sphere(0.8, 24))
+    let glow = r.add_material(Material { color: ZERO3, emissive: vec3(0.0, 30.0, 0.0) })
+    let a = r.spawn(ball, glow, Mat4.translation(vec3(0.0, 1.0, 0.0)))
+    for _ in 0..8 { r.render(test_camera(), 0.016) }
+    let (_, lit, _) = texel(r.read_pixels(), 160, 80, 45)
+    assert lit > 120
+    let hit = r.pick(vec3(0.0, 1.0, 8.0), vec3(0.0, 0.0, -1.0))
+    assert hit is .Some(_)
+    if hit is .Some(h) { assert h.0 == a && (h.1 - 7.2).abs() < 0.3 }
+    assert r.pick(vec3(0.0, 9.0, 8.0), vec3(0.0, 0.0, -1.0)) is .None
+    r.despawn(a)
+    r.set_transform(a, IDENTITY)
+    assert !r.is_alive(a)
+    let b = r.spawn(ball, glow, Mat4.translation(vec3(50.0, 1.0, 0.0)))
+    assert b.index == a.index && b.generation != a.generation
+    r.cut()
+    for _ in 0..8 { r.render(test_camera(), 0.016) }
+    let (gr, gg, _) = texel(r.read_pixels(), 160, 80, 45)
+    assert gg < gr + 30
+    // Particles: a burst is born whole, dies on time, and a removed emitter leaves nothing behind.
+    let puff = Emitter { position: vec3(0.0, 1.0, 0.0), rate: 0.0, lifetime: vec2(0.1, 0.1), color: vec3(0.0, 40.0, 0.0), size: vec2(0.5, 0.5), glow: true }
+    let e = r.add_emitter(puff, 100)
+    r.burst(e, 40)
+    r.render(test_camera(), 0.016)
+    assert live_particles(r) == 40
+    let (_, shining, _) = texel(r.read_pixels(), 160, 80, 45)
+    assert shining > 120
+    for _ in 0..8 { r.render(test_camera(), 0.016) }
+    assert live_particles(r) == 0
+    r.set_emitter(e, Emitter { rate: 1000.0, ..puff })
+    for _ in 0..4 { r.render(test_camera(), 0.016) }
+    assert live_particles(r) == 64
+    r.remove_emitter(e)
+    r.burst(e, 40)
+    let again = r.add_emitter(puff, 100)
+    assert again.index == e.index && again.generation != e.generation
+    r.render(test_camera(), 0.016)
+    assert live_particles(r) == 0
+    r.resize(200, 100, 0.5)?
+    for _ in 0..4 { r.render(test_camera(), 0.016) }
+    assert r.read_pixels().len() == 200 * 100 * 4
+    assert device.messages().len() == 0
+    r.free()
+    device.close()
+}
+
+/// Slots with a lifetime are in use; it is the eighth word of each.
+priv fn live_particles(r: Renderer) -> u64 needs { Gl } {
+    let words = r.particles.read_u32(0, 100 * PARTICLE_BYTES / 4)
+    let n: u64 = 0
+    for i in 0u64..100 { if words[i * 12 + 7] != 0 { n += 1 } }
+    n
+}
+
+test "the GPU draws, culls and survives scene changes" {
+    provide { Gl, Egl, Native, X11, std.sys.Host } { exercise()? }
+}
