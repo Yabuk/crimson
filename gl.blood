@@ -1,6 +1,7 @@
 namespace crimson
 
-/// OpenGL 4.6 core, direct-state-access style. Bound straight to the GLVND `libGL.so.1`.
+/// OpenGL 4.6 core, direct-state-access style. On Linux it is bound to `libGL.so.1`; on Windows
+/// `platform/windows.c` fetches every function from the driver, by the list in `platform/gl_names.inc`.
 pub extern service Gl {
     fn get_string(name: u32) -> Option<std.ffi.CStr> = "glGetString";
     fn get_integerv(name: u32, @ptr mut out: [i32]) = "glGetIntegerv";
@@ -106,23 +107,6 @@ pub extern service Gl {
     fn fence_sync(cond: u32, flags: u32) -> u64 = "glFenceSync";
     fn client_wait_sync(s: u64, flags: u32, timeout: u64) -> u32 = "glClientWaitSync";
     fn delete_sync(s: u64) = "glDeleteSync";
-}
-
-/// EGL 1.5: context creation for windows and for surfaceless (headless) rendering.
-pub extern service Egl {
-    fn get_platform_display(platform: u32, native: u64, @ptr attribs: Option<[i64]>) -> u64 = "eglGetPlatformDisplay";
-    fn initialize(d: u64, @ptr mut major: [i32], @ptr mut minor: [i32]) -> u32 = "eglInitialize";
-    fn terminate(d: u64) -> u32 = "eglTerminate";
-    fn bind_api(api: u32) -> u32 = "eglBindAPI";
-    fn choose_config(d: u64, @ptr attribs: [i32], @ptr mut configs: [u64], n: i32, @ptr mut count: [i32]) -> u32 = "eglChooseConfig";
-    fn create_context(d: u64, cfg: u64, share: u64, @ptr attribs: [i32]) -> u64 = "eglCreateContext";
-    fn destroy_context(d: u64, ctx: u64) -> u32 = "eglDestroyContext";
-    fn create_window_surface(d: u64, cfg: u64, win: u64, @ptr attribs: Option<[i32]>) -> u64 = "eglCreateWindowSurface";
-    fn destroy_surface(d: u64, s: u64) -> u32 = "eglDestroySurface";
-    fn make_current(d: u64, draw: u64, read: u64, ctx: u64) -> u32 = "eglMakeCurrent";
-    fn swap_buffers(d: u64, s: u64) -> u32 = "eglSwapBuffers";
-    fn swap_interval(d: u64, n: i32) -> u32 = "eglSwapInterval";
-    fn get_error() -> i32 = "eglGetError";
 }
 
 pub const GL_VENDOR: u32 = 0x1F00

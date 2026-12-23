@@ -6,15 +6,8 @@ pub struct GpuError {
     pub message: str
 }
 
-/// The few libc calls needed before Mesa loads its driver.
-pub extern service Native {
-    fn setenv(name: std.ffi.CStr, value: std.ffi.CStr, overwrite: i32) -> i32 = "setenv";
-    fn getenv(name: std.ffi.CStr) -> Option<std.ffi.CStr> = "getenv";
-}
-
-/// Everything a renderer needs from the outside. `provide { crimson.Gl, crimson.Egl, crimson.Native, crimson.X11 }`
-/// at the root of a program.
-pub bundle Gpu = { Gl, Egl, Native, X11 }
+/// Everything a renderer needs from the outside. `provide { crimson.Gl, crimson.Desk }` at the root of a program.
+pub bundle Gpu = { Gl, Desk }
 
 /// Which adapter to render on when several are present (WSL and hybrid laptops).
 @derive(Copy, Eq)
@@ -27,70 +20,11 @@ pub enum Adapter {
     Software
 }
 
-/// An OpenGL 4.6 context, headless or attached to a window.
-pub struct Device {
-    priv display: u64
-    priv config: u64
-    priv context: u64
-    priv surface: u64
-    pub name: str
-    pub version: str
-    pub window: Option<Window>
-}
-
-const EGL_NONE: i32 = 0x3038
-const EGL_PLATFORM_SURFACELESS: u32 = 0x31DD
-const EGL_PLATFORM_X11: u32 = 0x31D5
-
-/// Pick a Mesa driver. Environment variables the user already set always win.
-priv fn choose_adapter(adapter: Adapter) needs { Native, std.sys.Fs } {
-    if adapter is .Software {
-        Native.setenv(c"LIBGL_ALWAYS_SOFTWARE", c"1", 0)
-        Native.setenv(c"GALLIUM_DRIVER", c"llvmpipe", 0)
-        return
-    }
-    // WSL exposes the GPU as /dev/dxg; Mesa reaches it through its Direct3D 12 driver.
-    if std.sys.Fs.exists("/dev/dxg") ?? false {
-        Native.setenv(c"GALLIUM_DRIVER", c"d3d12", 0)
-        if adapter is .Fastest && (std.sys.Fs.exists("/usr/lib/wsl/lib/libcuda.so.1") ?? false) {
-            Native.setenv(c"MESA_D3D12_DEFAULT_ADAPTER_NAME", c"NVIDIA", 0)
-        }
-    }
-    if adapter is .Fastest {
-        Native.setenv(c"DRI_PRIME", c"1", 0)
-        Native.setenv(c"__NV_PRIME_RENDER_OFFLOAD", c"1", 0)
-        Native.setenv(c"__GLX_VENDOR_LIBRARY_NAME", c"nvidia", 0)
-    }
-    ()
-}
+/// An OpenGL 4.6 context, headless or attached to a window. One at a time.
+pub struct Device { pub name: str, pub version: str }
 
 priv fn gl_text(name: u32) -> str needs { Gl } {
     if Gl.get_string(name) is .Some(s) { s.to_str() ?? "" } else { "" }
-}
-
-priv fn open_context(display: u64, window_bit: i32, debug: bool) -> (u64, u64) needs { Egl } fails { GpuError } {
-    let major: [i32; 1] = [0]
-    let minor: [i32; 1] = [0]
-    if display == 0 || Egl.initialize(display, mut major, mut minor) == 0 {
-        fail GpuError { stage: "EGL initialize", message: "no usable EGL display" }
-    }
-    Egl.bind_api(0x30A2)
-    let attribs: [i32; 13] = [
-        0x3040, 0x0008, 0x3033, window_bit, 0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3025, 0, EGL_NONE,
-    ]
-    let configs: [u64; 1] = [0]
-    let count: [i32; 1] = [0]
-    if Egl.choose_config(display, attribs, mut configs, 1, mut count) == 0 || count[0] == 0 {
-        fail GpuError { stage: "EGL config", message: "no OpenGL config with 8-bit RGB" }
-    }
-    let context_attribs: [i32; 9] = [
-        0x3098, 4, 0x30FB, 6, 0x30FD, 1, 0x31B0, if debug { 1 } else { 0 }, EGL_NONE,
-    ]
-    let context = Egl.create_context(display, configs[0], 0, context_attribs)
-    if context == 0 {
-        fail GpuError { stage: "EGL context", message: "the driver has no OpenGL 4.6 core context" }
-    }
-    (configs[0], context)
 }
 
 /// State every pass relies on and none changes.
@@ -107,50 +41,34 @@ priv fn set_baseline_state(debug: bool) needs { Gl } {
     }
 }
 
-/// A device with no window: tests, servers, thumbnail baking, offline capture.
-pub fn Device.headless(adapter: Adapter, debug: bool) -> Device needs { Gl, Egl, Native, std.sys.Fs } fails { GpuError } {
-    choose_adapter(adapter)
-    let display = Egl.get_platform_display(EGL_PLATFORM_SURFACELESS, 0, .None)
-    let (config, context) = open_context(display, 0x0001, debug)?
-    if Egl.make_current(display, 0, 0, context) == 0 {
-        fail GpuError { stage: "EGL make current", message: "surfaceless contexts are not supported" }
+priv fn open_device(title: Option<str>, width: u32, height: u32, vsync: bool, adapter: Adapter, debug: bool) -> Device needs { Gpu } fails { GpuError } {
+    let which = match adapter { .Fastest => 0, .System => 1, .Software => 2 }
+    let opened = 0
+    provide { std.mem.Arena } {
+        let name: Option<std.ffi.CStr> = if title is .Some(t) { .Some(std.ffi.CStr.from_str(t) ?? c"crimson") } else { .None }
+        opened = Desk.open(name, width, height, if vsync { 1 } else { 0 }, which, if debug { 1 } else { 0 })
+    }
+    if opened == 0 {
+        let why: [u8; 256] = [0; 256]
+        let n = Desk.error(mut why)
+        fail GpuError { stage: "device", message: std.text.from_utf8_lossy(why[0..n]) }
     }
     set_baseline_state(debug)
-    Device { display, config, context, surface: 0, name: gl_text(GL_RENDERER), version: gl_text(GL_VERSION), window: .None }
+    Device { name: gl_text(GL_RENDERER), version: gl_text(GL_VERSION) }
 }
 
-/// A device presenting into a new window.
-pub fn Device.windowed(title: str, width: u32, height: u32, vsync: bool, adapter: Adapter, debug: bool) -> Device needs { Gpu, std.sys.Fs } fails { GpuError } {
-    choose_adapter(adapter)
-    let x = X11.open_display(.None)
-    if x == 0 {
-        fail GpuError { stage: "X11 display", message: "cannot reach an X server; is DISPLAY set?" }
-    }
-    let display = Egl.get_platform_display(EGL_PLATFORM_X11, x, .None)
-    let (config, context) = open_context(display, 0x0004, debug)?
-    let window = open_window(x, title, width, height)?
-    let surface = Egl.create_window_surface(display, config, window.id, .None)
-    if surface == 0 || Egl.make_current(display, surface, surface, context) == 0 {
-        fail GpuError { stage: "EGL surface", message: "cannot present to the window" }
-    }
-    Egl.swap_interval(display, if vsync { 1 } else { 0 })
-    set_baseline_state(debug)
-    Device { display, config, context, surface, name: gl_text(GL_RENDERER), version: gl_text(GL_VERSION), window: .Some(window) }
+/// A device with no window: tests, servers, thumbnail baking, offline capture.
+pub fn Device.headless(adapter: Adapter, debug: bool) -> Device needs { Gpu } fails { GpuError } {
+    open_device(.None, 64, 64, false, adapter, debug)?
+}
+
+/// A device presenting into a new window, `width` x `height` real pixels inside.
+pub fn Device.windowed(title: str, width: u32, height: u32, vsync: bool, adapter: Adapter, debug: bool) -> Device needs { Gpu } fails { GpuError } {
+    open_device(.Some(title.clone()), width, height, vsync, adapter, debug)?
 }
 
 /// Show the back buffer. A no-op without a window.
-pub fn Device.present(d: Device) needs { Egl } {
-    if d.surface != 0 { let _ = Egl.swap_buffers(d.display, d.surface) }
-}
-
-/// Collect window input since the last call. Does nothing without a window.
-pub fn Device.poll(mut d: Device, mut out: Vec<InputEvent>) needs { X11 } {
-    if d.window is .Some(w) {
-        let next = w
-        next.poll(mut out)
-        d.window = .Some(next)
-    }
-}
+pub fn Device.present(_d: Device) needs { Desk } { Desk.present() }
 
 /// Hand queued work to the GPU without waiting. `present` already does this for windows.
 pub fn Device.flush(_d: Device) needs { Gl } { Gl.flush() }
@@ -158,13 +76,7 @@ pub fn Device.flush(_d: Device) needs { Gl } { Gl.flush() }
 /// Wait until the GPU has finished everything. For measurements and shutdown.
 pub fn Device.finish(_d: Device) needs { Gl } { Gl.finish() }
 
-pub fn Device.close(move d: Device) needs { Egl, X11 } {
-    Egl.make_current(d.display, 0, 0, 0)
-    if d.surface != 0 { Egl.destroy_surface(d.display, d.surface) }
-    Egl.destroy_context(d.display, d.context)
-    Egl.terminate(d.display)
-    if d.window is .Some(w) { w.close() }
-}
+pub fn Device.close(move _d: Device) needs { Desk } { Desk.close() }
 
 /// Driver messages since the last call, newest last. Empty unless the device was opened with `debug`.
 pub fn Device.messages(_d: Device) -> Vec<str> needs { Gl } {

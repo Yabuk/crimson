@@ -14,7 +14,7 @@ dependencies. The only package it uses is Blood's own `image`, for PNG and JPEG.
 
 ## Try it
 
-You need Blood 0.0.19 and Linux with EGL, X11 and an OpenGL 4.6 driver. From this folder:
+You need Blood 0.0.19, Clang, and Linux with EGL, X11 and an OpenGL 4.6 driver. Windows works too, see [below](#windows). From this folder:
 
 ```sh
 blood run crimson.demo.main --release -- --window
@@ -78,7 +78,7 @@ Blood, but draw with JavaScript and WebGPU or WebGL.
 | Ambient occlusion, bounced light, reflections, fog | all four | none | height fog | contact shade, floor reflections |
 | Temporal antialiasing and upsampling | yes | no | no | no |
 | Particles | GPU | CPU, separate module | none | none |
-| Runs on | Linux, WSL2 | Vulkan, Metal, WebAssembly | Vulkan, Metal; headless only | browser |
+| Runs on | Linux, WSL2, Windows | Vulkan, Metal, WebAssembly | Vulkan, Metal; headless only | browser |
 
 Crimson has the most complete picture of the four. The others lead elsewhere: Vein's meshlets and voxels suit extreme
 geometric density better, Bloody is a whole engine with an editor, physics and audio, and both reach more platforms.
@@ -115,7 +115,7 @@ fn game() needs { crimson.Gpu, std.sys.Fs, std.sys.Clock } fails { crimson.GpuEr
 }
 ```
 
-`main` supplies the drivers: `provide { crimson.Gl, crimson.Egl, crimson.Native, crimson.X11 } { game()? }`.
+`main` supplies the drivers: `provide { crimson.Gl, crimson.Desk } { game()? }`.
 Blood only accepts that in the package's `entry`. For a complete `main`, see [demo/main.blood](demo/main.blood).
 
 What an engine touches:
@@ -165,14 +165,23 @@ Meshes get up to five levels of detail when added, simplified with quadric error
 - `font.blood`: solid, bevelled letters from a TrueType font
 - `mesh.blood`, `lod.blood`, `texture.blood`, `gltf.blood`, `actor.blood`: assets and animation
 - `device.blood`, `window.blood`, `gl.blood`, `targets.blood`: context, input, bindings, render targets
+- `platform/`: the window, its input and the OpenGL context in C, once for Linux and once for Windows
 - `shaders/`: all GLSL
 - `demo/`: the scenes above, built from procedural textures and shapes
 - `docs/`: the website
 
+## Windows
+
+Windows programs are built from WSL (or Linux) with the libraries of Visual Studio Build Tools. Put their folders into `LIB` and
+`INCLUDE`, separated by semicolons, and add `--target x86_64-pc-windows-msvc`. Crochet Killer does this in `crochet-killer/windows.sh`.
+
+- `platform/gl_names.inc` lists every function `gl.blood` declares. Add new ones to both.
+- Laptops with two GPUs get the fast one. Sizes are in real pixels, whatever the scale of the screen.
+
 ## Limits
 
-- Runs on Linux (including WSL2) with EGL and an OpenGL 4.6 driver; windows go through X11. Tested on one machine
-  with Mesa's Direct3D 12 driver and its CPU rasterizer. Native NVIDIA and AMD drivers are untested.
+- Tested on one machine: under WSL2 with Mesa's Direct3D 12 driver and its CPU rasterizer, and on Windows with NVIDIA's own
+  driver. AMD drivers and native Linux are untested.
 - `libcrimson_native.so` in `link/` is a two-line linker script, needed because Blood manifests cannot name versioned
   libraries.
 - Some OpenGL drivers cap a storage buffer at 128 MB, which by calculation allows roughly 450,000 entities.

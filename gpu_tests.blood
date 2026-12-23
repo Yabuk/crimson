@@ -44,7 +44,7 @@ priv fn hidden_crowd(occlusion: bool) -> (Vec<u8>, u32, u32) needs { Gl } fails 
     (shot, drawn, total)
 }
 
-priv fn exercise() needs { Gl, Egl, Native, X11, std.sys.Host } fails { GpuError } {
+priv fn exercise() needs { Gl, Desk, std.sys.Host } fails { GpuError } {
     let device = Device.headless(.Fastest, true) ?? return
     let (with, drawn, total) = hidden_crowd(true)?
     let (without, all, _) = hidden_crowd(false)?
@@ -131,7 +131,7 @@ priv fn stored_albedo(color: Vec3) -> (i32, i32, i32) needs { Gl } fails { GpuEr
 }
 
 test "surface colors reach the G-buffer encoded as sRGB, so lighting reads back what the material says" {
-    provide { Gl, Egl, Native, X11, std.sys.Host } {
+    provide { Gl, Desk, std.sys.Host } {
         let device = Device.headless(.Fastest, true) ?? return
         let (r, g, b) = stored_albedo(vec3(0.5, 0.2, 0.02))?
         // The sRGB curve gives 187.5, 123.6 and 38.8. Written linearly they would be 128, 51 and 5.
@@ -141,5 +141,5 @@ test "surface colors reach the G-buffer encoded as sRGB, so lighting reads back 
 }
 
 test "the GPU draws, culls and survives scene changes" {
-    provide { Gl, Egl, Native, X11, std.sys.Host } { exercise()? }
+    provide { Gl, Desk, std.sys.Host } { exercise()? }
 }

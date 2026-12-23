@@ -1,13 +1,15 @@
 namespace crimson
 
 /// Immediate-mode 2D: queued during a frame, drawn over the finished image, then forgotten.
-/// Coordinates are output pixels from the top left. Colors are RGBA in 0..1.
+/// Coordinates are output pixels from the top left, times `zoom`. Colors are RGBA in 0..1.
 pub struct Overlay {
+    /// Makes everything but the debug lines larger, for screens with small pixels.
+    pub zoom: f32
     priv quads: Vec<u32>
     priv lines: Vec<u32>
 }
 
-pub fn Overlay.new() -> Overlay { Overlay { quads: [], lines: [] } }
+pub fn Overlay.new() -> Overlay { Overlay { zoom: 1.0, quads: [], lines: [] } }
 
 /// Pack a color for the overlay and debug lines.
 pub fn rgba(r: f32, g: f32, b: f32, a: f32) -> u32 {
@@ -21,7 +23,7 @@ pub const WHITE: u32 = 0xFFFF_FFFF
 
 priv fn Overlay.quad(mut o: Overlay, x: f32, y: f32, w: f32, h: f32, uv: [f32; 4], color: u32, kind: u32) {
     let v: [f32; 4] = [x, y, w, h]
-    for k in v { o.quads.push(k.to_bits()) }
+    for k in v { o.quads.push((k * o.zoom).to_bits()) }
     for k in uv { o.quads.push(k.to_bits()) }
     o.quads.push(color)
     o.quads.push(kind)
@@ -53,7 +55,8 @@ pub fn Overlay.text(mut o: Overlay, x: f32, y: f32, scale: f32, color: u32, text
             let g = (c - 32).to_f32()
             let col = g % 16.0
             let row = (g / 16.0).floor()
-            o.quad(cx, cy, 5.0 * scale, 7.0 * scale, [col / 16.0, row / 6.0, (col + 5.0 / 6.0) / 16.0, (row + 7.0 / 8.0) / 6.0], color, 1)
+            // The eighth row holds the tails of g, p, q and y.
+            o.quad(cx, cy, 5.0 * scale, 8.0 * scale, [col / 16.0, row / 6.0, (col + 5.0 / 6.0) / 16.0, (row + 1.0) / 6.0], color, 1)
         }
         cx += 6.0 * scale
     }

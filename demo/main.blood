@@ -117,7 +117,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdi
         return 0
     }
     let o = parse(args)
-    provide { crimson.Gl, crimson.Egl, crimson.Native, crimson.X11 } {
+    provide { crimson.Gl, crimson.Desk } {
         try {
             show(o)?
             0
@@ -275,7 +275,6 @@ priv fn play(o: Options, adapter: crimson.Adapter) needs { crimson.Gpu, std.sys.
     let hud = o.hud
     let hour = o.hour
     let grab = false
-    let mouse = (0i32, 0i32)
     let start = std.sys.Clock.now()
     let before = start
     let fps: f32 = 60.0
@@ -295,12 +294,11 @@ priv fn play(o: Options, adapter: crimson.Adapter) needs { crimson.Gpu, std.sys.
                 .KeyUp(key) => { held.retain(|k| k != key) }
                 .MouseDown(_) => { grab = true }
                 .MouseUp(_) => { grab = false }
-                .MouseMove { x, y } => {
+                .MouseMove { dx, dy, .. } => {
                     if grab {
-                        yaw -= (x - mouse.0).to_f32() * 0.004
-                        pitch = (pitch - (y - mouse.1).to_f32() * 0.004).max(-1.5).min(1.5)
+                        yaw -= dx.to_f32() * 0.004
+                        pitch = (pitch - dy.to_f32() * 0.004).max(-1.5).min(1.5)
                     }
-                    mouse = (x, y)
                 }
                 .Resize { width, height } => { r.resize(width, height, o.scale)? }
             }
