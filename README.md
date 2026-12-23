@@ -27,7 +27,7 @@ Without a window, the last frame goes to a PNG:
 blood run crimson.demo.main --release -- --scene temple --hour 18.05 --size 1920x1080 --out dusk.png
 ```
 
-`--scene gltf --model file.glb` shows your own model, `--bench` prints the time of every pass, and `--help` lists
+`--scene yule` is the temple decorated for Christmas, `--scene gltf --model file.glb` shows your own model, `--bench` prints the time of every pass, and `--help` lists
 the rest.
 
 ## Speed
@@ -159,6 +159,7 @@ Meshes get up to five levels of detail when added, simplified with quadric error
 - `device.blood`, `window.blood`, `gl.blood`, `targets.blood`: context, input, bindings, render targets
 - `shaders/`: all GLSL
 - `demo/`: the scenes above, built from procedural textures and shapes
+- `docs/`: the website
 
 ## Limits
 

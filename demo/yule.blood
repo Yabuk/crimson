@@ -1,0 +1,280 @@
+namespace crimson.demo
+
+/// Fir needles around a path, `per_meter` of them for each meter, with a dark core inside.
+/// `path` maps 0..1 to a point; needles lean along it and shorten where `width` shrinks.
+priv fn fir(length: f32, per_meter: f32, seed: u32, path: (f32) -> crimson.Vec3, width: (f32) -> f32) -> crimson.MeshData {
+    let dice = Dice { state: seed }
+    let m = crimson.MeshData.empty()
+    let count = (length * per_meter).to_u32()
+    for i in 0..count {
+        let t = (i.to_f32() + dice.roll()) / count.to_f32()
+        let along = path((t + 0.01).min(1.0)).sub(path((t - 0.01).max(0.0))).normalize()
+        let side = along.any_perpendicular()
+        let (sn, cs) = (dice.roll() * std.f32.TAU).sin_cos()
+        let out = side.scale(sn).add(along.cross(side).scale(cs))
+        let w = width(t)
+        let dir = out.add(along.scale(dice.between(0.25, 1.0))).add(crimson.vec3(0.0, -0.18, 0.0)).normalize()
+        let root = path(t).add(out.scale(w * dice.between(0.05, 0.45)))
+        let tip = root.add(dir.scale(w * dice.between(0.6, 1.0)))
+        let across = dir.cross(out.add(dice.direction().scale(0.6))).normalize().scale(0.0055 + w * 0.012)
+        let base = m.positions.len().to_u32()
+        for p in [root.sub(across), root.add(across), tip] {
+            m.positions.push(p)
+            m.normals.push(out.add(dir.scale(0.3)).normalize())
+            m.uvs.push(crimson.vec2(0.5, 0.5))
+        }
+        for k in 0u32..3 { m.indices.push(base + k) }
+    }
+    m
+}
+
+/// A garland hanging between two hooks `span` apart along X.
+priv fn swag(span: f32, sag: f32, seed: u32) -> crimson.MeshData {
+    fir(span, 800.0, seed, |t| crimson.vec3((t - 0.5) * span, swag_drop(t, sag), 0.0), |t| 0.2 + 0.03 * (t * 40.0).sin())
+}
+
+priv fn swag_drop(t: f32, sag: f32) -> f32 { -4.0 * sag * t * (1.0 - t) }
+
+/// An ornament shaped like a drop of blood, hanging from its tip at the origin.
+priv fn drop(radius: f32) -> crimson.MeshData {
+    let m = crimson.sphere(1.0, 40)
+    for p in mut m.positions {
+        let up = (p.y * 0.5 + 0.5).max(0.0)
+        let pinch = 1.0 - up.pow(1.7) * 0.94
+        p = crimson.vec3(p.x * pinch * radius, (p.y * 1.0 + up.pow(4.0) * 1.15 - 2.15) * radius, p.z * pinch * radius)
+    }
+    m.compute_normals()
+    m
+}
+
+/// A lumpy pillow of snow that thins out at the edges of a `width` by `depth` ledge.
+priv fn snowcap(width: f32, depth: f32, thick: f32, seed: u32) -> crimson.MeshData {
+    crimson.heightfield(width, depth, 40, 0.5, |x, z| {
+        let ex = (1.0 - (x.abs() / width * 2.0).pow(5.0)).max(0.0)
+        let ez = (1.0 - (z.abs() / depth * 2.0).pow(5.0)).max(0.0)
+        let lump = 0.55 + 0.9 * fbm(x / 16.0 + 0.5, z / 16.0 + 0.5, 24, 3, seed)
+        thick * (ex * ez).sqrt() * lump - 0.02
+    })
+}
+
+/// Snow blown in from both sides: deep between the columns, swept thin along the aisle.
+priv fn drift(x: f32, z: f32) -> f32 {
+    let edge = ((x.abs() - 2.6) / 3.6).max(0.0).min(1.0)
+    let n = fbm(x / 64.0 + 0.5, z / 64.0 + 0.5, 22, 4, 900)
+    let ripple = fbm(x / 64.0 + 0.5, z / 64.0 + 0.5, 90, 3, 901)
+    let crumb = fbm(x / 64.0 + 0.5, z / 64.0 + 0.5, 420, 2, 902)
+    edge * edge * (0.16 + n * 0.34) + (n - 0.62) * 0.13 + (ripple - 0.5) * 0.045 + (crumb - 0.5) * 0.03
+}
+
+/// A fir for the slopes. With `frost`, only the snow lying on its boughs.
+priv fn fir_tree(height: f32, seed: u32, frost: bool) -> crimson.MeshData {
+    let m = crimson.MeshData.empty()
+    let dice = Dice { state: seed }
+    let bough = fir(1.0, if frost { 95.0 } else { 160.0 }, seed + 7, |t| crimson.vec3(0.0, 0.1 * t * t - 0.3 * t, t), |t| 0.3 * (1.0 - t * 0.6))
+    // Few needles for scenery, so each is thick.
+    for i in 0..bough.positions.len() / 3 {
+        let mid = bough.positions[i * 3].add(bough.positions[i * 3 + 1]).scale(0.5)
+        for k in 0u64..2 { bough.positions[i * 3 + k] = mid.add(bough.positions[i * 3 + k].sub(mid).scale(1.5)) }
+    }
+    for p in mut bough.positions { p.x *= 1.25 }
+    if frost {
+        for p in mut bough.positions { p.y = p.y.max(0.1 * p.z * p.z - 0.3 * p.z) * 0.6 + 0.07 }
+        for n in mut bough.normals { n = crimson.vec3(n.x * 0.4, 1.0, n.z * 0.4).normalize() }
+    }
+    for k in 0u32..130 {
+        let t = (k.to_f32() + 0.5) / 130.0
+        let level = height * (0.06 + 0.92 * (1.0 - (1.0 - t).sqrt()))
+        let reach = height * 0.27 * (1.0 - level / height) + 0.1
+        let turn = crimson.Quat.axis_angle(crimson.UP, k.to_f32() * 2.39996 + dice.roll() * 0.4)
+        let wide = 0.7 + reach * 0.55
+        m.append(bough, crimson.Mat4.trs(crimson.vec3(0.0, level, 0.0), turn, crimson.vec3(wide, wide, reach * dice.between(0.85, 1.12))))
+    }
+    m
+}
+
+/// The snow resting on `boulder(seed, segments)`: its upper side pushed out, the rest tucked in.
+priv fn boulder_cap(seed: u32, segments: u32) -> crimson.MeshData {
+    let m = boulder(seed, segments)
+    for i in 0..m.positions.len() {
+        let lies = smooth(0.35, 0.8, m.normals[i].y)
+        m.positions[i] = m.positions[i].scale(0.95 + 0.05 * lies).add(crimson.vec3(0.0, 0.07 * lies, 0.0))
+    }
+    m.compute_normals()
+    m
+}
+
+/// Leave something out of the shadow maps: too small to matter, or lying flat on what already casts one.
+priv fn quiet(mut r: crimson.Renderer, e: crimson.EntityId) { r.set_casts_shadow(e, false) }
+
+@derive(Copy)
+struct Candles { stick: crimson.MeshId, wax: crimson.MaterialId, flame: crimson.MeshId, wick: crimson.MaterialId }
+
+/// Put a burning candle `tall` meters high at `p`.
+priv fn Candles.light(c: Candles, mut r: crimson.Renderer, p: crimson.Vec3, tall: f32) {
+    let upright = crimson.Quat.axis_angle(crimson.UP, 0.0)
+    let _ = r.spawn(c.stick, c.wax, crimson.Mat4.trs(p.add(crimson.vec3(0.0, tall * 0.5, 0.0)), upright, crimson.vec3(1.0, tall, 1.0)))
+    quiet(mut r, r.spawn(c.flame, c.wick, crimson.Mat4.trs(p.add(crimson.vec3(0.0, tall + 0.05, 0.0)), upright, crimson.vec3(0.8, 2.2, 0.8))))
+}
+
+/// Dress the temple for the longest night.
+priv fn decorate(mut r: crimson.Renderer, mut scene: Scene) needs { crimson.Gl } fails { image.Error } {
+    let snow = r.add_material(crimson.Material { color: crimson.vec3(0.86, 0.9, 0.96), roughness: 0.72, model: .Foliage(0.12) })
+    let needles = r.add_material(crimson.Material { color: crimson.vec3(0.035, 0.095, 0.04), roughness: 0.55, double_sided: true, model: .Foliage(0.35) })
+    let lacquer = r.add_material(crimson.Material { color: crimson.vec3(0.62, 0.008, 0.02), metallic: 0.55, roughness: 0.22, model: .Clearcoat(1.0) })
+    let gilt = r.add_material(crimson.Material { color: crimson.vec3(1.0, 0.72, 0.3), metallic: 1.0, roughness: 0.18 })
+    let black = r.add_material(crimson.Material { color: crimson.vec3(0.012, 0.011, 0.013), roughness: 0.38, model: .Clearcoat(0.5) })
+    let ribbon = r.add_material(crimson.Material { color: crimson.vec3(0.5, 0.008, 0.02), roughness: 0.42 })
+    let wax = r.add_material(crimson.Material { color: crimson.vec3(0.85, 0.78, 0.66), roughness: 0.5, model: .Foliage(0.6) })
+    let bulb = r.add_material(crimson.Material { color: crimson.vec3(0.1, 0.05, 0.02), emissive: crimson.vec3(26.0, 13.0, 4.4), roughness: 1.0 })
+    let wick = r.add_material(crimson.Material { color: crimson.vec3(0.1, 0.05, 0.02), emissive: crimson.vec3(60.0, 26.0, 7.0), roughness: 1.0 })
+    let star = r.add_material(crimson.Material { color: crimson.vec3(0.2, 0.0, 0.0), emissive: crimson.vec3(7.0, 0.04, 0.09), roughness: 0.4 })
+    let bark = r.add_material(crimson.Material { color: crimson.vec3(0.1, 0.06, 0.04), roughness: 0.95 })
+    let dice = Dice { state: 1224 }
+
+    // Snow on the floor and on everything that sticks out.
+    quiet(mut r, r.spawn(r.add_mesh(crimson.heightfield(14.4, 40.6, 360, 0.5, drift)), snow, at(0.0, 0.0, -6.0)))
+    let cross_cap = r.add_mesh(snowcap(11.5, 0.8, 0.2, 910))
+    let beam_cap = r.add_mesh(snowcap(1.3, 4.1, 0.22, 911))
+    let plate_cap = r.add_mesh(snowcap(1.65, 1.65, 0.2, 912))
+    let foot_cap = r.add_mesh(snowcap(1.56, 1.56, 0.16, 913))
+    let _ = r.spawn(r.add_mesh(snowcap(13.1, 1.0, 0.26, 914)), snow, at(0.0, 7.4, -25.0))
+
+    let bay = r.add_mesh(swag(3.6, 0.62, 21))
+    let long = r.add_mesh(swag(9.0, 1.05, 22))
+    let vine = r.add_mesh(fir(13.6, 620.0, 23, |t| {
+        let (s, c) = (t * std.f32.TAU * 3.0).sin_cos()
+        crimson.vec3(s * 0.6, t * 4.75, c * 0.6)
+    }, |_t| 0.15))
+    let big = r.add_mesh(drop(0.13))
+    let small = r.add_mesh(drop(0.08))
+    let ball = r.add_mesh(crimson.sphere(0.085, 32))
+    let lamp = r.add_mesh(crimson.sphere(0.021, 10))
+
+    for i in 0u32..9 {
+        let z = 10.0 - i.to_f32() * 4.0
+        for side in [-1.0f32, 1.0] {
+            let x = side * 5.0
+            quiet(mut r, r.spawn(foot_cap, snow, at(x, 0.35, z)))
+            if side > 0.0 && i == 3 { continue }
+            let bare = i == 8 || (side > 0.0 && i == 2)
+            if bare { quiet(mut r, r.spawn(plate_cap, snow, at(x, 6.02, z))) }
+            // Garlands wind up every other column.
+            if i % 2 == 1 {
+                let turn = i.to_f32() * 1.3 + side
+                let _ = r.spawn(vine, needles, turned(crimson.vec3(x, 0.55, z), turn, 1.0))
+                for k in 0u32..44 {
+                    let t = (k.to_f32() + dice.roll() * 0.6) / 44.0
+                    let (s, c) = (t * std.f32.TAU * 3.0 + turn).sin_cos()
+                    let p = crimson.vec3(x + s * 0.74, 0.55 + t * 4.75, z + c * 0.74)
+                    if k % 6 == 3 { let _ = r.spawn(ball, if k % 4 == 1 { gilt } else { lacquer }, crimson.Mat4.translation(p)) }
+                    quiet(mut r, r.spawn(lamp, bulb, crimson.Mat4.translation(p.add(dice.direction().scale(0.05)))))
+                }
+            }
+            if bare { continue }
+            quiet(mut r, r.spawn(beam_cap, snow, at(x, 6.8, z - 2.0)))
+            // One swag per bay on the inner face of the architrave.
+            let hook = crimson.vec3(x - side * 0.72, 6.1, z - 2.0)
+            let _ = r.spawn(bay, needles, turned(hook, std.f32.HALF_PI, 1.0))
+            for k in 0u32..15 {
+                let t = (k.to_f32() + 0.5) / 15.0
+                let p = hook.add(crimson.vec3(side * -0.13, swag_drop(t, 0.62) - 0.06, (0.5 - t) * 3.6))
+                if k % 7 == 3 {
+                    let _ = r.spawn(small, lacquer, turned(p, dice.roll() * 6.0, 1.0))
+                } else {
+                    quiet(mut r, r.spawn(lamp, bulb, crimson.Mat4.translation(p.add(dice.direction().scale(0.07)))))
+                }
+            }
+            let _ = r.spawn(big, lacquer, turned(hook.add(crimson.vec3(side * -0.05, -0.74, 0.0)), dice.roll() * 6.0, 1.0))
+        }
+        if i == 3 || i == 6 { continue }
+        quiet(mut r, r.spawn(cross_cap, snow, at(0.0, 7.36, z)))
+        // Long swags under the cross beams, a heavy drop at the lowest point.
+        if i > 0 && i < 6 {
+            let hook = crimson.vec3(0.0, 6.92, z + 0.42)
+            let _ = r.spawn(long, needles, crimson.Mat4.translation(hook))
+            for k in 0u32..37 {
+                let t = (k.to_f32() + 0.5) / 37.0
+                let p = hook.add(crimson.vec3((t - 0.5) * 9.0, swag_drop(t, 1.05) - 0.08, 0.13))
+                if k % 6 == 3 {
+                    let _ = r.spawn(if k == 15 || k == 21 { big } else { small }, if k % 4 == 1 { gilt } else { lacquer }, turned(p, dice.roll() * 6.0, 1.15))
+                } else {
+                    quiet(mut r, r.spawn(lamp, bulb, crimson.Mat4.translation(p.add(dice.direction().scale(0.08)))))
+                }
+            }
+            let _ = r.add_light(crimson.Light { position: hook.add(crimson.vec3(0.0, -1.3, 0.3)), color: crimson.vec3(1.0, 0.6, 0.27), intensity: 2.6, range: 7.0, radius: 0.5 })
+        }
+    }
+
+    // The tree behind the altar: whorls of boughs, each a needled branch.
+    let foot = crimson.vec3(0.0, 0.0, -19.9)
+    let bough = r.add_mesh(fir(1.0, 620.0, 31, |t| crimson.vec3(0.0, 0.16 * t * t - 0.2 * t, t), |t| 0.2 * (1.0 - t * 0.6)))
+    let _ = r.spawn(r.add_mesh(crimson.cylinder(0.17, 0.02, 6.6, 16)), bark, crimson.Mat4.translation(foot.add(crimson.vec3(0.0, 3.3, 0.0))))
+    for k in 0u32..330 {
+        let t = (k.to_f32() + 0.5) / 330.0
+        let level = 0.5 + 6.1 * (1.0 - (1.0 - t).sqrt() * 1.0)
+        let reach = 2.75 * (1.0 - (level - 0.5) / 6.25) + 0.12
+        let yaw = k.to_f32() * 2.39996
+        let (s, c) = yaw.sin_cos()
+        let turn = crimson.Quat.axis_angle(crimson.UP, yaw)
+        let at_level = foot.add(crimson.vec3(0.0, level, 0.0))
+        let _ = r.spawn(bough, needles, crimson.Mat4.trs(at_level, turn, crimson.vec3(0.75 + reach * 0.4, 0.8 + reach * 0.35, reach)))
+        let tip = at_level.add(crimson.vec3(s * reach * 0.9, reach * -0.03, c * reach * 0.9))
+        if k % 5 == 0 {
+            let _ = r.spawn(big, if k % 3 == 0 { gilt } else { lacquer }, turned(tip, yaw, 0.9))
+        } else {
+            quiet(mut r, r.spawn(lamp, bulb, crimson.Mat4.trs(tip.add(dice.direction().scale(0.09)), crimson.Quat.axis_angle(crimson.UP, 0.0), crimson.Vec3.splat(1.7))))
+        }
+    }
+    let _ = r.spawn(r.add_mesh(drop(0.3)), star, crimson.Mat4.translation(foot.add(crimson.vec3(0.0, 7.2, 0.0))))
+    let _ = r.add_light(crimson.Light { position: foot.add(crimson.vec3(0.0, 6.9, 0.8)), color: crimson.vec3(1.0, 0.03, 0.04), intensity: 14.0, range: 7.0, radius: 0.3 })
+    for side in [-1.0f32, 1.0] {
+        let _ = r.add_light(crimson.Light { position: foot.add(crimson.vec3(side * 2.7, 1.9, 3.1)), color: crimson.vec3(1.0, 0.66, 0.36), intensity: 15.0, range: 8.0, radius: 0.5 })
+    }
+
+    // Black boxes tied in crimson around the altar.
+    let box = r.add_mesh(crimson.cuboid(crimson.vec3(1.0, 1.0, 1.0), 1.0))
+    for k in 0u32..15 {
+        let a = 0.55 + k.to_f32() / 14.0 * 5.2
+        let d = dice.between(3.1, 3.9)
+        let (s, c) = a.sin_cos()
+        let size = crimson.vec3(dice.between(0.35, 0.8), dice.between(0.25, 0.6), dice.between(0.35, 0.7))
+        let turn = crimson.Quat.axis_angle(crimson.UP, dice.roll() * 3.0)
+        let p = crimson.vec3(s * d, size.y * 0.5 + 0.01, c * d - 14.0)
+        let (paper, band) = if k % 4 == 1 { (ribbon, gilt) } else { (black, ribbon) }
+        let _ = r.spawn(box, paper, crimson.Mat4.trs(p, turn, size))
+        let _ = r.spawn(box, band, crimson.Mat4.trs(p, turn, crimson.vec3(0.075, size.y + 0.014, size.z + 0.014)))
+        let _ = r.spawn(box, band, crimson.Mat4.trs(p, turn, crimson.vec3(size.x + 0.014, size.y + 0.014, 0.075)))
+    }
+
+    // Candles on the altar steps and at the feet of the columns.
+    let stick = r.add_mesh(crimson.cylinder(0.055, 0.05, 1.0, 20))
+    let flame = r.add_mesh(crimson.sphere(0.022, 14))
+    let candles = Candles { stick, wax, flame, wick }
+    for k in 0u32..22 {
+        let (s, c) = (k.to_f32() / 22.0 * std.f32.TAU + dice.roll() * 0.12).sin_cos()
+        candles.light(mut r, crimson.vec3(s * 2.25, 0.3, c * 2.25 - 14.0), dice.between(0.12, 0.42))
+    }
+    for i in 0u32..8 {
+        let z = 10.0 - i.to_f32() * 4.0
+        for side in [-1.0f32, 1.0] {
+            if side > 0.0 && i == 3 { continue }
+            let p = crimson.vec3(side * 4.05, 0.05, z)
+            for _ in 0..5 { candles.light(mut r, p.add(crimson.vec3(dice.between(-0.22, 0.12), 0.0, dice.between(-0.4, 0.4))), dice.between(0.18, 0.55)) }
+            let light = crimson.Light { position: p.add(crimson.vec3(side * -0.1, 0.72, 0.0)), color: crimson.vec3(1.0, 0.5, 0.18), intensity: 1.7, range: 4.0, radius: 0.12 }
+            scene.flames.push((r.add_light(light), light))
+        }
+    }
+
+    // Falling snow, already in the air on the first frame.
+    let dot = r.add_texture(crimson.TextureData.generate(64, |u, v| {
+        let d = ((u - 0.5) * (u - 0.5) + (v - 0.5) * (v - 0.5)).sqrt() * 2.0
+        [1.0, 1.0, 1.0, 1.0 - smooth(0.35, 0.95, d)]
+    }), .Color)?
+    let flakes = crimson.Emitter {
+        map: dot,
+        position: crimson.vec3(0.0, 6.0, 0.0), radius: 17.0, spread: 3.1, rate: 5200.0, lifetime: crimson.vec2(4.0, 8.0), speed: crimson.vec2(0.05, 0.3),
+        acceleration: crimson.vec3(0.12, -0.55, 0.05), drag: 0.6, turbulence: 0.7, size: crimson.vec2(0.018, 0.022),
+        color: crimson.vec3(0.95, 0.97, 1.0), color_end: crimson.vec3(0.95, 0.97, 1.0), alpha: crimson.vec2(0.9, 0.7), softness: 0.02,
+    }
+    r.burst(r.add_emitter(flakes, 48_000), 30_000)
+}

@@ -162,13 +162,16 @@ pub fn sparks(o: Options, mut r: crimson.Renderer) -> Scene needs { crimson.Gl }
 
 /// A ruined temple at golden hour: columns, braziers, banners, cypresses and boulders.
 pub fn temple(o: Options, mut r: crimson.Renderer) -> Scene needs { crimson.Gl } fails { image.Error } {
+    let yule = o.scene == "yule"
     let slab = r.add_material(add_surface(mut r, slabs(), 1.0)?)
     let stone = add_surface(mut r, limestone(), 1.0)?
     let lime = r.add_material(stone)
     let iron = r.add_material(add_surface(mut r, rusty_iron(), 1.0)?)
     let veined = r.add_material(add_surface(mut r, marble(), 1.0)?)
     let gold = r.add_material(add_surface(mut r, hammered(), 3.0)?)
-    let ground = r.add_material(add_surface(mut r, soil(), 1.0)?)
+    let earth = add_surface(mut r, soil(), 1.0)?
+    let white = crimson.vec3(0.84, 0.88, 0.95)
+    let ground = r.add_material(if yule { crimson.Material { color: white, roughness: 0.75, normal_strength: 0.35, normal_map: earth.normal_map, uv_scale: earth.uv_scale } } else { earth })
     let rock = r.add_material(crimson.Material { color: crimson.vec3(0.75, 0.72, 0.7), uv_scale: crimson.vec2(2.0, 1.0), ..stone })
     let leaves = r.add_material(crimson.Material {
         color: crimson.vec3(0.8, 0.9, 0.7), roughness: 0.62,
@@ -284,7 +287,15 @@ pub fn temple(o: Options, mut r: crimson.Renderer) -> Scene needs { crimson.Gl }
     // Vegetation and boulders on the slopes.
     let dice = Dice { state: 77 }
     let trees: Vec<crimson.MeshId> = []
-    for k in 0u32..3 { trees.push(r.add_mesh(cypress(6.5 + k.to_f32() * 1.2, 1.15, 420, 9 + k))) }
+    for k in 0u32..3 { trees.push(r.add_mesh(if yule { fir_tree(6.8 + k.to_f32() * 1.2, 9 + k, false) } else { cypress(6.5 + k.to_f32() * 1.2, 1.15, 420, 9 + k) })) }
+    let frost: Vec<crimson.MeshId> = []
+    let caps: Vec<crimson.MeshId> = []
+    let snow = r.add_material(crimson.Material { color: white, roughness: 0.75, double_sided: true, model: .Foliage(0.15) })
+    let pine = r.add_material(crimson.Material { color: crimson.vec3(0.03, 0.075, 0.04), roughness: 0.6, double_sided: true, model: .Foliage(0.3) })
+    if yule {
+        for k in 0u32..3 { frost.push(r.add_mesh(fir_tree(6.8 + k.to_f32() * 1.2, 9 + k, true))) }
+        for k in 0u32..4 { caps.push(r.add_mesh(boulder_cap(100 + k, 48))) }
+    }
     let trunk = r.add_mesh(crimson.cylinder(0.22, 0.08, 4.0, 12))
     for i in 0u32..220 {
         let (s, c) = (dice.roll() * std.f32.TAU).sin_cos()
@@ -294,7 +305,9 @@ pub fn temple(o: Options, mut r: crimson.Renderer) -> Scene needs { crimson.Gl }
         if x.abs() < 11.5 && z > -32.0 && z < 40.0 { continue }
         let k = dice.between(0.8, 1.5)
         let p = crimson.vec3(x, ground_height(x, z) - 0.1, z)
-        let _ = r.spawn(trees[(i % 3).to_u64()], leaves, turned(p, dice.roll() * 6.28, k))
+        let stand = turned(p, dice.roll() * 6.28, k)
+        let _ = r.spawn(trees[(i % 3).to_u64()], if yule { pine } else { leaves }, stand)
+        if yule { quiet(mut r, r.spawn(frost[(i % 3).to_u64()], snow, stand)) }
         let _ = r.spawn(trunk, bark, turned(p.add(crimson.vec3(0.0, 1.8 * k, 0.0)), 0.0, k))
     }
     let rocks: Vec<crimson.MeshId> = []
@@ -306,8 +319,11 @@ pub fn temple(o: Options, mut r: crimson.Renderer) -> Scene needs { crimson.Gl }
         let z = c * d - 6.0
         if x.abs() < 9.0 && z > -29.0 && z < 17.0 { continue }
         let size = 0.12 + dice.roll().pow(7.0) * 3.2
-        let turn = crimson.Quat.axis_angle(dice.direction(), dice.roll() * 6.28)
-        let _ = r.spawn(rocks[(i % 4).to_u64()], rock, crimson.Mat4.trs(crimson.vec3(x, ground_height(x, z) + size * 0.2, z), turn, crimson.vec3(size, size, size)))
+        let axis = dice.direction()
+        let turn = crimson.Quat.axis_angle(if yule { crimson.UP } else { axis }, dice.roll() * 6.28)
+        let stand = crimson.Mat4.trs(crimson.vec3(x, ground_height(x, z) + size * 0.2, z), turn, crimson.Vec3.splat(size))
+        let _ = r.spawn(rocks[(i % 4).to_u64()], rock, stand)
+        if yule { quiet(mut r, r.spawn(caps[(i % 4).to_u64()], snow, stand)) }
     }
 
     r.environment.fog_density = 0.012
@@ -315,6 +331,7 @@ pub fn temple(o: Options, mut r: crimson.Renderer) -> Scene needs { crimson.Gl }
     r.environment.fog_color = crimson.vec3(1.0, 0.97, 0.92)
     r.environment.fog_anisotropy = 0.7
     r.environment.sun_radius = 0.5
+    if yule { decorate(mut r, mut scene)? }
     scene
 }
 

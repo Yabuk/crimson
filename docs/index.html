@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Crimson: a real-time renderer in Blood</title>
+<meta name="description" content="A GPU-driven real-time renderer written in Blood, made to sit under a game engine. OpenGL 4.6, no C.">
+<meta name="theme-color" content="#0a0809">
+<meta property="og:title" content="Crimson">
+<meta property="og:description" content="A GPU-driven real-time renderer written in Blood.">
+<meta property="og:image" content="https://yabuk.github.io/crimson/img/card.jpg">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M4 19a12 12 0 0 1 24 0z' fill='%23dc1f3a'/%3E%3Cpath d='M4 22h24M8 26h16' stroke='%23dc1f3a' stroke-width='2'/%3E%3C/svg%3E">
+<link rel="preload" href="fonts/OpenMono-Regular-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/OpenMono-ExtraBold-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#main">skip to content</a>
+
+<header class="hero" id="top">
+  <div class="view" aria-hidden="true">
+    <img id="still" src="img/day/yule-20.webp" alt="">
+    <canvas id="day"></canvas>
+  </div>
+
+  <nav class="bar" aria-label="Main">
+    <a class="mark" href="#top" aria-label="Crimson, top of page">
+      <svg viewBox="0 0 32 32" width="26" height="26" aria-hidden="true">
+        <clipPath id="horizon"><rect width="32" height="20"/></clipPath>
+        <g clip-path="url(#horizon)"><circle id="sun" cx="16" cy="19" r="11"/></g>
+        <path d="M3 22.5h26M8 27h16"/>
+      </svg>
+      <span>crimson</span>
+    </a>
+    <div class="links">
+      <a href="#speed">speed</a>
+      <a href="#frame">frame</a>
+      <a href="#use">code</a>
+      <a href="https://github.com/Yabuk/crimson">GitHub</a>
+    </div>
+  </nav>
+
+  <div class="pitch">
+    <h1>A real-time renderer, written in Blood.</h1>
+    <p>Made to sit under a game engine. The GPU does the culling, the lighting and the snow. OpenGL 4.6, no C.</p>
+    <div class="run">
+      <code id="cmd">blood run crimson.demo.main --release -- --window</code>
+      <button type="button" class="copy" data-copy="cmd">copy</button>
+    </div>
+    <p class="fine">Needs Blood 0.0.19 and Linux or WSL2 with an OpenGL 4.6 driver.</p>
+  </div>
+
+  <div class="time">
+    <div class="scenes" role="group" aria-label="Scene">
+      <button type="button" data-scene="yule" aria-pressed="true">yule</button>
+      <button type="button" data-scene="temple" aria-pressed="false">temple</button>
+    </div>
+    <label for="hour">time of day <output id="clock" for="hour">18:00</output></label>
+    <input id="hour" type="range" min="0" max="1" step="0.001" value="0.87" aria-valuetext="18:00">
+    <button type="button" id="play">play the day</button>
+  </div>
+</header>
+
+<main id="main">
+  <section id="speed">
+    <div class="side">
+      <h2>speed</h2>
+      <p>Wall time per frame at 1920×1080 with everything on. The dashed line is 60 frames per second.</p>
+      <p>Measured on an RTX 4060 Laptop under WSL2, where OpenGL runs on top of Direct3D 12.</p>
+    </div>
+    <div class="body">
+      <div class="tabs" role="tablist" aria-label="Measurements">
+        <button role="tab" id="t-scenes" aria-controls="p-scenes" aria-selected="true">scenes</button>
+        <button role="tab" id="t-grid" aria-controls="p-grid" aria-selected="false" tabindex="-1">spheres</button>
+      </div>
+      <div role="tabpanel" id="p-scenes" aria-labelledby="t-scenes">
+        <ul class="bars">
+          <li style="--ms:7.8"><b>temple, inside</b><span>451 k triangles, 7 lights</span><i></i><em>7.8 ms</em></li>
+          <li style="--ms:5.9"><b>same view, upsampled</b><span>drawn at 60% resolution</span><i></i><em>5.9 ms</em></li>
+          <li style="--ms:7.1"><b>temple, outside</b><span>573 k triangles, 7 lights</span><i></i><em>7.1 ms</em></li>
+          <li style="--ms:7.1"><b>sparks</b><span>1,000,000 colliding particles</span><i></i><em>7.1 ms</em></li>
+          <li style="--ms:8.9"><b>crowd</b><span>77,571 objects, 11.5 M triangles, 400 lights</span><i></i><em>8.9 ms</em></li>
+        </ul>
+      </div>
+      <div role="tabpanel" id="p-grid" aria-labelledby="t-grid" hidden>
+        <ul class="bars">
+          <li style="--ms:3.6"><b>1,000 spheres</b><span>0.6 M triangles drawn</span><i></i><em>3.6 ms</em></li>
+          <li style="--ms:4.3"><b>10,000</b><span>1.8 M triangles drawn</span><i></i><em>4.3 ms</em></li>
+          <li style="--ms:5.9"><b>50,000</b><span>5.7 M triangles drawn</span><i></i><em>5.9 ms</em></li>
+          <li style="--ms:9.3"><b>200,000</b><span>20.4 M triangles drawn</span><i></i><em>9.3 ms</em></li>
+        </ul>
+      </div>
+      <div class="pair">
+        <figure><img src="img/sparks.webp" width="1600" height="900" loading="lazy" alt="Three fountains of orange, blue and red sparks bouncing on a wet stone floor"><figcaption>sparks</figcaption></figure>
+        <figure><img src="img/crowd.webp" width="1600" height="900" loading="lazy" alt="Tens of thousands of coloured shapes stretching to the horizon"><figcaption>crowd</figcaption></figure>
+      </div>
+    </div>
+  </section>
+
+  <section id="light">
+    <div class="side">
+      <h2>light</h2>
+      <p id="fx-text">Four soft shadow cascades for the sun. Lamps and fires share a cached pool of shadow maps.</p>
+    </div>
+    <div class="body">
+      <div class="tabs" role="group" aria-label="Effect">
+        <button type="button" data-fx="shadows" aria-pressed="true">sun shadows</button>
+        <button type="button" data-fx="indirect" aria-pressed="false">bounced light</button>
+        <button type="button" data-fx="fog" aria-pressed="false">fog</button>
+      </div>
+      <div class="compare" style="--cut:50%">
+        <img id="fx-on" src="img/shadows-on.webp" width="1600" height="900" alt="The temple with sun shadows">
+        <img id="fx-off" src="img/shadows-off.webp" width="1600" height="900" alt="The same view without them">
+        <span class="tag off">off</span><span class="tag on">on</span>
+        <input type="range" min="0" max="100" value="50" aria-label="Move the line between off and on">
+      </div>
+    </div>
+  </section>
+
+  <figure class="wide">
+    <img src="img/yule-outside.webp" width="1920" height="1080" loading="lazy" alt="The temple from outside in late sun, with snow on the beams, firs and boulders">
+    <figcaption>The Yule temple from outside. Every texture, needle and snowdrift is generated by the demo.</figcaption>
+  </figure>
+
+  <section id="frame">
+    <div class="side">
+      <h2>frame</h2>
+      <p>What happens between two presents.</p>
+    </div>
+    <div class="body">
+      <ol class="steps">
+        <li><b>upload</b><span>Whatever changed goes up in one buffer. A compute shader puts it in place.</span></li>
+        <li><b>cull</b><span>Every object is tested on the GPU against the view and last frame’s depth, then gets a level of detail.</span></li>
+        <li><b>draw</b><span>One indirect call for each class of material, so the CPU cost stays flat as the scene grows.</span></li>
+        <li><b>shadow</b><span>Four cascades for the sun. Local shadow maps are redrawn only when something near them moves.</span></li>
+        <li><b>light</b><span>Lights are sorted into 16×9×24 clusters. The sky is a physically based atmosphere.</span></li>
+        <li><b>gather</b><span>Ambient occlusion, one bounce of light, reflections and volumetric fog.</span></li>
+        <li><b>blend</b><span>Glass in any order, then particles that live entirely on the GPU.</span></li>
+        <li><b>finish</b><span>Temporal antialiasing that also upsamples, bloom, exposure, tone mapping.</span></li>
+      </ol>
+    </div>
+  </section>
+
+  <section id="use">
+    <div class="side">
+      <h2>code</h2>
+      <p>A gold ball under a lamp. Handles stay safe to use after the thing they point to is gone.</p>
+      <p><a href="https://github.com/Yabuk/crimson#using-it">the full loop, with a window</a></p>
+    </div>
+    <div class="body">
+<pre tabindex="0"><code><u>let</u> r = crimson.<b>Renderer.new</b>(crimson.Config { width: 1280, height: 720 })?
+r.environment.sun = crimson.<b>vec3</b>(0.4, 0.6, 0.3)
+
+<u>let</u> ball = r.<b>add_mesh</b>(crimson.<b>sphere</b>(0.5, 64))
+<u>let</u> gold = r.<b>add_material</b>(crimson.Material {
+    color: crimson.<b>vec3</b>(1.0, 0.78, 0.34), metallic: 1.0, roughness: 0.25,
+})
+<u>let</u> hero = r.<b>spawn</b>(ball, gold, crimson.IDENTITY)
+<u>let</u> _ = r.<b>add_light</b>(crimson.Light {
+    position: crimson.<b>vec3</b>(2.0, 2.0, 1.0), intensity: 30.0, shadows: <u>true</u>,
+})
+
+<s>// each frame</s>
+r.<b>set_transform</b>(hero, crimson.Mat4.<b>translation</b>(crimson.<b>vec3</b>(t.<b>sin</b>(), 0.0, 0.0)))
+r.<b>render</b>(camera, 1.0 / 60.0)
+r.<b>present</b>(1280, 720)</code></pre>
+      <p class="after">Also in the box: glTF with skinning and blended animation, a debug overlay, picking, and GPU timings for every pass.</p>
+    </div>
+  </section>
+
+  <section id="limits">
+    <div class="side">
+      <h2>limits</h2>
+      <p>Worth knowing before you build on it.</p>
+    </div>
+    <div class="body">
+      <ul class="plain">
+        <li>Tested on one machine. Native NVIDIA and AMD drivers are untried.</li>
+        <li>Linux only, through EGL and X11. WSL2 works.</li>
+        <li>Reflections and bounced light only know what is on screen.</li>
+        <li>No refraction, decals or ray tracing yet.</li>
+      </ul>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <img src="img/yule-altar.webp" width="1920" height="1080" loading="lazy" alt="A marble sphere in a golden ring, surrounded by candles and black gifts tied in crimson, with a decorated fir behind">
+  <div class="end">
+    <p class="license"><b>MITNC-1.0.</b> MIT for everyone except Anthropic. Source-available, not OSI open source.</p>
+    <p><a href="https://github.com/Yabuk/crimson">GitHub</a> <a href="https://github.com/Yabuk/crimson/blob/main/LICENSE">license</a> <a href="https://blood-lang.org">Blood</a></p>
+    <p class="fine">Every picture on this page came out of Crimson. Set in <a href="https://openmono.com">OpenMono</a>. An independent project, not made by Anomaly.</p>
+  </div>
+</footer>
+<script src="site.js"></script>
+</body>
+</html>

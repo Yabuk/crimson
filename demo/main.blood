@@ -20,6 +20,8 @@ pub struct Options {
     glide: f32 = 0.0
     /// Features to switch off, separated by commas.
     off: str = ""
+    /// Hours to render one after another, separated by commas; `out` gets a number for each.
+    hours: str = ""
     /// glTF file for the gltf scene.
     model: str = ""
     /// Stop the window after this many frames; 0 runs until closed.
@@ -27,9 +29,10 @@ pub struct Options {
 }
 
 priv const USAGE: str = "crimson demo
-  --scene temple|materials|crowd|sparks|grid|gltf
+  --scene temple|yule|materials|crowd|sparks|grid|gltf
   --view N                         camera preset
   --hour H                         time of day, 0-24
+  --hours A,B,C                    one image per hour: --out day.png writes day-00.png, day-01.png...
   --size WxH    --scale S          output size, internal resolution fraction
   --out FILE.png --frames N        render N frames without a window and save the last
   --bench                          print per-pass GPU times
@@ -59,6 +62,7 @@ priv fn parse(args: [str]) -> Options {
             "--model" => { o.model = next.clone() }
             "--off" => { o.off = next.clone() }
             "--count" => { o.count = (std.text.parse_u64(next) ?? 100_000).to_u32() }
+            "--hours" => { o.hours = next.clone() }
             "--out" => { o.out = next.clone() }
             "--size" => {
                 let at = next.find("x") ?? 0
@@ -170,7 +174,23 @@ priv fn show(o: Options) needs { crimson.Gpu, std.sys.Clock, std.sys.Fs, std.sys
         let s = r.stats
         std.sys.Stdio.write_out("entities ${s.entities}, drawn ${s.visible}, triangles ${s.triangles}, lights ${s.lights}\n")?
     }
-    if o.out != "" {
+    if o.hours != "" && o.out.ends_with(".png") {
+        let stem = o.out[0..o.out.len() - 4].clone()
+        let n: u32 = 0
+        for text in o.hours.split(",") {
+            set_time(mut r, (std.num.parse_f64(text) ?? 12.0).to_f32())
+            r.cut()
+            for f in 0..o.frames {
+                scene.animate(mut r, (o.frames + f).to_f32() / 60.0)
+                r.render(scene.camera, 1.0 / 60.0)
+                device.flush()
+            }
+            let path = "$stem-${if n < 10 { "0" } else { "" }}$n.png"
+            std.sys.Fs.write(path, r.screenshot()?)?
+            n += 1
+        }
+        std.sys.Stdio.write_out("wrote $n images\n")?
+    } else if o.out != "" {
         std.sys.Fs.write(o.out, r.screenshot()?)?
         std.sys.Stdio.write_out("wrote ${o.out}\n")?
     }
