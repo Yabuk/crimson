@@ -29,6 +29,8 @@ pub extern service Gl {
     fn create_buffers(n: i32, @ptr mut out: [u32]) = "glCreateBuffers";
     fn delete_buffers(n: i32, @ptr ids: [u32]) = "glDeleteBuffers";
     fn buffer_storage(b: u32, size: i64, @ptr data: Option<[u8]>, flags: u32) = "glNamedBufferStorage";
+    fn buffer_filled_u32(b: u32, size: i64, @ptr data: [u32], flags: u32) = "glNamedBufferStorage";
+    fn buffer_filled_f32(b: u32, size: i64, @ptr data: [f32], flags: u32) = "glNamedBufferStorage";
     fn buffer_sub_u8(b: u32, off: i64, size: i64, @ptr data: [u8]) = "glNamedBufferSubData";
     fn buffer_sub_u32(b: u32, off: i64, size: i64, @ptr data: [u32]) = "glNamedBufferSubData";
     fn buffer_sub_f32(b: u32, off: i64, size: i64, @ptr data: [f32]) = "glNamedBufferSubData";

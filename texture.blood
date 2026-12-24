@@ -92,19 +92,34 @@ priv fn pool_add(mut p: TexturePool, data: TextureData, kind: TextureKind) -> Te
     pool_upload(mut p, class, size, data.pixels, kind)
 }
 
+/// Move an array of textures into one with `layers` layers.
+priv fn pool_grow(mut p: TexturePool, slot: u64, layers: u32) needs { Gl } {
+    let size = CLASS_SIZES[slot % 4]
+    let old = p.arrays[slot]
+    let grown = new_material_array(slot, layers)
+    for level in 0..old.levels {
+        let s = std.num.max(size >> level, 1).to_i32()
+        Gl.copy_image(old.id, GL_TEXTURE_2D_ARRAY, level.to_i32(), 0, 0, 0, grown.id, GL_TEXTURE_2D_ARRAY, level.to_i32(), 0, 0, 0, s, s, old.depth.to_i32())
+    }
+    old.free()
+    p.arrays[slot] = grown
+}
+
+/// Make the arrays for textures `size` texels wide at least `colors` and `datas` layers deep.
+fn pool_room(mut p: TexturePool, size: u32, colors: u32, datas: u32) needs { Gl } {
+    let class: u64 = 0
+    while class < 3 && CLASS_SIZES[class] < size { class += 1 }
+    for (slot, layers) in [(class, colors), (class + 4, datas)] {
+        let deep = p.arrays[slot].depth
+        while deep < layers { deep *= 2 }
+        if deep > p.arrays[slot].depth { pool_grow(mut p, slot, deep) }
+    }
+}
+
 priv fn pool_upload(mut p: TexturePool, class: u64, size: u32, pixels: [u8], kind: TextureKind) -> TextureId needs { Gl } {
     let slot = if kind is .Color { class } else { class + 4 }
     let layer = p.layers[slot].alloc(1)
-    if layer >= p.arrays[slot].depth {
-        let old = p.arrays[slot]
-        let grown = new_material_array(slot, old.depth * 2)
-        for level in 0..old.levels {
-            let s = std.num.max(size >> level, 1).to_i32()
-            Gl.copy_image(old.id, GL_TEXTURE_2D_ARRAY, level.to_i32(), 0, 0, 0, grown.id, GL_TEXTURE_2D_ARRAY, level.to_i32(), 0, 0, 0, s, s, old.depth.to_i32())
-        }
-        old.free()
-        p.arrays[slot] = grown
-    }
+    if layer >= p.arrays[slot].depth { pool_grow(mut p, slot, p.arrays[slot].depth * 2) }
     let array = p.arrays[slot]
     Gl.texture_sub_3d(array.id, 0, 0, 0, layer.to_i32(), size.to_i32(), size.to_i32(), 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels)
     // Mips for this layer alone, through a view.

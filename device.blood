@@ -102,16 +102,24 @@ pub fn Device.messages(_d: Device) -> Vec<str> needs { Gl } {
 pub struct Buffer {
     pub id: u32
     pub size: u64
+    /// The CPU cannot write into it in place: writes go through a buffer of their own that the GPU copies from.
+    pub fixed: bool
 }
 
 /// An uninitialized-to-zero buffer of `size` bytes.
-pub fn Buffer.new(size: u64) -> Buffer needs { Gl } {
+pub fn Buffer.new(size: u64) -> Buffer needs { Gl } { Buffer.zeroed(size, false) }
+
+/// Like `new`, for large pools that draws read while more is added. Writing into such a buffer in place
+/// can stall for hundreds of milliseconds, or move it out of video memory; a copy made on the GPU's side does neither.
+pub fn Buffer.fixed(size: u64) -> Buffer needs { Gl } { Buffer.zeroed(size, true) }
+
+priv fn Buffer.zeroed(size: u64, fixed: bool) -> Buffer needs { Gl } {
     let ids: [u32; 1] = [0]
     Gl.create_buffers(1, mut ids)
     let bytes = std.num.max(size, 16)
-    Gl.buffer_storage(ids[0], bytes.to_i64(), .None, GL_DYNAMIC_STORAGE_BIT)
+    Gl.buffer_storage(ids[0], bytes.to_i64(), .None, if fixed { 0 } else { GL_DYNAMIC_STORAGE_BIT })
     Gl.buffer_clear(ids[0], GL_R32UI, 0, (bytes & ~3).to_i64(), GL_RED_INTEGER, GL_UNSIGNED_INT, .None)
-    Buffer { id: ids[0], size: bytes }
+    Buffer { id: ids[0], size: bytes, fixed }
 }
 
 pub fn Buffer.free(b: Buffer) needs { Gl } {
@@ -123,7 +131,7 @@ pub fn Buffer.free(b: Buffer) needs { Gl } {
 /// its bindings (VAOs) must be refreshed.
 pub fn Buffer.reserve(mut b: Buffer, need: u64) -> bool needs { Gl } {
     if need <= b.size { return false }
-    let bigger = Buffer.new(std.num.max(b.size * 2, need))
+    let bigger = Buffer.zeroed(std.num.max(b.size * 2, need), b.fixed)
     Gl.buffer_copy(b.id, bigger.id, 0, 0, b.size.to_i64())
     b.free()
     b = bigger
@@ -131,11 +139,25 @@ pub fn Buffer.reserve(mut b: Buffer, need: u64) -> bool needs { Gl } {
 }
 
 pub fn Buffer.write_u32(b: Buffer, byte_offset: u64, data: [u32]) needs { Gl } {
-    if data.len() > 0 { Gl.buffer_sub_u32(b.id, byte_offset.to_i64(), (data.len() * 4).to_i64(), data) }
+    if data.len() == 0 { return }
+    let bytes = (data.len() * 4).to_i64()
+    if !b.fixed { Gl.buffer_sub_u32(b.id, byte_offset.to_i64(), bytes, data); return }
+    let ids: [u32; 1] = [0]
+    Gl.create_buffers(1, mut ids)
+    Gl.buffer_filled_u32(ids[0], bytes, data, 0)
+    Gl.buffer_copy(ids[0], b.id, 0, byte_offset.to_i64(), bytes)
+    Gl.delete_buffers(1, ids)
 }
 
 pub fn Buffer.write_f32(b: Buffer, byte_offset: u64, data: [f32]) needs { Gl } {
-    if data.len() > 0 { Gl.buffer_sub_f32(b.id, byte_offset.to_i64(), (data.len() * 4).to_i64(), data) }
+    if data.len() == 0 { return }
+    let bytes = (data.len() * 4).to_i64()
+    if !b.fixed { Gl.buffer_sub_f32(b.id, byte_offset.to_i64(), bytes, data); return }
+    let ids: [u32; 1] = [0]
+    Gl.create_buffers(1, mut ids)
+    Gl.buffer_filled_f32(ids[0], bytes, data, 0)
+    Gl.buffer_copy(ids[0], b.id, 0, byte_offset.to_i64(), bytes)
+    Gl.delete_buffers(1, ids)
 }
 
 /// Synchronous read-back; for tests and tools, not for the frame loop.
