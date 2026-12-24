@@ -1,0 +1,178 @@
+namespace crimson
+
+/// Flat letters of one font at one size, drawn once into a texture for the overlay. Make them for the size they are shown at: then every texel is a
+/// pixel of the screen and they are as sharp as it is.
+pub struct Letters {
+    /// Pixels per em.
+    pub size: f32
+    texture: TextureId
+    side: f32
+    /// Index into `cells` for every character below `CODES`, 0 for none.
+    slots: Vec<u16>
+    cells: Vec<Cell>
+}
+
+/// Where a letter is in the texture, and where its corner goes, in pixels from the pen; Y goes down.
+@derive(Copy)
+priv struct Cell { x: u32, y: u32, wide: u32, high: u32, left: f32, top: f32, advance: f32 }
+
+/// Everything up to the arrows. Letters beyond are not drawn.
+const CODES: u64 = 0x2200
+/// Lines sampled in each row of pixels; along a line the coverage is exact.
+const FINE: u64 = 5
+
+/// How much of every pixel lies inside the contours, which are in pixels with Y down. Where contours overlap it is still inside.
+priv fn coverage(lines: [Vec<Vec2>], wide: u64, high: u64) -> Vec<f32> {
+    let out: Vec<f32> = [0.0f32 for _ in 0..wide * high]
+    for row in 0..high * FINE {
+        let y = (row.to_f32() + 0.5) / FINE.to_f32()
+        let hits: Vec<(f32, i32)> = []
+        for line in lines {
+            for i in 0..line.len() {
+                let (a, b) = (line[i], line[(i + 1) % line.len()])
+                if (a.y <= y) == (b.y <= y) { continue }
+                hits.push((a.x + (y - a.y) / (b.y - a.y) * (b.x - a.x), if a.y <= y { 1 } else { -1 }))
+            }
+        }
+        // There are only a few, so sorting them in place is quick.
+        for i in 1..std.num.max(hits.len(), 1) {
+            let k = i
+            while k > 0 && hits[k - 1].0 > hits[k].0 { let t = hits[k]; hits[k] = hits[k - 1]; hits[k - 1] = t; k -= 1 }
+        }
+        let inside: i32 = 0
+        for i in 0..hits.len() {
+            inside += hits[i].1
+            if inside == 0 || i + 1 == hits.len() { continue }
+            let (from, to) = (hits[i].0.max(0.0), hits[i + 1].0.min(wide.to_f32()))
+            let x = from.floor()
+            while x < to {
+                let share = (to.min(x + 1.0) - from.max(x)).max(0.0)
+                out[row / FINE * wide + x.to_u64()] += share / FINE.to_f32()
+                x += 1.0
+            }
+        }
+    }
+    out
+}
+
+/// Draw the characters of `alphabet` at `size` pixels per em. The texture is white with the letters in its alpha channel: add it to a renderer as
+/// `TextureKind.Color` and hand the id to `Letters.on`.
+pub fn Font.letters(f: Font, size: f32, alphabet: str) -> (TextureData, Letters) {
+    let k = size / f.units
+    let l = Letters { size, texture: NO_TEXTURE, side: 0.0, slots: [0u16 for _ in 0..CODES], cells: [Cell { x: 0, y: 0, wide: 0, high: 0, left: 0.0, top: 0.0, advance: 0.0 }] }
+    let drawn: Vec<Vec<f32>> = [[]]
+    for c in alphabet.chars() {
+        if c.to_u64() >= CODES || l.slots[c.to_u64()] != 0 { continue }
+        let g = f.glyph(c)
+        if g == 0 { continue }
+        let lines: Vec<Vec<Vec2>> = []
+        f.outline(g, vec2(0.0, 0.0), 0, mut lines)
+        let (x0, y0, x1, y1) = (1.0e9f32, 1.0e9f32, -1.0e9f32, -1.0e9f32)
+        for line in mut lines {
+            for p in mut line {
+                p = vec2(p.x * k, -p.y * k)
+                x0 = x0.min(p.x)
+                y0 = y0.min(p.y)
+                x1 = x1.max(p.x)
+                y1 = y1.max(p.y)
+            }
+        }
+        let (left, top) = if x1 > x0 { (x0.floor(), y0.floor()) } else { (0.0f32, 0.0f32) }
+        let (wide, high) = if x1 > x0 { ((x1.ceil() - left).to_u32(), (y1.ceil() - top).to_u32()) } else { (0u32, 0u32) }
+        for line in mut lines { for p in mut line { p = vec2(p.x - left, p.y - top) } }
+        l.slots[c.to_u64()] = l.cells.len().to_u16()
+        l.cells.push(Cell { x: 0, y: 0, wide, high, left, top, advance: f.advance(g) * k })
+        drawn.push(coverage(lines, wide.to_u64(), high.to_u64()))
+    }
+    // Rows from the top, in the smallest square they fit in, with an empty pixel around each.
+    let side: u32 = 256
+    while !l.place(side) && side < 2048 { side *= 2 }
+    l.side = side.to_f32()
+    let pixels: Vec<u8> = [255u8 for _ in 0..side.to_u64() * side.to_u64() * 4]
+    for i in 0..side.to_u64() * side.to_u64() { pixels[i * 4 + 3] = 0 }
+    for i in 1..l.cells.len() {
+        let c = l.cells[i]
+        for y in 0..c.high {
+            for x in 0..c.wide {
+                let at = ((c.y + y) * side + c.x + x).to_u64() * 4 + 3
+                if at < pixels.len() { pixels[at] = (drawn[i][(y * c.wide + x).to_u64()].min(1.0) * 255.0 + 0.5).to_u8() }
+            }
+        }
+    }
+    (TextureData { width: side, height: side, pixels }, l)
+}
+
+/// Give every letter a place in a square texture. False if they do not all fit.
+priv fn Letters.place(mut l: Letters, side: u32) -> bool {
+    let (x, y, tallest) = (1u32, 1u32, 0u32)
+    for c in mut l.cells {
+        if x + c.wide + 1 > side { x = 1; y += tallest + 1; tallest = 0 }
+        if y + c.high + 1 > side || c.wide + 2 > side { return false }
+        c.x = x
+        c.y = y
+        x += c.wide + 1
+        tallest = std.num.max(tallest, c.high)
+    }
+    true
+}
+
+/// The same letters, now that their texture is on the GPU.
+pub fn Letters.on(l: Letters, texture: TextureId) -> Letters { Letters { texture, size: l.size, side: l.side, slots: l.slots.clone(), cells: l.cells.clone() } }
+
+pub fn Letters.texture_id(l: Letters) -> TextureId { l.texture }
+
+priv fn Letters.cell(l: Letters, c: u32) -> Cell { l.cells[if c.to_u64() < CODES { l.slots[c.to_u64()].to_u64() } else { 0 }] }
+
+pub fn Letters.has(l: Letters, c: u32) -> bool { c.to_u64() < CODES && l.slots[c.to_u64()] != 0 }
+
+/// Width of a line of text, in the pixels of the texture.
+pub fn Letters.width(l: Letters, text: str) -> f32 {
+    let w: f32 = 0.0
+    for c in text.chars() { w += l.cell(c).advance }
+    w
+}
+
+/// A line of text that starts at `x` and stands on `y`, both times `zoom` like everything else here. The letters themselves are not zoomed.
+pub fn Overlay.write(mut o: Overlay, x: f32, y: f32, l: Letters, color: u32, text: str) {
+    let (pen, base) = (x * o.zoom, (y * o.zoom).round())
+    for c in text.chars() {
+        let cell = l.cell(c)
+        if cell.wide > 0 {
+            let u = [cell.x.to_f32() / l.side, cell.y.to_f32() / l.side, (cell.x + cell.wide).to_f32() / l.side, (cell.y + cell.high).to_f32() / l.side]
+            o.quad((pen + cell.left).round() / o.zoom, (base + cell.top) / o.zoom, cell.wide.to_f32() / o.zoom, cell.high.to_f32() / o.zoom, u, color, l.texture.bits)
+        }
+        pen += cell.advance
+    }
+}
+
+priv fn boxed(x0: f32, y0: f32, x1: f32, y1: f32) -> Vec<Vec2> { [vec2(x0, y0), vec2(x1, y0), vec2(x1, y1), vec2(x0, y1)] }
+
+test "coverage is exact for a box off the grid, and holes stay empty" {
+    let c = coverage([boxed(0.5, 0.0, 2.25, 1.0)], 3, 1)
+    assert (c[0] - 0.5).abs() < 0.001 && (c[1] - 1.0).abs() < 0.001 && (c[2] - 0.25).abs() < 0.001
+    let hole = boxed(1.0, 1.0, 2.0, 2.0)
+    let ring = coverage([boxed(0.0, 0.0, 3.0, 3.0), [hole[3], hole[2], hole[1], hole[0]]], 3, 3)
+    assert ring[4] == 0.0 && (ring[0] - 1.0).abs() < 0.001
+    // Two boxes on top of each other are no darker than one.
+    let twice = coverage([boxed(0.0, 0.0, 2.0, 1.0), boxed(1.0, 0.0, 3.0, 1.0)], 3, 1)
+    assert (twice[1] - 1.0).abs() < 0.001 && (twice[2] - 1.0).abs() < 0.001
+}
+
+test "letters are packed without touching, and a line is as wide as its letters" {
+    provide { std.sys.Host } {
+        let .Ok(data) = try std.sys.Fs.read("demo/OpenMono-ExtraBold.ttf") else { return }
+        let f = Font.parse(data)?
+        let (picture, l) = f.letters(28.0, "Loose Ends, 0123456789!")
+        assert picture.width == 256 && l.has(76) && !l.has(90)
+        for i in 1..l.cells.len() {
+            for k in 1..i {
+                let (a, b) = (l.cells[i], l.cells[k])
+                assert a.x >= b.x + b.wide || b.x >= a.x + a.wide || a.y >= b.y + b.high || b.y >= a.y + a.high || a.wide == 0 || b.wide == 0
+            }
+        }
+        assert (l.width("Ends") - f.width("Ends", 28.0)).abs() < 0.01
+        let ink: u64 = 0
+        for i in 0..picture.pixels.len() / 4 { if picture.pixels[i * 4 + 3] > 200 { ink += 1 } }
+        assert ink > 1000
+    }
+}

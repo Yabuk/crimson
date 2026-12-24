@@ -60,7 +60,7 @@ pub fn Font.parse(move data: Vec<u8>) -> Font fails { FontError } {
     f
 }
 
-priv fn Font.glyph(f: Font, code: u32) -> u32 {
+fn Font.glyph(f: Font, code: u32) -> u32 {
     let n = be16(f.data, f.cmap + 6).to_u64()
     let ends = f.cmap + 14
     let starts = ends + n + 2
@@ -82,7 +82,7 @@ priv fn Font.glyph(f: Font, code: u32) -> u32 {
 }
 
 /// How far the pen moves past `glyph`, in font units.
-priv fn Font.advance(f: Font, glyph: u32) -> f32 {
+fn Font.advance(f: Font, glyph: u32) -> f32 {
     be16(f.data, f.hmtx + std.num.min(glyph, f.metrics - 1).to_u64() * 4).to_f32()
 }
 
@@ -94,7 +94,7 @@ pub fn Font.width(f: Font, text: str, size: f32) -> f32 {
 }
 
 /// Append the closed contours of `glyph`, moved by `offset`, with curves flattened.
-priv fn Font.outline(f: Font, glyph: u32, offset: Vec2, depth: u32, mut out: Vec<Vec<Vec2>>) {
+fn Font.outline(f: Font, glyph: u32, offset: Vec2, depth: u32, mut out: Vec<Vec<Vec2>>) {
     let d = f.data.view_of()
     if glyph >= f.glyphs || depth > 4 { return }
     let g = glyph.to_u64()

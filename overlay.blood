@@ -21,7 +21,7 @@ pub fn rgba(r: f32, g: f32, b: f32, a: f32) -> u32 {
 
 pub const WHITE: u32 = 0xFFFF_FFFF
 
-priv fn Overlay.quad(mut o: Overlay, x: f32, y: f32, w: f32, h: f32, uv: [f32; 4], color: u32, kind: u32) {
+fn Overlay.quad(mut o: Overlay, x: f32, y: f32, w: f32, h: f32, uv: [f32; 4], color: u32, kind: u32) {
     let v: [f32; 4] = [x, y, w, h]
     for k in v { o.quads.push((k * o.zoom).to_bits()) }
     for k in uv { o.quads.push(k.to_bits()) }
