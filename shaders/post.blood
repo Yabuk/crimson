@@ -322,12 +322,14 @@ void main() {
 
 /// Screen-space quads in pixels from the top left: solid, textured or glyphs.
 pub const OVERLAY_VS: str = r#"
-struct Quad { vec4 rect; vec4 uv; uint color; uint kind; uint pad0; uint pad1; };
+struct Quad { vec4 rect; vec4 uv; uint color; uint kind; float size; float line; };
 layout(std430, binding = 8) readonly buffer Quads { Quad quads[]; };
 out gl_PerVertex { vec4 gl_Position; };
 layout(location = 0) out vec2 uv;
 layout(location = 1) out vec4 color;
 layout(location = 2) flat out uint kind;
+layout(location = 3) flat out vec4 shape;
+layout(location = 4) flat out vec2 more;
 void main() {
     Quad q = quads[gl_VertexID / 6];
     const vec2 corners[6] = vec2[6](vec2(0, 0), vec2(0, 1), vec2(1, 0), vec2(1, 0), vec2(0, 1), vec2(1, 1));
@@ -335,6 +337,8 @@ void main() {
     uv = mix(q.uv.xy, q.uv.zw, c);
     color = unpackUnorm4x8(q.color);
     kind = q.kind;
+    shape = q.uv;
+    more = vec2(q.size, q.line);
     vec2 p = (q.rect.xy + q.rect.zw * c) * F.target.zw;
     gl_Position = vec4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0);
 }
@@ -345,10 +349,24 @@ layout(binding = 26) uniform sampler2D t_font;
 layout(location = 0) in vec2 uv;
 layout(location = 1) in vec4 color;
 layout(location = 2) flat in uint kind;
+layout(location = 3) flat in vec4 shape;
+layout(location = 4) flat in vec2 more;
 layout(location = 0) out vec4 o_color;
 void main() {
     vec4 c = color;
-    if (kind == 1u) c.a *= textureLod(t_font, uv, 0.0).r;
+    if (kind == 2u) {
+        // Rounded: `uv` is measured from the middle, `shape.zw` is half the size. Lines lie inside the edge, a negative one is a blur.
+        vec2 q = abs(uv) - shape.zw + max(more.y < 0.0 ? -more.y : 1.0, 0.0) + more.x;
+        float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - more.x;
+        if (more.y > 0.0) d = max(d, -d - more.y);
+        c.a *= more.y < 0.0 ? smoothstep(-more.y, more.y, -d) : clamp(0.5 - d, 0.0, 1.0);
+    } else if (kind == 3u) {
+        // A strand from `shape.xy` to `shape.zw`, in pixels of the target.
+        vec2 p = gl_FragCoord.xy, along = shape.zw - shape.xy;
+        p.y = F.target.y - p.y;
+        float t = clamp(dot(p - shape.xy, along) / max(dot(along, along), 1e-6), 0.0, 1.0);
+        c.a *= clamp(0.5 + more.x - length(p - shape.xy - along * t), 0.0, 1.0);
+    } else if (kind == 1u) c.a *= textureLod(t_font, uv, 0.0).r;
     else if (kind != 0u) c *= fetch_srgb(kind, uv, dFdx(uv), dFdy(uv));
     o_color = c;
 }

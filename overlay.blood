@@ -31,6 +31,38 @@ fn Overlay.quad(mut o: Overlay, x: f32, y: f32, w: f32, h: f32, uv: [f32; 4], co
     o.quads.push(0)
 }
 
+/// A shape the shader draws with smooth edges, however large the screen: `size` and `line` are what it needs to know, in pixels of the output.
+priv fn Overlay.shape(mut o: Overlay, x: f32, y: f32, w: f32, h: f32, uv: [f32; 4], color: u32, kind: u32, size: f32, line: f32) {
+    o.quad(x, y, w, h, uv, color, kind)
+    let n = o.quads.len()
+    o.quads[n - 2] = size.to_bits()
+    o.quads[n - 1] = line.to_bits()
+}
+
+priv fn Overlay.rounded(mut o: Overlay, x: f32, y: f32, w: f32, h: f32, radius: f32, line: f32, color: u32) {
+    let out = if line < 0.0 { -line * o.zoom } else { 1.0 }
+    let (hw, hh) = (w * o.zoom * 0.5 + out, h * o.zoom * 0.5 + out)
+    let more = out / o.zoom
+    o.shape(x - more, y - more, w + more * 2.0, h + more * 2.0, [-hw, -hh, hw, hh], color, 2, radius.min(w * 0.5).min(h * 0.5) * o.zoom, line * o.zoom)
+}
+
+/// A rectangle with round corners; with a radius of half its size, a disc.
+pub fn Overlay.round(mut o: Overlay, x: f32, y: f32, w: f32, h: f32, radius: f32, color: u32) { o.rounded(x, y, w, h, radius, 0.0, color) }
+
+/// Only its edge, `line` thick.
+pub fn Overlay.ring(mut o: Overlay, x: f32, y: f32, w: f32, h: f32, radius: f32, line: f32, color: u32) { o.rounded(x, y, w, h, radius, line.max(0.01), color) }
+
+/// The same with an edge that fades out over `blur` on either side: a shadow, or a glow.
+pub fn Overlay.soft(mut o: Overlay, x: f32, y: f32, w: f32, h: f32, radius: f32, blur: f32, color: u32) { o.rounded(x, y, w, h, radius, 0.0 - blur.max(0.5), color) }
+
+/// A straight thread with round ends.
+pub fn Overlay.strand(mut o: Overlay, x0: f32, y0: f32, x1: f32, y1: f32, thick: f32, color: u32) {
+    let out = thick * 0.5 + 1.0 / o.zoom
+    let (x, y) = (x0.min(x1) - out, y0.min(y1) - out)
+    let ends = [x0 * o.zoom, y0 * o.zoom, x1 * o.zoom, y1 * o.zoom]
+    o.shape(x, y, (x1 - x0).abs() + out * 2.0, (y1 - y0).abs() + out * 2.0, ends, color, 3, thick * 0.5 * o.zoom, 0.0)
+}
+
 pub fn Overlay.rect(mut o: Overlay, x: f32, y: f32, w: f32, h: f32, color: u32) {
     o.quad(x, y, w, h, [0.0, 0.0, 1.0, 1.0], color, 0)
 }
