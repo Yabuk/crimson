@@ -359,7 +359,7 @@ void main() {
         vec2 q = abs(uv) - shape.zw + max(more.y < 0.0 ? -more.y : 1.0, 0.0) + more.x;
         float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - more.x;
         if (more.y > 0.0) d = max(d, -d - more.y);
-        c.a *= more.y < 0.0 ? smoothstep(-more.y, more.y, -d) : clamp(0.5 - d, 0.0, 1.0);
+        c.a *= more.y < 0.0 ? smoothstep(more.y, -more.y, -d) : clamp(0.5 - d, 0.0, 1.0);
     } else if (kind == 3u) {
         // A strand from `shape.xy` to `shape.zw`, in pixels of the target.
         vec2 p = gl_FragCoord.xy, along = shape.zw - shape.xy;
