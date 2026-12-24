@@ -364,7 +364,7 @@ priv fn Renderer.draw_class(r: Renderer, view: u32, class: u32, parity: u64) nee
     Gl.multi_draw_indirect(GL_TRIANGLES, GL_UNSIGNED_INT, first * 20, n.to_i32(), 20)
 }
 
-/// What has come undone is clipped away along the thread.
+/// What has come undone is clipped away along the thread, which opens a view of the inside: both sides are drawn.
 priv fn Renderer.draw_puppets(r: Renderer, view: u32, program: u32, parity: u64) needs { Gl } {
     Gl.enable(GL_CLIP_DISTANCE0)
     Gl.use_program(program)
@@ -402,9 +402,7 @@ priv fn Renderer.draw_geometry(r: Renderer, view: u32, parity: u64) needs { Gl }
     r.draw_class(view, CLASS_MASKED, parity)
     Gl.use_program(r.programs.gbuffer[3])
     r.draw_class(view, CLASS_SKINNED, parity)
-    Gl.enable(GL_CULL_FACE)
     r.draw_puppets(view, r.programs.gbuffer[4], parity)
-    Gl.disable(GL_CULL_FACE)
     Gl.disable(GL_FRAMEBUFFER_SRGB)
 }
 
@@ -433,10 +431,10 @@ priv fn Renderer.draw_depth(r: Renderer, view: u32, vp: Mat4, fbo: u32, size: u3
     Gl.use_program(r.programs.shadow[0])
     r.draw_class(view, CLASS_OPAQUE, parity)
     r.draw_class(view, CLASS_SKINNED, parity)
+    Gl.disable(GL_CULL_FACE)
     set_params(r.programs.shadow[4], vp.m)
     r.draw_puppets(view, r.programs.shadow[4], parity)
     if r.buckets[CLASS_MASKED.to_u64()].len() > 0 {
-        Gl.disable(GL_CULL_FACE)
         set_params(r.programs.shadow[1], vp.m)
         Gl.use_program(r.programs.shadow[1])
         r.draw_class(view, CLASS_MASKED, parity)
