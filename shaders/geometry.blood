@@ -171,6 +171,25 @@ layout(std430, binding = 12) readonly buffer Bones { vec4 bones[]; };
 layout(std430, binding = 13) readonly buffer BonesBefore { vec4 bones_before[]; };
 layout(std430, binding = 14) readonly buffer Palettes { uint palettes[]; };
 out gl_PerVertex { vec4 gl_Position; float gl_ClipDistance[1]; };
+// A soft vertex: how many bones go around its lattice, and where it is in it, in 64ths.
+layout(location = 6) in uint a_soft;
+void soft_rows(uint base, bool was, out vec4 r0, out vec4 r1, out vec4 r2) {
+    uint cols = a_soft & 255u;
+    vec2 at = vec2(float((a_soft >> 8) & 4095u), float(a_soft >> 20)) / 64.0;
+    uvec2 lo = uvec2(at);
+    vec2 f = at - vec2(lo);
+    uint left = lo.x, right = (lo.x + 1u) % cols;
+    uint up = lo.y * cols, down = (f.y > 0.0 ? lo.y + 1u : lo.y) * cols;
+    uvec4 four = (uvec4(up + left, up + right, down + left, down + right) + base) * 3u;
+    vec4 w = vec4((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
+    r0 = r1 = r2 = vec4(0.0);
+    for (int k = 0; k < 4; k++) {
+        uint b = four[k];
+        r0 += w[k] * (was ? bones_before[b] : bones[b]);
+        r1 += w[k] * (was ? bones_before[b + 1u] : bones[b + 1u]);
+        r2 += w[k] * (was ? bones_before[b + 2u] : bones[b + 2u]);
+    }
+}
 #else
 out gl_PerVertex { vec4 gl_Position; };
 #endif
@@ -191,8 +210,13 @@ void main() {
     float ahead = float(a_part >> 13) / 128.0 - it.prev0.z;
     gl_ClipDistance[0] = (a_part & 4096u) != 0u ? -ahead : ahead;
     bool fresh = it.prev0.w > 0.5;
-    it.row0 = bones[bone]; it.row1 = bones[bone + 1u]; it.row2 = bones[bone + 2u];
-    it.prev0 = bones_before[bone]; it.prev1 = bones_before[bone + 1u]; it.prev2 = bones_before[bone + 2u];
+    if (a_soft != 0u) {
+        soft_rows(bone / 3u, false, it.row0, it.row1, it.row2);
+        soft_rows(bone / 3u, true, it.prev0, it.prev1, it.prev2);
+    } else {
+        it.row0 = bones[bone]; it.row1 = bones[bone + 1u]; it.row2 = bones[bone + 2u];
+        it.prev0 = bones_before[bone]; it.prev1 = bones_before[bone + 1u]; it.prev2 = bones_before[bone + 2u];
+    }
     // Hidden last frame: there is nothing to smear from.
     if (fresh || dot(it.prev0.xyz, it.prev0.xyz) + dot(it.prev1.xyz, it.prev1.xyz) == 0.0) { it.prev0 = it.row0; it.prev1 = it.row1; it.prev2 = it.row2; }
 #endif
