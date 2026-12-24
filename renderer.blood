@@ -380,12 +380,19 @@ pub fn Renderer.size(r: Renderer) -> (u32, u32) { (r.config.width, r.config.heig
 // Assets
 
 /// Upload a mesh and its automatically generated levels of detail.
-pub fn Renderer.add_mesh(mut r: Renderer, move data: MeshData) -> MeshId needs { Gl } {
+pub fn Renderer.add_mesh(mut r: Renderer, move data: MeshData) -> MeshId needs { Gl } { r.add_ready_mesh(data.ready()) }
+
+/// A mesh with everything worked out that needs no GPU. That is nearly all of the work, so do it on many threads for a big scene.
+pub struct ReadyMesh { data: MeshData, levels: Vec<Lod>, bounds: Sphere }
+
+pub fn MeshData.ready(m: MeshData) -> ReadyMesh {
+    let data = m.clone()
     data.complete()
-    let levels = build_lods(data, MAX_LODS.to_u64())
-    let bounds = data.bounds()
-    r.place_mesh(data, levels, bounds)
+    ReadyMesh { levels: build_lods(data, MAX_LODS.to_u64()), bounds: data.bounds(), data }
 }
+
+/// Upload a mesh that is ready.
+pub fn Renderer.add_ready_mesh(mut r: Renderer, move m: ReadyMesh) -> MeshId needs { Gl } { r.place_mesh(m.data, m.levels, m.bounds) }
 
 fn Renderer.place_mesh(mut r: Renderer, move data: MeshData, levels: Vec<Lod>, bounds: Sphere) -> MeshId needs { Gl } {
     data.complete()
