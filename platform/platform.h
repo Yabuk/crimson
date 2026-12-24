@@ -32,7 +32,7 @@ void desk_fullscreen(int32_t on);
 // 1 when plugged in, 0 on battery, -1 when the machine does not say.
 int32_t desk_plugged_in(void);
 
-// The speakers: 48000 samples a second, left and right in turn, floats from -1 to 1. For one thread, which may be another one than the window's.
+// The speakers: 48000 samples a second, left and right in turn, floats from -1 to 1. For any one thread, not necessarily the window's.
 // Returns 1, or 0 if there is nothing to play on now. It may turn up later, so go on asking for `speakers_wait`.
 int32_t speakers_open(void);
 // Waits until there is room, a tenth of a second at most, and returns for how many pairs. Follows the system to another device, and without any it keeps time.

@@ -11,7 +11,7 @@ namespace crimson
 ///     Speakers.close()
 ///
 /// They follow the system from one device to another. Without any, and on Linux, they keep time and stay quiet.
-pub extern service Speakers {
+pub shareable extern service Speakers {
     /// 1 if there is something to play on now. If not, go on anyway: it may turn up.
     fn open() -> i32 = "speakers_open";
     /// Waits until there is room and returns for how many pairs. 0 is no error.

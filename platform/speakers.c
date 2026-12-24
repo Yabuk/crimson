@@ -24,6 +24,8 @@ static struct {
 } a;
 
 static uint64_t gaps;
+// One call at a time, whoever calls.
+static SRWLOCK lock = SRWLOCK_INIT;
 
 // Names spelled out here, so that no library of GUIDs is needed.
 static const CLSID ENUMERATOR = {0xBCDE0395, 0xE52F, 0x467C, {0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E}};
@@ -79,7 +81,7 @@ static int moved(void)
     return other;
 }
 
-int32_t speakers_open(void)
+static int32_t open_now(void)
 {
     // It is fine if this thread has been set up already, one way or the other.
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -89,7 +91,7 @@ int32_t speakers_open(void)
     return take();
 }
 
-uint64_t speakers_wait(void)
+static uint64_t wait_now(void)
 {
     if (a.client && GetTickCount64() - a.looked > 2000 && moved()) let_go();
     if (!a.client) {
@@ -103,7 +105,7 @@ uint64_t speakers_wait(void)
     return a.size - queued;
 }
 
-void speakers_play(const float *samples, size_t count)
+static void play_now(const float *samples, size_t count)
 {
     const UINT32 pairs = (UINT32)(count / 2);
     BYTE *to = NULL;
@@ -114,7 +116,7 @@ void speakers_play(const float *samples, size_t count)
     a.playing = 1;
 }
 
-void speakers_close(void)
+static void close_now(void)
 {
     // What is queued may still be heard.
     if (a.client) Sleep(40);
@@ -126,7 +128,43 @@ void speakers_close(void)
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
 }
 
-uint64_t speakers_gaps(void) { return gaps; }
+int32_t speakers_open(void)
+{
+    AcquireSRWLockExclusive(&lock);
+    const int32_t ok = open_now();
+    ReleaseSRWLockExclusive(&lock);
+    return ok;
+}
+
+uint64_t speakers_wait(void)
+{
+    AcquireSRWLockExclusive(&lock);
+    const uint64_t pairs = wait_now();
+    ReleaseSRWLockExclusive(&lock);
+    return pairs;
+}
+
+void speakers_play(const float *samples, size_t count)
+{
+    AcquireSRWLockExclusive(&lock);
+    play_now(samples, count);
+    ReleaseSRWLockExclusive(&lock);
+}
+
+void speakers_close(void)
+{
+    AcquireSRWLockExclusive(&lock);
+    close_now();
+    ReleaseSRWLockExclusive(&lock);
+}
+
+uint64_t speakers_gaps(void)
+{
+    AcquireSRWLockShared(&lock);
+    const uint64_t n = gaps;
+    ReleaseSRWLockShared(&lock);
+    return n;
+}
 #else
 #include <time.h>
 
