@@ -1,0 +1,667 @@
+namespace crimson
+
+// Cloth: a cage of particles around a body, and the arithmetic that moves it. No graphics card, no clock, no randomness: the
+// same input gives the same result. A puppet wears it by letting its vertices follow four neighbouring nodes, see
+// `puppet_soft`.
+//
+// The method is XPBD with small steps (Macklin et al.): every step of 1/120 s is cut into a few substeps of one Gauss-Seidel
+// pass each. All of it sits behind `cloth_solve`, so another method can take its place; `cloth_energy` gives the energy and
+// its gradient for one that wants them.
+
+/// Length of one step, in seconds, whatever the frame takes.
+pub const CLOTH_STEP: f32 = 1.0 / 120.0
+
+/// A frame never takes more steps than this; the rest of its time is let go.
+pub const CLOTH_STEPS_AT_MOST: u32 = 6
+
+/// Two particles that keep their distance. `give` is the compliance when they are further apart, `yield` when closer.
+@derive(Copy)
+pub struct ClothLink { a: u32, b: u32, rest: f32, give: f32, yield: f32 }
+
+/// What the cloth is made of.
+@derive(Copy)
+pub struct Yarn {
+    gravity: f32 = 9.81
+    substeps: u32 = 2
+    /// Rounds over the yarn alone at the end of a step, so that it hardly stretches.
+    tighten: u32 = 6
+    /// Compliance of the yarn itself, and of its squeezing, which is easier: that is where folds come from.
+    stretch: f32 = 0.0
+    squeeze: f32 = 2.0e-5
+    shear: f32 = 3.0e-5
+    /// Against bending: between particles two apart. Larger gives smaller folds.
+    bend: f32 = 1.5e-4
+    /// How fast it takes on the speed of whoever wears it, per second, and how fast all else dies down.
+    carry: f32 = 3.0
+    drag: f32 = 2.0
+    /// How fast it goes back to its cut, per second.
+    shape: f32 = 1.2
+    /// Share of sliding that is lost where it lies on something.
+    friction: f32 = 0.15
+    /// How thick it is: how far it stays from what it lies on, in meters.
+    margin: f32 = 0.014
+    /// No particle is faster than this against its wearer, in meters a second.
+    top_speed: f32 = 3.0
+}
+
+/// The cut of a garment, in the space of the hips: `cols` around, closed, and `rows` from the waist down.
+pub struct Cage {
+    cols: u32
+    rows: u32
+    /// The first `held` rows are sewn to the hips and go where they go.
+    held: u32
+    rest: Vec<Vec3>
+    /// The yarn along the rows, apart so that a round over it does not walk through everything else.
+    around: Vec<ClothLink>
+    /// Everything else: down the columns, across and against bending.
+    links: Vec<ClothLink>
+    /// For each particle, its distance to the one above it.
+    down: Vec<f32>
+    /// Height of each row in the cut.
+    levels: Vec<f32>
+    /// For each particle, the way out of the garment, and a little up: where it belongs against what it wears over.
+    sides: Vec<Vec3>
+}
+
+/// A cage around the Y axis through `rings` of (height, radius), from the top down, `wide` across x and z.
+pub fn Cage.around(cols: u32, rings: [(f32, f32)], wide: f32, held: u32, yarn: Yarn) -> Cage {
+    let rows = rings.len().to_u32()
+    let c = Cage { cols, rows, held, rest: Vec.with_capacity(cols.to_u64() * rows.to_u64()), around: [], links: [], down: [], levels: [r.0 for r in rings], sides: [] }
+    for r in rings {
+        for i in 0..cols {
+            let (s, co) = (i.to_f32() / cols.to_f32() * std.f32.TAU).sin_cos()
+            c.rest.push(vec3(s * r.1 * wide, r.0, co * r.1 * wide))
+        }
+    }
+    for j in 0..rows {
+        for i in 0..cols {
+            let here = j * cols + i
+            let next = (i + 1) % cols
+            if j >= held { c.around.push(c.tie(here, j * cols + next, yarn.stretch, yarn.squeeze)); c.link(here, j * cols + (i + 2) % cols, yarn.bend, yarn.bend) }
+            if j + 1 < rows && j + 1 >= held {
+                c.link(here, here + cols, yarn.stretch, yarn.squeeze)
+                c.link(here, (j + 1) * cols + next, yarn.shear, yarn.shear)
+                c.link(j * cols + next, here + cols, yarn.shear, yarn.shear)
+            }
+            if j + 2 < rows && j + 2 >= held { c.link(here, here + 2 * cols, yarn.bend, yarn.bend) }
+        }
+    }
+    for j in 0..rows {
+        for i in 0..cols {
+            let k = (j * cols + i).to_u64()
+            let above = if j == 0 { 0.0f32 } else { c.rest[k].sub(c.rest[k - cols.to_u64()]).length() }
+            c.down.push(above)
+            c.sides.push(vec3(c.rest[k].x, 0.0, c.rest[k].z).normalize().add(vec3(0.0, 0.7, 0.0)).normalize())
+        }
+    }
+    c
+}
+
+priv fn Cage.tie(c: Cage, a: u32, b: u32, give: f32, yield: f32) -> ClothLink { ClothLink { a, b, rest: c.rest[a.to_u64()].sub(c.rest[b.to_u64()]).length(), give, yield } }
+
+priv fn Cage.link(mut c: Cage, a: u32, b: u32, give: f32, yield: f32) { let l = c.tie(a, b, give, yield); c.links.push(l) }
+
+pub fn Cage.count(c: Cage) -> u64 { c.rest.len() }
+
+/// Where on the cage a point of the garment is: how many columns around, and how many rows down.
+pub fn Cage.place(c: Cage, p: Vec3) -> (f32, f32) {
+    let turn = p.x.atan2(p.z) / std.f32.TAU
+    let u = (turn - turn.floor()) * c.cols.to_f32()
+    let last = c.rows - 1
+    if p.y >= c.levels[0] { return (u, 0.0) }
+    for j in 0..last {
+        let (high, low) = (c.levels[j.to_u64()], c.levels[j.to_u64() + 1])
+        if p.y >= low { return (u, j.to_f32() + (high - p.y) / (high - low).max(1.0e-6)) }
+    }
+    (u, last.to_f32())
+}
+
+// ---------------------------------------------------------------------------------------------
+// What it lies on
+
+/// A round bar from `a` to `b`, `ra` thick at one end and `rb` at the other.
+@derive(Copy)
+pub struct ClothCapsule { a: Vec3, b: Vec3, ra: f32, rb: f32 }
+
+/// A flat top, such as of a seat: a rectangle around `middle` with `across` and `along` as its half sides, both level.
+@derive(Copy)
+pub struct ClothSeat { middle: Vec3, across: Vec3, along: Vec3 }
+
+/// Everything cloth keeps out of. Fill it anew each frame; it keeps its room. At most 8 capsules count.
+pub struct ClothColliders {
+    capsules: Vec<ClothCapsule>
+    ground: Option<f32>
+    seat: Option<ClothSeat>
+    /// How far a bar has moved since the step before.
+    travel: f32 = 0.0
+}
+
+pub fn ClothColliders.new() -> ClothColliders { ClothColliders { capsules: Vec.with_capacity(8), ground: .None, seat: .None } }
+
+pub fn ClothColliders.take(mut c: ClothColliders, from: ClothColliders) {
+    c.capsules.clear()
+    for k in from.capsules { c.capsules.push(k) }
+    c.ground = from.ground
+    c.seat = from.seat
+}
+
+/// `out` between `from` and `to`.
+priv fn ClothColliders.between(mut out: ClothColliders, from: ClothColliders, to: ClothColliders, t: f32) {
+    let had = out.capsules.len()
+    let travel: f32 = 0.0
+    for i in 0..to.capsules.len() {
+        let b = to.capsules[i]
+        let a = if i < from.capsules.len() { from.capsules[i] } else { b }
+        let now = ClothCapsule { a: a.a.lerp(b.a, t), b: a.b.lerp(b.b, t), ra: a.ra + (b.ra - a.ra) * t, rb: a.rb + (b.rb - a.rb) * t }
+        if i < had {
+            travel = travel.max(now.a.sub(out.capsules[i].a).length()).max(now.b.sub(out.capsules[i].b).length())
+            out.capsules[i] = now
+        } else { out.capsules.push(now) }
+    }
+    out.capsules.truncate(to.capsules.len())
+    out.travel = travel
+    out.ground = to.ground
+    out.seat = to.seat
+}
+
+/// What is worked out once a step and then only looked at.
+pub struct ClothScratch {
+    /// For each capsule, the way from `a` to `b` and one over its square.
+    bars: Vec<(Vec3, f32)>
+    /// For each particle, a bit for every capsule it can touch in this step.
+    near: Vec<u8>
+    /// For each particle, where it belongs, in the world.
+    sides: Vec<Vec3>
+}
+
+pub fn ClothScratch.new(particles: u64) -> ClothScratch { ClothScratch { bars: Vec.with_capacity(8), near: [0u8 for _ in 0..particles], sides: [ZERO3 for _ in 0..particles] } }
+
+priv fn ClothScratch.bars_of(mut s: ClothScratch, c: ClothColliders) {
+    s.bars.clear()
+    for k in c.capsules {
+        let way = k.b.sub(k.a)
+        s.bars.push((way, 1.0 / way.dot(way).max(1.0e-9)))
+    }
+}
+
+/// The bars within `spare` of `p`, as bits.
+priv fn ClothScratch.touching(s: ClothScratch, c: ClothColliders, p: Vec3, spare: f32) -> u8 {
+    let bits: u8 = 0
+    let bit: u8 = 1
+    for i in 0..std.num.min(s.bars.len(), 8) {
+        let k = c.capsules[i]
+        let (way, inv) = s.bars[i]
+        let t = (p.sub(k.a).dot(way) * inv).clamp(0.0, 1.0)
+        let off = p.sub(k.a.add(way.scale(t)))
+        let far = (if k.ra > k.rb { k.ra } else { k.rb }) + spare
+        if off.dot(off) < far * far { bits |= bit }
+        if i < 7 { bit *= 2 }
+    }
+    bits
+}
+
+/// The way out of everything for a point, and nothing when it is outside. Of the capsules only those of `bits` are tried. `side` is
+/// where the point belongs: a point leaves a bar towards it, so that neighbours go the same way and are not torn apart. Zero
+/// for the shortest way.
+priv fn ClothColliders.push(c: ClothColliders, s: ClothScratch, p: Vec3, margin: f32, bits: u8, side: Vec3) -> Vec3 {
+    let at = p
+    let left = bits
+    let i: u64 = 0
+    while left != 0 {
+        if (left & 1) != 0 {
+            let k = c.capsules[i]
+            let (way, inv) = s.bars[i]
+            let t = (at.sub(k.a).dot(way) * inv).clamp(0.0, 1.0)
+            let off = at.sub(k.a.add(way.scale(t)))
+            let thick = k.ra + (k.rb - k.ra) * t + margin
+            let d2 = off.dot(off)
+            if d2 < thick * thick {
+                let d = d2.sqrt()
+                let out = if d > 1.0e-5 { off.scale(1.0 / d) } else { way.any_perpendicular().normalize() }
+                // Only what is across the bar counts, never along it.
+                let across = side.sub(way.scale(side.dot(way) * inv))
+                let turned = out.add(across.normalize())
+                if turned.dot(turned) > 1.0e-4 { out = turned.normalize() }
+                let along = off.dot(out)
+                at = at.add(out.scale((along * along + thick * thick - d2).sqrt() - along))
+            }
+        }
+        left >>= 1
+        i += 1
+    }
+    if c.seat is .Some(seat) {
+        let off = at.sub(seat.middle)
+        if off.y < margin && off.y > -0.2 && off.dot(seat.across).abs() < seat.across.dot(seat.across) && off.dot(seat.along).abs() < seat.along.dot(seat.along) { at.y = seat.middle.y + margin }
+    }
+    if c.ground is .Some(y) { if at.y < y + margin { at.y = y + margin } }
+    at.sub(p)
+}
+
+/// The same against every bar, for who does not keep a scratch.
+priv fn ClothColliders.depth(c: ClothColliders, p: Vec3, margin: f32) -> Vec3 {
+    let s = ClothScratch.new(0)
+    s.bars_of(c)
+    let all = if c.capsules.len() >= 8 { 255u8 } else { (1u32 << c.capsules.len().to_u32()).to_u8() - 1 }
+    c.push(s, p, margin, all, ZERO3)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The solver
+
+/// What pushes the cloth about, besides what it lies on.
+@derive(Copy)
+pub struct ClothDrive {
+    /// Where the hips are at the end of this piece of time, and where the wearer is going, in meters a second.
+    hips: Mat4
+    carried: Vec3
+}
+
+/// Move the particles on by `dt`. `pos` are the particles, `prev` where they were one substep ago; both are changed. This is the
+/// whole solver: cage, forces and colliders in, new positions out. `scratch` only saves work.
+pub fn cloth_solve(cage: Cage, yarn: Yarn, mut pos: Vec<Vec3>, mut prev: Vec<Vec3>, mut scratch: ClothScratch, drive: ClothDrive, on: ClothColliders, dt: f32, scale: f32) {
+    let n = cage.count()
+    let cols = cage.cols.to_u64()
+    let held = cage.held.to_u64() * cols
+    let subs = std.num.max(yarn.substeps, 1)
+    let h = dt / subs.to_f32()
+    let inv = 1.0 / (h * h)
+    let keep = 1.0 / (1.0 + yarn.drag * h)
+    let carry = (yarn.carry * h).min(1.0)
+    let shape = (yarn.shape * h).min(1.0)
+    let fall = vec3(0.0, -yarn.gravity * h * h, 0.0)
+    let limit = yarn.top_speed * h
+    let body = drive.carried.scale(h)
+    let margin = yarn.margin
+    scratch.bars_of(on)
+    let spare = margin + (yarn.top_speed + drive.carried.length()) * dt + on.travel
+    for i in held..n {
+        scratch.sides[i] = drive.hips.dir(cage.sides[i])
+        scratch.near[i] = scratch.touching(on, pos[i], spare)
+    }
+    for sub in 0..subs {
+        for i in 0..held { prev[i] = pos[i]; pos[i] = drive.hips.point(cage.rest[i]) }
+        for i in held..n {
+            let p = pos[i]
+            // Speed against the wearer dies down; the wearer's own is taken on little by little.
+            let own = p.sub(prev[i]).sub(body).scale(keep * (1.0 - carry))
+            let fast = own.dot(own)
+            if fast > limit * limit { own = own.scale(limit / fast.sqrt()) }
+            prev[i] = p
+            let q = p.add(body).add(own).add(fall)
+            pos[i] = q.lerp(drive.hips.point(cage.rest[i]), shape)
+        }
+        for k in 0..cage.around.len() { cloth_keep(cage.around[k], mut pos, held, inv, scale) }
+        for k in 0..cage.links.len() { cloth_keep(cage.links[k], mut pos, held, inv, scale) }
+        for i in held..n {
+            let out = on.push(scratch, pos[i], margin, scratch.near[i], scratch.sides[i])
+            if out.x == 0.0 && out.y == 0.0 && out.z == 0.0 { continue }
+            pos[i] = pos[i].add(out)
+            // It slides less where it lies.
+            prev[i] = prev[i].lerp(pos[i], yarn.friction)
+        }
+    }
+    // A knee is thin enough to come through between particles, so the middles of the edges are kept out too.
+    for i in held..n {
+        let right = i - i % cols + (i % cols + 1) % cols
+        cloth_part(mut pos, on, scratch, margin, i, right, held)
+        cloth_part(mut pos, on, scratch, margin, i, i - cols, held)
+    }
+    // What the bars have pulled apart is drawn together once more: along the rows, then down every column from the waist, where
+    // only the lower one of two gives way, so that one pass puts the whole column right. Then out of the bars again.
+    for _ in 0..yarn.tighten {
+        for i in held..n {
+            let above = pos[i - cols]
+            let d = pos[i].sub(above)
+            let far = cage.down[i] * scale * 1.01
+            let d2 = d.dot(d)
+            if d2 > far * far { pos[i] = above.add(d.scale(far / d2.sqrt())) }
+        }
+        // Along the rows only what is too long, and a little more than back, for the bars take some of it away again.
+        for l in cage.around { if pos[l.a.to_u64()].sub(pos[l.b.to_u64()]).length() > l.rest * scale * 0.965 { cloth_keep(ClothLink { a: l.a, b: l.b, rest: l.rest * 0.965, give: 0.0, yield: 0.0 }, mut pos, held, inv, scale) } }
+        for i in held..n { pos[i] = pos[i].add(on.push(scratch, pos[i], margin, scratch.near[i], scratch.sides[i])) }
+    }
+}
+
+/// Bring two particles towards their distance.
+priv fn cloth_keep(l: ClothLink, mut pos: Vec<Vec3>, held: u64, inv: f32, scale: f32) {
+    let (a, b) = (l.a.to_u64(), l.b.to_u64())
+    let wa: f32 = if a < held { 0.0 } else { 1.0 }
+    let wb: f32 = if b < held { 0.0 } else { 1.0 }
+    if wa + wb == 0.0 { return }
+    let d = pos[b].sub(pos[a])
+    let len = d.length()
+    if len < 1.0e-6 { return }
+    let c = len - l.rest * scale
+    let soft = if c > 0.0 { l.give } else { l.yield }
+    let shift = d.scale(c / (len * (wa + wb + soft * inv)))
+    pos[a] = pos[a].add(shift.scale(wa))
+    pos[b] = pos[b].sub(shift.scale(wb))
+}
+
+priv fn cloth_part(mut pos: Vec<Vec3>, on: ClothColliders, scratch: ClothScratch, margin: f32, a: u64, b: u64, held: u64) {
+    let bits = scratch.near[a] | scratch.near[b]
+    if bits == 0 { return }
+    let out = on.push(scratch, pos[a].add(pos[b]).scale(0.5), margin, bits, scratch.sides[a])
+    if out.x == 0.0 && out.y == 0.0 && out.z == 0.0 { return }
+    if a >= held { pos[a] = pos[a].add(out) }
+    if b >= held { pos[b] = pos[b].add(out) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The same as an energy, for a solver that wants to go down its gradient
+
+/// The incremental potential of one step of `dt` at `x`: the links as springs, weight, inertia towards `guess` and a penalty
+/// for being inside something. `grad` gets one entry for each particle; held ones get zero. Masses are 1.
+pub fn cloth_energy(cage: Cage, yarn: Yarn, x: [Vec3], guess: [Vec3], on: ClothColliders, dt: f32, scale: f32, mut grad: Vec<Vec3>) -> f64 {
+    let held = cage.held.to_u64() * cage.cols.to_u64()
+    grad.clear()
+    for _ in 0..cage.count() { grad.push(ZERO3) }
+    let e: f64 = 0.0
+    let inertia = 1.0 / (dt * dt)
+    for i in held..cage.count() {
+        let d = x[i].sub(guess[i])
+        e += 0.5 * inertia.to_f64() * d.dot(d).to_f64() + yarn.gravity.to_f64() * x[i].y.to_f64()
+        grad[i] = grad[i].add(d.scale(inertia)).add(vec3(0.0, yarn.gravity, 0.0))
+        // As stiff as inertia is strong.
+        let out = on.depth(x[i], yarn.margin)
+        e += 0.5 * inertia.to_f64() * out.dot(out).to_f64()
+        grad[i] = grad[i].sub(out.scale(inertia))
+    }
+    for k in 0..cage.around.len() + cage.links.len() {
+        let l = if k < cage.around.len() { cage.around[k] } else { cage.links[k - cage.around.len()] }
+        let (a, b) = (l.a.to_u64(), l.b.to_u64())
+        let d = x[b].sub(x[a])
+        let len = d.length()
+        if len < 1.0e-6 { continue }
+        let c = len - l.rest * scale
+        // A rigid link is a very stiff spring.
+        let stiff = 1.0 / (if c > 0.0 { l.give } else { l.yield }).max(1.0e-5)
+        e += 0.5 * stiff.to_f64() * c.to_f64() * c.to_f64()
+        let g = d.scale(stiff * c / len)
+        if a >= held { grad[a] = grad[a].sub(g) }
+        if b >= held { grad[b] = grad[b].add(g) }
+    }
+    e
+}
+
+// ---------------------------------------------------------------------------------------------
+// One garment over time
+
+/// A cage in motion. Nothing is allocated after `Cloth.new`.
+pub struct Cloth {
+    cage: Cage
+    yarn: Yarn
+    pos: Vec<Vec3>
+    prev: Vec<Vec3>
+    // Where the particles were one step ago, for showing a moment between two steps.
+    before: Vec<Vec3>
+    // Time not yet stepped.
+    owed: f32
+    hips: Mat4
+    colliders: ClothColliders
+    now: ClothColliders
+    scratch: ClothScratch
+    /// The frames of the cut, turned back.
+    cut: Vec<[Vec3; 3]>
+    started: bool
+    scale: f32
+}
+
+pub fn Cloth.new(move cage: Cage, yarn: Yarn) -> Cloth {
+    let rest = cage.rest.clone()
+    let cut = [frame_at(rest, cage.cols, cage.rows, k) for k in 0..cage.count()]
+    Cloth {
+        yarn, pos: rest.clone(), prev: rest.clone(), before: rest, owed: 0.0, hips: IDENTITY, colliders: ClothColliders.new(), now: ClothColliders.new(), scratch: ClothScratch.new(rest.len()),
+        cut, started: false, scale: 1.0, cage,
+    }
+}
+
+/// Around, up and out at a particle.
+priv fn frame_at(p: Vec<Vec3>, cols: u32, rows: u32, k: u64) -> [Vec3; 3] {
+    let w = cols.to_u64()
+    let i = k % w
+    let j = k / w
+    let around = p[j * w + (i + 1) % w].sub(p[j * w + (i + w - 1) % w])
+    let down = p[if j + 1 < rows.to_u64() { k + w } else { k }].sub(p[if j > 0 { k - w } else { k }])
+    let x = around.normalize()
+    let z = down.cross(around).normalize()
+    [x, z.cross(x), z]
+}
+
+/// Forget where it was: the next `advance` starts it afresh. For a cut of a film or a jump in time.
+pub fn Cloth.forget(mut c: Cloth) { c.started = false }
+
+/// Start as cut, then let it fall for `steps` while what it lies on comes from `standing` to `on`, so that a knee or a lap
+/// pushes it from the right side.
+pub fn Cloth.settle(mut c: Cloth, hips: Mat4, standing: ClothColliders, on: ClothColliders, steps: u32) {
+    c.started = true
+    c.owed = 0.0
+    c.hips = hips
+    c.scale = hips.max_scale()
+    for i in 0..c.pos.len() {
+        let p = hips.point(c.cage.rest[i])
+        c.pos[i] = p
+        c.prev[i] = p
+    }
+    for k in 0..steps {
+        c.now.between(standing, on, ((k + 1).to_f32() / (steps.to_f32() * 0.5).max(1.0)).min(1.0))
+        cloth_solve(c.cage, c.yarn, mut c.pos, mut c.prev, mut c.scratch, ClothDrive { hips, carried: ZERO3 }, c.now, CLOTH_STEP, c.scale)
+    }
+    for i in 0..c.pos.len() { c.prev[i] = c.pos[i]; c.before[i] = c.pos[i] }
+    c.colliders.take(on)
+}
+
+/// A frame of `dt` seconds at whose end the hips are at `hips` and the body is as `on`. A wearer who is suddenly elsewhere gets
+/// the cloth settled there.
+pub fn Cloth.advance(mut c: Cloth, hips: Mat4, standing: ClothColliders, on: ClothColliders, dt: f32) {
+    let gone = hips.position().sub(c.hips.position())
+    if !c.started || gone.length() > 0.45 * c.scale + dt * 4.0 { c.settle(hips, standing, on, 90); return }
+    if dt <= 0.0 { return }
+    let waiting = c.owed
+    c.owed += dt
+    let steps = (c.owed / CLOTH_STEP + 0.001).to_u32()
+    if steps > CLOTH_STEPS_AT_MOST {
+        steps = CLOTH_STEPS_AT_MOST
+        c.owed = 0.0
+    } else { c.owed = (c.owed - steps.to_f32() * CLOTH_STEP).max(0.0) }
+    let carried = gone.scale(1.0 / dt)
+    for k in 0..steps {
+        // Where the body was at the end of this step.
+        let t = (((k + 1).to_f32() * CLOTH_STEP - waiting) / dt).clamp(0.0, 1.0)
+        c.now.between(c.colliders, on, t)
+        let at = c.hips
+        for i in 0..16 { at.m[i] += (hips.m[i] - at.m[i]) * t }
+        for i in 0..c.pos.len() { c.before[i] = c.pos[i] }
+        cloth_solve(c.cage, c.yarn, mut c.pos, mut c.prev, mut c.scratch, ClothDrive { hips: at, carried }, c.now, CLOTH_STEP, c.scale)
+    }
+    c.hips = hips
+    c.colliders.take(on)
+}
+
+/// Particle `i` as it is seen now, between the last two steps.
+pub fn Cloth.seen(c: Cloth, i: u64) -> Vec3 {
+    if i < c.cage.held.to_u64() * c.cage.cols.to_u64() { return c.hips.point(c.cage.rest[i]) }
+    c.before[i].lerp(c.pos[i], 1.0 - (c.owed / CLOTH_STEP).clamp(0.0, 1.0))
+}
+
+/// One matrix for every node, to go to a puppet as bones: what has happened to the cage around it since it was cut. They are
+/// written over `out` from `first` on.
+pub fn Cloth.bones(c: Cloth, mut out: Vec<Mat4>, first: u64) {
+    let w = c.cage.cols.to_u64()
+    let rows = c.cage.rows.to_u64()
+    for k in 0..c.pos.len() {
+        let i = k % w
+        let j = k / w
+        let p = c.seen(k)
+        let around = c.seen(j * w + (i + 1) % w).sub(c.seen(j * w + (i + w - 1) % w))
+        let down = c.seen(if j + 1 < rows { k + w } else { k }).sub(c.seen(if j > 0 { k - w } else { k }))
+        let x = around.normalize()
+        let z = down.cross(around).normalize()
+        let y = z.cross(x)
+        let was = c.cut[k]
+        // The turn from the frame of the cut to the frame now, as large as the wearer.
+        let cx = x.scale(was[0].x).add(y.scale(was[1].x)).add(z.scale(was[2].x)).scale(c.scale)
+        let cy = x.scale(was[0].y).add(y.scale(was[1].y)).add(z.scale(was[2].y)).scale(c.scale)
+        let cz = x.scale(was[0].z).add(y.scale(was[1].z)).add(z.scale(was[2].z)).scale(c.scale)
+        let r = c.cage.rest[k]
+        let t = p.sub(cx.scale(r.x)).sub(cy.scale(r.y)).sub(cz.scale(r.z))
+        out[first + k] = Mat4 { m: [cx.x, cx.y, cx.z, 0.0, cy.x, cy.y, cy.z, 0.0, cz.x, cz.y, cz.z, 0.0, t.x, t.y, t.z, 1.0] }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// For looking at it elsewhere
+
+/// The cage and what it lies on at one moment, as lines of an OBJ file: vertices, faces, and every capsule as a comment and a
+/// line. `vertices` is how many the file holds already; the new count comes back.
+pub fn Cloth.dump(c: Cloth, mut out: Vec<str>, name: str, vertices: u64) -> u64 {
+    out.push("o $name")
+    for i in 0..c.pos.len() { let p = c.seen(i); out.push("v ${p.x} ${p.y} ${p.z}") }
+    let w = c.cage.cols.to_u64()
+    for j in 0..c.cage.rows.to_u64() - 1 {
+        for i in 0..w {
+            let a = vertices + j * w + i + 1
+            let b = vertices + j * w + (i + 1) % w + 1
+            out.push("f $a ${a + w} ${b + w} $b")
+        }
+    }
+    let count = vertices + c.pos.len()
+    for k in c.colliders.capsules {
+        out.push("# capsule ${k.a.x} ${k.a.y} ${k.a.z} ${k.b.x} ${k.b.y} ${k.b.z} ${k.ra} ${k.rb}")
+        out.push("v ${k.a.x} ${k.a.y} ${k.a.z}")
+        out.push("v ${k.b.x} ${k.b.y} ${k.b.z}")
+        out.push("l ${count + 1} ${count + 2}")
+        count += 2
+    }
+    if c.colliders.ground is .Some(y) { out.push("# ground $y") }
+    count
+}
+
+// ---------------------------------------------------------------------------------------------
+
+priv fn skirt() -> Cloth {
+    let yarn = Yarn {}
+    let rings: [(f32, f32); 8] = [(0.12, 0.15), (0.04, 0.17), (-0.03, 0.19), (-0.09, 0.205), (-0.15, 0.22), (-0.21, 0.24), (-0.26, 0.26), (-0.31, 0.275)]
+    Cloth.new(Cage.around(20, rings, 1.0, 2, yarn), yarn)
+}
+
+/// Two legs under hips that are `high` up: hanging, and `forward` radians in front.
+priv fn legs(mut c: ClothColliders, high: f32, forward: [f32; 2]) {
+    c.capsules.clear()
+    for s in 0..2 {
+        let x: f32 = if s == 0 { 0.085 } else { -0.085 }
+        let hip = vec3(x, high, 0.0)
+        let way = vec3(0.0, -forward[s].cos(), forward[s].sin())
+        let knee = hip.add(way.scale(0.36))
+        c.capsules.push(ClothCapsule { a: hip.add(way.scale(0.07)), b: knee, ra: 0.085, rb: 0.072 })
+        c.capsules.push(ClothCapsule { a: knee, b: knee.add(vec3(0.0, -0.32, 0.0)), ra: 0.07, rb: 0.055 })
+    }
+    c.ground = .Some(0.0)
+}
+
+priv fn hips_at(high: f32, ahead: f32) -> Mat4 { Mat4.translation(vec3(0.0, high, ahead)) }
+
+/// Stand, then raise one thigh forward over `seconds`, at frames of `dt`.
+priv fn raised(mut c: Cloth, angle: f32, seconds: f32, dt: f32) -> ClothColliders {
+    let stand = ClothColliders.new()
+    legs(mut stand, 0.74, [0.0, 0.0])
+    let on = ClothColliders.new()
+    c.settle(hips_at(0.74, 0.0), stand, stand, 90)
+    let frames = (seconds / dt).to_u32()
+    for k in 0..frames {
+        let t = ((k.to_f32() * dt) / 0.4).min(1.0)
+        legs(mut on, 0.74, [angle * t, 0.0])
+        c.advance(hips_at(0.74, 0.0), stand, on, dt)
+    }
+    on
+}
+
+priv fn worst_stretch(c: Cloth) -> f32 {
+    let worst: f32 = 0.0
+    for k in 0..c.cage.around.len() + c.cage.links.len() {
+        let l = if k < c.cage.around.len() { c.cage.around[k] } else { c.cage.links[k - c.cage.around.len()] }
+        // The yarn itself: along the rows and down the columns.
+        if l.give != c.yarn.stretch { continue }
+        let len = c.pos[l.a.to_u64()].sub(c.pos[l.b.to_u64()]).length()
+        worst = worst.max(len / (l.rest * c.scale) - 1.0)
+    }
+    worst
+}
+
+/// How far the deepest particle is inside a capsule or below the ground.
+priv fn deepest(c: Cloth, on: ClothColliders) -> f32 {
+    let held = c.cage.held.to_u64() * c.cage.cols.to_u64()
+    let deep: f32 = 0.0
+    for i in held..c.pos.len() { deep = deep.max(on.depth(c.pos[i], 0.0).length()) }
+    deep
+}
+
+test "a skirt stays whole, keeps out of the legs and keeps its length" {
+    for angle in [0.0f32, 0.9, 1.55] {
+        let c = skirt()
+        let on = raised(mut c, angle, 3.0, 1.0 / 60.0)
+        for p in c.pos { assert p.x == p.x && p.y == p.y && p.z == p.z && p.length() < 2.0 }
+        let (stretch, deep) = (worst_stretch(c), deepest(c, on))
+        assert (if stretch < 0.05 && deep < 0.005 { "" } else { "angle $angle: stretched by $stretch, $deep inside" }) == ""
+    }
+}
+
+test "the same input gives the same cloth, and one long frame does not blow it up" {
+    let (a, b) = (skirt(), skirt())
+    let on = raised(mut a, 1.2, 1.0, 1.0 / 60.0)
+    let _ = raised(mut b, 1.2, 1.0, 1.0 / 60.0)
+    for i in 0..a.pos.len() { assert a.pos[i] == b.pos[i] }
+    let stand = ClothColliders.new()
+    legs(mut stand, 0.74, [0.0, 0.0])
+    a.advance(hips_at(0.74, 0.3), stand, on, 0.1)
+    for _ in 0..60 { a.advance(hips_at(0.74, 0.3), stand, on, 1.0 / 60.0) }
+    for p in a.pos { assert p.x == p.x && p.length() < 2.0 }
+    assert worst_stretch(a) < 0.05
+}
+
+test "the bones of a skirt at rest leave it where it was cut" {
+    let c = skirt()
+    let stand = ClothColliders.new()
+    c.settle(hips_at(0.74, 0.0), stand, stand, 0)
+    let out: Vec<Mat4> = [IDENTITY for _ in 0..c.pos.len()]
+    c.bones(mut out, 0)
+    for i in 0..c.pos.len() { assert out[i].point(c.cage.rest[i]).sub(c.pos[i]).length() < 1.0e-4 }
+    let (u, v) = c.cage.place(vec3(0.0, -0.06, 0.2))
+    assert u < 0.001 && (v - 2.5).abs() < 0.001
+}
+
+test "the gradient of the energy is what finite differences say" {
+    let c = skirt()
+    let stand = ClothColliders.new()
+    legs(mut stand, 0.74, [0.6, 0.0])
+    c.settle(hips_at(0.74, 0.0), stand, stand, 4)
+    let x = c.pos.clone()
+    for i in 0..x.len() { x[i] = x[i].add(vec3(0.004 * (i.to_f32() * 1.7).sin(), 0.004 * (i.to_f32() * 2.3).cos(), 0.0)) }
+    let grad: Vec<Vec3> = []
+    let _ = cloth_energy(c.cage, c.yarn, x, c.pos, stand, CLOTH_STEP, 1.0, mut grad)
+    let spare: Vec<Vec3> = []
+    let e: f32 = 1.0e-4
+    for i in [45u64, 63, 88, 121, 139] {
+        for way in [vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, 1.0)] {
+            let was = x[i]
+            x[i] = was.add(way.scale(e))
+            let up = cloth_energy(c.cage, c.yarn, x, c.pos, stand, CLOTH_STEP, 1.0, mut spare)
+            x[i] = was.sub(way.scale(e))
+            let down = cloth_energy(c.cage, c.yarn, x, c.pos, stand, CLOTH_STEP, 1.0, mut spare)
+            x[i] = was
+            let slope = ((up - down) / (2.0 * e.to_f64())).to_f32()
+            let off = (slope - grad[i].dot(way)).abs() >= 0.02 * grad[i].length() + 0.5
+            assert (if off { "particle $i: $slope against ${grad[i].dot(way)}" } else { "" }) == ""
+        }
+    }
+}
+
+test "a dump holds every particle and both ends of every capsule" {
+    let c = skirt()
+    let stand = ClothColliders.new()
+    legs(mut stand, 0.74, [0.0, 0.0])
+    c.settle(hips_at(0.74, 0.0), stand, stand, 1)
+    let out: Vec<str> = []
+    assert c.dump(mut out, "skirt", 0) == c.cage.count() + 8
+    assert out.len() > 0 && out[0] == "o skirt"
+}
