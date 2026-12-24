@@ -148,6 +148,10 @@ priv struct Bucket {
     users: u32
     // Instances the remap buffer has room for.
     room: u32
+    // Its stretch of the remap buffer, the same in every view: where it starts and how long it is, 0 for none.
+    // A bucket number that is taken up again keeps the stretch if the new mesh fits into it.
+    at: u32
+    held: u32
 }
 
 const INSTANCE_WORDS: u64 = 28

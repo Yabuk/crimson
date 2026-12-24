@@ -95,6 +95,9 @@ pub struct Renderer {
     priv command_words: Vec<u32>
     priv visible_span: u32
     priv layouts: u64
+    // How far into its share of `visible` the buckets reach, and those whose commands have to be written anew.
+    priv span_end: u32
+    priv changed_buckets: Vec<(u32, u32)>
     // How many meshes and textures were ever added.
     priv meshes_added: u64
     priv textures_added: u64
@@ -208,9 +211,9 @@ priv fn layer_framebuffer(t: Texture, layer: u32) -> u32 needs { Gl } {
 }
 
 pub fn Renderer.new(config: Config) -> Renderer needs { Gl } fails { GpuError } {
-    let positions = Buffer.new(12 * 65536)
-    let shading = Buffer.new(16 * 65536)
-    let indices = Buffer.new(4 * 262144)
+    let positions = Buffer.fixed(12 * 65536)
+    let shading = Buffer.fixed(16 * 65536)
+    let indices = Buffer.fixed(4 * 262144)
     let visible = Buffer.new(4 * 4096)
     let skinned_a = Buffer.new(12 * 16)
     let skinned_b = Buffer.new(12 * 16)
@@ -246,7 +249,7 @@ pub fn Renderer.new(config: Config) -> Renderer needs { Gl } fails { GpuError } 
         targets: new_targets(config.width, config.height, config.render_scale)?,
         programs: new_programs()?,
         positions, shading, indices,
-        skin_data: Buffer.new(8 * 16),
+        skin_data: Buffer.fixed(8 * 16),
         emitters: [],
         particles: Buffer.new(PARTICLE_BYTES * 256),
         particle_space: RangeAllocator.new(),
@@ -265,7 +268,7 @@ pub fn Renderer.new(config: Config) -> Renderer needs { Gl } fails { GpuError } 
         buckets, free_buckets,
         bucket_room: 16,
         layout_stale: true,
-        command_words: [], visible_span: 0, layouts: 0, meshes_added: 0, textures_added: 0,
+        command_words: [], visible_span: 0, layouts: 0, span_end: 0, changed_buckets: [], meshes_added: 0, textures_added: 0,
         template: Buffer.new(16),
         commands: Buffer.new(16),
         visible,
@@ -390,6 +393,27 @@ pub fn MeshData.ready(m: MeshData) -> ReadyMesh {
     data.complete()
     ReadyMesh { levels: build_lods(data, MAX_LODS.to_u64()), bounds: data.bounds(), data }
 }
+
+/// Take room now for this many vertices, indices and different meshes. The pools and the command table grow by
+/// themselves, but growing copies or rewrites all of one, which in mid-play costs a frame of up to hundreds of
+/// milliseconds: a program that knows what it will load calls this while nothing moves yet.
+pub fn Renderer.make_room(mut r: Renderer, vertices: u64, indices: u64, meshes: u32) needs { Gl } {
+    let room = r.bucket_room
+    while room < meshes { room *= 2 }
+    if room > r.bucket_room { r.widen_classes(room) }
+    let a = r.positions.reserve(vertices * 12)
+    let b = r.shading.reserve(vertices * 16)
+    let c = r.indices.reserve(indices * 4)
+    r.puppets.parts.reserve_to(vertices * 4)
+    if a || b || c { r.rebuild_vaos() }
+}
+
+/// The same for textures of one size: room for this many color and data textures. An array of textures that
+/// grows copies all its layers.
+pub fn Renderer.make_texture_room(mut r: Renderer, size: u32, colors: u32, datas: u32) needs { Gl } { pool_room(mut r.textures, size, colors, datas) }
+
+/// How far into the pools meshes reach: vertices and indices. What `make_room` would have needed.
+pub fn Renderer.room_used(r: Renderer) -> (u64, u64) { (r.vertex_space.end.to_u64(), r.index_space.end.to_u64()) }
 
 /// Upload a mesh that is ready.
 pub fn Renderer.add_ready_mesh(mut r: Renderer, move m: ReadyMesh) -> MeshId needs { Gl } { r.place_mesh(m.data, m.levels, m.bounds) }
@@ -535,28 +559,33 @@ priv fn Renderer.join_bucket(mut r: Renderer, mesh: u32, class: u32) -> u32 {
     if b == NO_BUCKET {
         if r.free_buckets[c].len() > 0 {
             b = r.free_buckets[c].pop() ?? 0
-            r.buckets[c][b.to_u64()] = Bucket { mesh, users: 0, room: 4 }
+            let old = r.buckets[c][b.to_u64()]
+            r.buckets[c][b.to_u64()] = Bucket { mesh, users: 0, room: 4, at: old.at, held: old.held }
         } else {
             b = r.buckets[c].len().to_u32()
-            r.buckets[c].push(Bucket { mesh, users: 0, room: 4 })
+            r.buckets[c].push(Bucket { mesh, users: 0, room: 4, at: 0, held: 0 })
         }
         r.meshes[mesh.to_u64()].buckets[c] = b
-        r.layout_stale = true
-        if b >= r.bucket_room {
-            r.bucket_room *= 2
-            // Command slots move, so every instance must learn its new one.
-            for i in 0..r.entity_mesh.len() {
-                if r.entity_flags[i] & 1 != 0 { r.write_binding(i.to_u32()) }
-            }
-        }
+        r.changed_buckets.push((class, b))
+        if b >= r.bucket_room { r.widen_classes(r.bucket_room * 2) }
     }
     let users = r.buckets[c][b.to_u64()].users + 1
     r.buckets[c][b.to_u64()].users = users
     if users > r.buckets[c][b.to_u64()].room {
         r.buckets[c][b.to_u64()].room = users * 2
-        r.layout_stale = true
+        r.changed_buckets.push((class, b))
     }
     b
+}
+
+/// Give every draw class this many command slots. They all move, so the whole table is laid out again
+/// and every instance must learn its new slot.
+fn Renderer.widen_classes(mut r: Renderer, room: u32) {
+    r.bucket_room = room
+    r.layout_stale = true
+    for i in 0..r.entity_mesh.len() {
+        if r.entity_flags[i] & 1 != 0 { r.write_binding(i.to_u32()) }
+    }
 }
 
 priv fn Renderer.leave_bucket(mut r: Renderer, mesh: u32, class: u32) {

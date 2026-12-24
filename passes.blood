@@ -48,6 +48,7 @@ struct View {
 
 /// Move the clock on and work out everything that depends only on the camera and the settings.
 fn Renderer.open_frame(mut r: Renderer, camera: Camera, dt: f32) -> View needs { Gl } {
+    if !r.layout_stale && !r.changed_buckets.is_empty() { r.place_commands() }
     if r.layout_stale { r.lay_out_commands() }
     r.index += 1
     r.time += dt
@@ -254,33 +255,57 @@ fn Renderer.settle(mut r: Renderer, moved: Vec<u32>) {
 
 fn Renderer.view_slots(r: Renderer) -> u32 { CLASS_COUNT * r.bucket_room * MAX_LODS }
 
+fn Renderer.command_views(r: Renderer) -> u32 { VIEW_LOCAL + r.config.shadow_faces_per_frame }
+
+/// The command of one level of detail of a bucket, as the first view has it.
+fn Renderer.command_of(r: Renderer, bucket: Bucket, l: u64) -> [u32; 5] {
+    let mesh = bucket.mesh.to_u64()
+    if l >= r.meshes[mesh].lods.len() { return [0, 0, 0, 0, 0] }
+    let (first, count, _) = r.meshes[mesh].lods[l]
+    [count, 0, first, r.meshes[mesh].first_vertex, bucket.at + bucket.room * l.to_u32()]
+}
+
 /// Rebuild the indirect-command template: one command per (view, class, bucket, LOD), each with
-/// its own span of the visible-instance buffer.
+/// its own span of the visible-instance buffer. Needed when the slots move or the spans no longer fit;
+/// `place_commands` writes what changes in between.
 priv fn Renderer.lay_out_commands(mut r: Renderer) needs { Gl } {
     let slots = r.view_slots()
-    let one: Vec<u32> = [0 for _ in 0..slots.to_u64() * 5]
     let span: u32 = 0
     for class in 0..CLASS_COUNT {
-        for b in 0..r.buckets[class.to_u64()].len() {
-            let bucket = r.buckets[class.to_u64()][b]
-            if bucket.users == 0 && !r.meshes[bucket.mesh.to_u64()].alive { continue }
-            let mesh = bucket.mesh.to_u64()
-            for l in 0..r.meshes[mesh].lods.len() {
-                let (first, count, _) = r.meshes[mesh].lods[l]
+        let c = class.to_u64()
+        for b in 0..r.buckets[c].len() {
+            let bucket = r.buckets[c][b]
+            if bucket.users == 0 && !r.meshes[bucket.mesh.to_u64()].alive {
+                r.buckets[c][b].held = 0
+                continue
+            }
+            let needs_slots = bucket.room * r.meshes[bucket.mesh.to_u64()].lods.len().to_u32()
+            r.buckets[c][b].at = span
+            r.buckets[c][b].held = needs_slots
+            span += needs_slots
+        }
+    }
+    // Twice what is used now, so that buckets can be added for a long while without laying everything out.
+    let share: u32 = 4096
+    while share < span * 2 { share *= 2 }
+    let one: Vec<u32> = [0 for _ in 0..slots.to_u64() * 5]
+    for class in 0..CLASS_COUNT {
+        let c = class.to_u64()
+        for b in 0..r.buckets[c].len() {
+            let bucket = r.buckets[c][b]
+            if bucket.held == 0 { continue }
+            for l in 0..r.meshes[bucket.mesh.to_u64()].lods.len() {
                 let at = ((class * r.bucket_room + b.to_u32()) * MAX_LODS + l.to_u32()).to_u64() * 5
-                one[at] = count
-                one[at + 2] = first
-                one[at + 3] = r.meshes[mesh].first_vertex
-                one[at + 4] = span
-                span += bucket.room
+                let command = r.command_of(bucket, l)
+                for k in 0..5 { one[at + k] = command[k] }
             }
         }
     }
-    let views = VIEW_LOCAL + r.config.shadow_faces_per_frame
+    let views = r.command_views()
     let words: Vec<u32> = Vec.with_capacity(one.len() * views.to_u64())
     for v in 0..views {
         for i in 0..one.len() {
-            words.push(if i % 5 == 4 { one[i] + v * span } else { one[i] })
+            words.push(if i % 5 == 4 { one[i] + v * share } else { one[i] })
         }
     }
     let bytes = words.len() * 4
@@ -292,10 +317,51 @@ priv fn Renderer.lay_out_commands(mut r: Renderer) needs { Gl } {
     }
     r.template.write_u32(0, words)
     r.command_words = words
-    r.visible_span = span
+    r.span_end = span
+    r.visible_span = share
     r.layouts += 1
-    if r.visible.reserve(span.to_u64() * views.to_u64() * 4) { r.rebuild_vaos() }
+    if r.visible.reserve(share.to_u64() * views.to_u64() * 4) { r.rebuild_vaos() }
+    r.changed_buckets.clear()
     r.layout_stale = false
+}
+
+/// Write the commands of the buckets that changed, and only those: the whole table is tens of megabytes
+/// in a large scene, and one that is loaded piece by piece changes it in many frames in a row.
+priv fn Renderer.place_commands(mut r: Renderer) needs { Gl } {
+    let views = r.command_views()
+    let stride = r.view_slots().to_u64() * 5
+    for k in 0..r.changed_buckets.len() {
+        let (class, b) = r.changed_buckets[k]
+        let c = class.to_u64()
+        let bucket = r.buckets[c][b.to_u64()]
+        let lods = r.meshes[bucket.mesh.to_u64()].lods.len().to_u32()
+        if bucket.room * lods > bucket.held {
+            // The old stretch is left unused until the next whole layout.
+            if r.span_end + bucket.room * lods > r.visible_span {
+                r.layout_stale = true
+                return
+            }
+            r.buckets[c][b.to_u64()].at = r.span_end
+            r.buckets[c][b.to_u64()].held = bucket.room * lods
+            r.span_end += bucket.room * lods
+        }
+        let placed = r.buckets[c][b.to_u64()]
+        let at = ((class * r.bucket_room + b) * MAX_LODS).to_u64() * 5
+        for v in 0..views {
+            let words: Vec<u32> = Vec.with_capacity(MAX_LODS.to_u64() * 5)
+            for l in 0..MAX_LODS {
+                let command = r.command_of(placed, l.to_u64())
+                for i in 0..5 {
+                    words.push(if i == 4 && l < lods { command[i] + v * r.visible_span } else { command[i] })
+                }
+            }
+            let from = v.to_u64() * stride + at
+            for i in 0..words.len() { r.command_words[from + i] = words[i] }
+            r.template.write_u32(from * 4, words)
+        }
+    }
+    r.changed_buckets.clear()
+    r.layouts += 1
 }
 
 priv fn Renderer.bind_scene(r: Renderer) needs { Gl } {

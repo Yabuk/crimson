@@ -34,7 +34,7 @@ priv struct Puppets {
 
 fn new_puppets() -> Puppets needs { Gl } {
     Puppets {
-        parts: Buffer.new(16), vao: 0, words: [], bones: [Buffer.new(16), Buffer.new(16)], bone_space: RangeAllocator.new(),
+        parts: Buffer.fixed(16), vao: 0, words: [], bones: [Buffer.new(16), Buffer.new(16)], bone_space: RangeAllocator.new(),
         palettes: new_mirror(1, 64), palette_space: RangeAllocator.new(), all: [], fresh: [],
     }
 }
@@ -55,7 +55,7 @@ pub fn Renderer.add_puppet_mesh(mut r: Renderer, move data: MeshData, parts: [u3
     id
 }
 
-priv fn Buffer.reserve_to(mut b: Buffer, need: u64) needs { Gl } { let _ = b.reserve(need) }
+fn Buffer.reserve_to(mut b: Buffer, need: u64) needs { Gl } { let _ = b.reserve(need) }
 
 /// Place a puppet. Its bones start out of sight, until `move_puppet`.
 pub fn Renderer.spawn_puppet(mut r: Renderer, mesh: MeshId, palette: [MaterialId], bones: u32) -> EntityId {
