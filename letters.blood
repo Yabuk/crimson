@@ -158,21 +158,26 @@ test "coverage is exact for a box off the grid, and holes stay empty" {
     assert (twice[1] - 1.0).abs() < 0.001 && (twice[2] - 1.0).abs() < 0.001
 }
 
+/// The letters E, n, d and s of OpenMono ExtraBold: a font small enough to carry along, so that the test reads no file.
+const TINY: str = "000100000007004000020030636d617001150105000004a00000004c676c79667d0423480000007c0000038e686561642f627aeb00000438000000366868656105b900950000047c00000024686d7478030a00f5000004700000000c6c6f6361011a026c0000042c0000000c6d617870004401810000040c000000200001005d0000020302b2000b0000010101010101010101010101005d000001a60000fede000000e20000ff1e000001220000000002b20000ff920000ff5a0000ff920000ff3e0000ff920002004dfff8020302e4001b002f000000000000000001010000000000000000000001010101010100000000000000000101000000000000000001010000000000d9ffd4ffdaffe1ffecfff900000000000000070014001f0026002c002c002b0026001f000a000000840000ff7c0000fff6ffe1ffdaffd50031001d001a0012000000000000ffeeffe6ffe3ffe4ffe3ffe6ffee0000000000000012001a001dfff80008001400200028002b001600ce0016002b00280020001400080000fff8ffedffe0ffed01220000fd1c00000046ffedffe0ffedfff8006e0004000c0019000e00ce000e0019000c00040000fffcfff4ffe7fff2ff32fff2ffe7fff4fffc00010055000002030210001c0000010101010000000001000000000000010101010000000000000000010100550000008400000009001e0026002a00150016002b0026001e0012000700000000ff7c00000000fff0ffe7ffe4ffe4ffe4ffe7fff000000000000002080000ffbb0013001f0013000800000000fff8ffebffe0ffd9ffd5ffeafe950000016b000e0018000d00040000fffcfff3ffe8fff2fe950000010053fff80203021000500000010000000000000101010100000000000000000100000000000000000000000000000100000000000000000000000001010101000000000000000001000000000000000000000000000001000000000000012bffe8ffcfffd1ffd4ffdeffee0000000000830000000000140019001b001a001a0019001500000000ffecffe5ffe4ffe4ffe4ffe5ffe6ffe6ffe8ffebffeffff3fffa0000000000110020002a002d003000300030002d002a0020001100000000ff7d00000000ffefffe9ffe7ffe8ffe8ffe9ffed000000000015001a001c001c001c001c001a001a001700150012000d000600000000ffeeffdeffd5ffd0ffd0fff800000005000d00180024002e001800070000fffffff2ffedfff7fffd0000000300080012000d000e0017000c000800070008000a000b000e001100140017001a001d000e0018002e00240018000e00050000fffbfff2ffe8ffdcffd3ffe8fff900000002000c0013000a00030000fffdfff8ffeefff4fff1ffeafff3fff8fff9fff8fff6fff5fff2ffefffedffe8ffe6ffe4fff1ffe8ffd1ffdcffe9fff2fffb0000000001000000050180003e0000000000010000000000000000000000000000000000000000002500a500f501c70001000000010083648755245f0f3cf5001f03e800000000e73f9c0000000000e73f9c00fc17fd7b0599041000000000000200000000000002580055005d004d005500530001000003c5ff24004104b0fc17fcbf05990001000000000000000000000000000000010000000200000003000000140003000100000014000400380000000a00080002000200450064006e0073ffff000000450064006e0073ffffffbcff9eff95ff91000100000000000000000000"
+
+priv fn half_byte(c: u8) -> u8 { if c > 96 { c - 87 } else { c - 48 } }
+
 test "letters are packed without touching, and a line is as wide as its letters" {
-    provide { std.sys.Host } {
-        let .Ok(data) = try std.sys.Fs.read("demo/OpenMono-ExtraBold.ttf") else { return }
-        let f = Font.parse(data)?
-        let (picture, l) = f.letters(28.0, "Loose Ends, 0123456789!")
-        assert picture.width == 256 && l.has(76) && !l.has(90)
-        for i in 1..l.cells.len() {
-            for k in 1..i {
-                let (a, b) = (l.cells[i], l.cells[k])
-                assert a.x >= b.x + b.wide || b.x >= a.x + a.wide || a.y >= b.y + b.high || b.y >= a.y + a.high || a.wide == 0 || b.wide == 0
-            }
+    let digits = std.bytes.of_str(TINY)
+    let data: Vec<u8> = []
+    for i in 0..digits.len() / 2 { data.push(half_byte(digits[i * 2]) * 16 + half_byte(digits[i * 2 + 1])) }
+    let f = Font.parse(data)?
+    let (picture, l) = f.letters(28.0, "Ends")
+    assert l.has(69) && !l.has(90) && l.cells.len() >= 4
+    for i in 1..l.cells.len() {
+        for k in 0..i {
+            let (a, b) = (l.cells[i], l.cells[k])
+            assert a.x >= b.x + b.wide || b.x >= a.x + a.wide || a.y >= b.y + b.high || b.y >= a.y + a.high || a.wide == 0 || b.wide == 0
         }
-        assert (l.width("Ends") - f.width("Ends", 28.0)).abs() < 0.01
-        let ink: u64 = 0
-        for i in 0..picture.pixels.len() / 4 { if picture.pixels[i * 4 + 3] > 200 { ink += 1 } }
-        assert ink > 1000
     }
+    assert (l.width("Ends") - f.width("Ends", 28.0)).abs() < 0.01
+    let ink: u64 = 0
+    for i in 0..picture.pixels.len() / 4 { if picture.pixels[i * 4 + 3] > 200 { ink += 1 } }
+    assert ink > 300
 }
