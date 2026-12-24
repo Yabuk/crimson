@@ -1,0 +1,116 @@
+namespace crimson.demo
+
+// `--drape FILE`: a plain skirt on capsules, three times over: hanging, with one thigh raised, and sitting.
+
+priv fn legs(mut c: crimson.ClothColliders, at: f32, forward: [f32; 2], sits: bool) {
+    c.capsules.clear()
+    let high: f32 = if sits { 0.45 } else { 0.72 }
+    for s in 0..2 {
+        let hip = crimson.vec3(at + (if s == 0 { 0.085 } else { -0.085 }), high, 0.0)
+        let way = crimson.vec3(0.0, -forward[s].cos(), forward[s].sin())
+        let knee = hip.add(way.scale(0.36))
+        c.capsules.push(crimson.ClothCapsule { a: hip.add(way.scale(0.06)), b: knee, ra: 0.085, rb: 0.072 })
+        c.capsules.push(crimson.ClothCapsule { a: knee, b: crimson.vec3(knee.x, 0.06, knee.z), ra: 0.07, rb: 0.052 })
+    }
+    c.ground = .Some(0.0)
+    c.seat = if sits { .Some(crimson.ClothSeat { middle: crimson.vec3(at, 0.36, -0.08), across: crimson.vec3(0.4, 0.0, 0.0), along: crimson.vec3(0.0, 0.0, 0.22) }) } else { .None }
+}
+
+priv fn drape(o: Options) needs { crimson.Gpu, std.sys.Fs, std.sys.Stdio } fails { crimson.GpuError, image.Error, std.sys.IoError } {
+    let device = crimson.Device.headless(.Fastest, o.debug)?
+    let r = crimson.Renderer.new(crimson.Config { width: o.width, height: o.height })?
+    set_time(mut r, 15.0)
+    let cloth_paint = r.add_material(crimson.Material { color: crimson.vec3(0.35, 0.35, 0.38), roughness: 0.9 })
+    let body_paint = r.add_material(crimson.Material { color: crimson.vec3(0.55, 0.4, 0.3), roughness: 0.7 })
+    let ground = r.add_mesh(crimson.plane(12.0, 12.0, 4, 1.0))
+    let floor = r.add_material(crimson.Material { color: crimson.vec3(0.5, 0.5, 0.5), roughness: 0.9 })
+    let _ = r.spawn(ground, floor, crimson.IDENTITY)
+    let yarn = crimson.Yarn {}
+    let rings: [(f32, f32); 8] = [(0.12, 0.14), (0.03, 0.17), (-0.04, 0.19), (-0.11, 0.21), (-0.17, 0.23), (-0.23, 0.245), (-0.29, 0.26), (-0.35, 0.275)]
+    let poses: [([f32; 2], bool); 3] = [([0.0, 0.0], false), ([1.2, -0.3], false), ([1.57, 1.57], true)]
+    for k in 0..3 {
+        let at = (k.to_f32() - 1.0) * 0.9
+        let (forward, sits) = poses[k]
+        let worn = crimson.Cloth.new(crimson.Cage.around(20, rings, 1.0, 2, yarn), yarn)
+        let standing = crimson.ClothColliders.new()
+        legs(mut standing, at, [0.0, 0.0], false)
+        let on = crimson.ClothColliders.new()
+        legs(mut on, at, forward, sits)
+        let hips = crimson.Mat4.translation(crimson.vec3(at, if sits { 0.45 } else { 0.72 }, 0.0))
+        worn.settle(hips, standing, on, 240)
+        // The skirt: a grid much finer than the cage, every vertex between four of its nodes.
+        let (around, down) = (96u32, 24u32)
+        let mesh = crimson.MeshData.empty()
+        let parts: Vec<u32> = []
+        let softs: Vec<u32> = []
+        for j in 0..down + 1 {
+            let y = 0.12 - 0.47 * j.to_f32() / down.to_f32()
+            let wide: f32 = 0.14 + 0.135 * j.to_f32() / down.to_f32()
+            for i in 0..around + 1 {
+                let (s, c) = (i.to_f32() / around.to_f32() * std.f32.TAU).sin_cos()
+                let p = crimson.vec3(s * wide, y, c * wide)
+                mesh.positions.push(p)
+                mesh.uvs.push(crimson.vec2(i.to_f32() / around.to_f32(), y))
+                let (u, v) = worn.cage.place(p)
+                parts.push(crimson.puppet_part(0, 0, 0.0, false))
+                softs.push(crimson.puppet_soft(20, u, v))
+            }
+        }
+        for j in 0..down {
+            for i in 0..around {
+                let a = j * (around + 1) + i
+                for x in [a, a + around + 1, a + around + 2, a, a + around + 2, a + 1] { mesh.indices.push(x) }
+            }
+        }
+        mesh.complete()
+        let levels = crimson.build_lods(mesh, 1)
+        let id = r.add_soft_puppet_mesh(mesh, parts, softs, levels, crimson.Sphere { center: crimson.ZERO3, radius: 4.0 })
+        let puppet = r.spawn_puppet(id, [cloth_paint], worn.cage.count().to_u32())
+        let bones: Vec<crimson.Mat4> = [crimson.IDENTITY for _ in 0..worn.cage.count()]
+        worn.bones(mut bones, 0)
+        r.move_puppet(puppet, crimson.IDENTITY, bones, 0.0)
+        for bar in on.capsules {
+            let d = bar.b.sub(bar.a)
+            let thick = (bar.ra + bar.rb) * 0.5
+            let shape = r.add_mesh(crimson.capsule(thick, d.length(), 24))
+            let turn = crimson.Quat.axis_angle(crimson.vec3(1.0, 0.0, 0.0), (-d.z).atan2(-d.y))
+            let _ = r.spawn(shape, body_paint, crimson.Mat4.trs(bar.a.lerp(bar.b, 0.5), turn, crimson.ONE3))
+        }
+    }
+    let camera = crimson.Camera.look_at(crimson.vec3(1.0, 1.05, 2.6), crimson.vec3(0.0, 0.38, 0.0), 0.62)
+    for _ in 0..40 {
+        r.render(camera, 1.0 / 60.0)
+        device.flush()
+    }
+    std.sys.Fs.write(o.drape, r.screenshot()?)?
+    std.sys.Stdio.write_out("wrote ${o.drape}\n")?
+    r.free()
+    device.close()
+}
+
+/// `--cloth-bench`: what a frame of walking costs, for one skirt and for ten. No graphics card.
+priv fn cloth_bench() needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let yarn = crimson.Yarn { substeps: 2, tighten: 6 }
+    let rings: [(f32, f32); 8] = [(0.12, 0.15), (0.02, 0.18), (-0.033, 0.195), (-0.087, 0.21), (-0.14, 0.23), (-0.193, 0.25), (-0.247, 0.265), (-0.3, 0.285)]
+    for many in [1u64, 10] {
+        let worn: Vec<crimson.Cloth> = [crimson.Cloth.new(crimson.Cage.around(16, rings, 1.0, 1, yarn), yarn) for _ in 0..many]
+        let standing = crimson.ClothColliders.new()
+        legs(mut standing, 0.0, [0.0, 0.0], false)
+        let on = crimson.ClothColliders.new()
+        let bones: Vec<crimson.Mat4> = [crimson.IDENTITY for _ in 0..160]
+        let frames: u64 = 1200
+        let begun: u64 = 0
+        for f in 0..frames + 60 {
+            if f == 60 { begun = std.sys.Clock.now() }
+            let swing = (f.to_f32() * 0.2).sin() * 0.45
+            legs(mut on, 0.0, [swing, -swing], false)
+            let hips = crimson.Mat4.translation(crimson.vec3(0.0, 0.72, 0.0))
+            for i in 0..worn.len() {
+                worn[i].advance(hips, standing, on, 1.0 / 60.0)
+                worn[i].bones(mut bones, 0)
+            }
+        }
+        let each = (std.sys.Clock.now() - begun).to_f64() / 1.0e6 / frames.to_f64()
+        std.sys.Stdio.write_out("$many skirts: $each ms a frame\n")?
+    }
+}

@@ -26,6 +26,9 @@ pub struct Options {
     reel: u32 = 0
     /// Write the trailer's music to `out` as WAV.
     score: bool = false
+    /// Where to save the picture of a skirt on capsules.
+    drape: str = ""
+    cloth_bench: bool = false
     /// glTF file for the gltf scene.
     model: str = ""
     /// Stop the window after this many frames; 0 runs until closed.
@@ -72,6 +75,7 @@ priv fn parse(args: [str]) -> Options {
             "--reel" => { o.reel = (std.text.parse_u64(next) ?? 1).to_u32() }
             "--hours" => { o.hours = next.clone() }
             "--out" => { o.out = next.clone() }
+            "--drape" => { o.drape = next.clone() }
             "--size" => {
                 let at = next.find("x") ?? 0
                 if at > 0 {
@@ -85,6 +89,10 @@ priv fn parse(args: [str]) -> Options {
             }
             "--window" => {
                 o.window = true
+                used = 1
+            }
+            "--cloth-bench" => {
+                o.cloth_bench = true
                 used = 1
             }
             "--bench" => {
@@ -144,6 +152,8 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdi
 
 priv fn show(o: Options) needs { crimson.Gpu, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { crimson.GpuError, crimson.GltfError, crimson.FontError, image.Error, std.sys.IoError } {
     if o.score { return std.sys.Fs.write(o.out, score())? }
+    if o.drape != "" { return drape(o)? }
+    if o.cloth_bench { return cloth_bench()? }
     if o.reel > 0 && o.reel.to_u64() <= SHOTS.len() { return reel(o, o.reel.to_u64() - 1)? }
     let adapter: crimson.Adapter = if o.software { .Software } else { .Fastest }
     if o.window { return play(o, adapter)? }
