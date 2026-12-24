@@ -13,6 +13,8 @@ pub const CLOTH_STEP: f32 = 1.0 / 120.0
 
 /// A frame never takes more steps than this; the rest of its time is let go.
 pub const CLOTH_STEPS_AT_MOST: u32 = 6
+/// How fast a body may turn under its cloth, in radians a second, before the cloth is taken along.
+pub const CLOTH_TURN: f32 = 4.0
 
 /// Two particles that keep their distance. `give` is the compliance when they are further apart, `yield` when closer.
 @derive(Copy)
@@ -457,6 +459,7 @@ pub fn Cloth.advance(mut c: Cloth, hips: Mat4, standing: ClothColliders, on: Clo
     let gone = hips.position().sub(c.hips.position())
     if !c.started || gone.length() > 0.45 * c.scale + dt * 4.0 { c.settle(hips, standing, on, 90); return }
     if dt <= 0.0 { return }
+    c.turn_with(hips, CLOTH_TURN * dt)
     let waiting = c.owed
     c.owed += dt
     let steps = (c.owed / CLOTH_STEP + 0.001).to_u32()
@@ -476,6 +479,34 @@ pub fn Cloth.advance(mut c: Cloth, hips: Mat4, standing: ClothColliders, on: Clo
     }
     c.hips = hips
     c.colliders.take(on)
+}
+
+/// A body that turns faster than the cloth can follow takes it along, or a quick about-face would wind the cloth around the
+/// legs for good. `lags` is how far it may be left behind in this frame, in radians.
+priv fn Cloth.turn_with(mut c: Cloth, hips: Mat4, lags: f32) {
+    let (was, now) = (c.hips.dir(vec3(0.0, 0.0, 1.0)), hips.dir(vec3(0.0, 0.0, 1.0)))
+    let turned = (now.x * was.z - now.z * was.x).atan2(now.x * was.x + now.z * was.z)
+    let over = turned - turned.clamp(-lags, lags)
+    if over == 0.0 { return }
+    let (cos, sin) = (over.cos(), over.sin())
+    let middle = c.hips.position()
+    for i in 0..c.pos.len() {
+        c.pos[i] = cloth_turned(c.pos[i], middle, cos, sin)
+        c.prev[i] = cloth_turned(c.prev[i], middle, cos, sin)
+        c.before[i] = cloth_turned(c.before[i], middle, cos, sin)
+    }
+    // The frame it is driven from has turned too.
+    for k in [0u64, 4, 8] {
+        let (x, z) = (c.hips.m[k], c.hips.m[k + 2])
+        c.hips.m[k] = x * cos + z * sin
+        c.hips.m[k + 2] = z * cos - x * sin
+    }
+}
+
+/// `p` taken round the upright line through `middle`.
+priv fn cloth_turned(p: Vec3, middle: Vec3, cos: f32, sin: f32) -> Vec3 {
+    let (x, z) = (p.x - middle.x, p.z - middle.z)
+    vec3(middle.x + x * cos + z * sin, p.y, middle.z + z * cos - x * sin)
 }
 
 /// Particle `i` as it is seen now, between the last two steps.
