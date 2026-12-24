@@ -100,7 +100,6 @@ uint64_t speakers_wait(void)
     UINT32 queued = 0;
     if (FAILED(IAudioClient_GetCurrentPadding(a.client, &queued))) { let_go(); return 0; }
     if (a.playing && queued == 0) gaps++;
-    a.playing = 0;
     return a.size - queued;
 }
 
