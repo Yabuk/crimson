@@ -345,7 +345,7 @@ priv fn Renderer.cull(r: Renderer, view: u32, f: Frustum, mode: u32, pixels_per_
     p[25] = (view * r.view_slots()).to_f32()
     p[26] = mode.to_f32()
     p[27] = pixels_per_unit
-    p[28] = r.targets.hiz.width.to_f32()
+    p[28] = if mode != 0 { r.targets.hiz.width.to_f32() } else if ortho { (view - VIEW_CASCADE).to_f32() } else { 0.0 }
     p[29] = r.targets.hiz.height.to_f32()
     p[30] = if r.settings.occlusion_culling { r.targets.hiz.levels.to_f32() } else { 0.0 }
     p[31] = if ortho { 1.0 } else { 0.0 }
@@ -448,7 +448,8 @@ priv fn Renderer.draw_cascades(r: Renderer, cascades: [Cascade], parity: u64) ne
         for c in 0..3 { f.planes[16 + c] = 0.0 }
         f.planes[19] = 1.0
         let texels = 1.0 / cascades[i].texel
-        r.cull(VIEW_CASCADE + i.to_u32(), f, 0, texels / 0.7, true)
+        // No shadow is sharper than about two texels.
+        r.cull(VIEW_CASCADE + i.to_u32(), f, 0, texels / 1.5, true)
     }
     Gl.enable(GL_DEPTH_TEST)
     Gl.depth_func(GL_GREATER)

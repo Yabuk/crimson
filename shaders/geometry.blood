@@ -6,6 +6,7 @@ namespace crimson
 /// pc[0..5]  frustum planes
 /// pc[6]     instance count, first command of the view, mode, LOD error scale
 /// pc[7]     hi-z width, hi-z height, hi-z levels, 1 for orthographic LOD
+/// Shadow views have no hi-z: pc[7].x is the number of the cascade there, 0 for local lights.
 pub const CULL_CS: str = r#"
 layout(local_size_x = 64) in;
 struct MeshLod { uint first, count; int base; float error; };
@@ -49,6 +50,18 @@ bool occluded(vec3 center, float radius) {
     return nearest < far;
 }
 
+// Whatever is shaded takes the finest cascade it is inside of. So a caster whose shadow falls inside that one is not needed in the next.
+// Things that stand far above what they shade, for their size, are drawn in both.
+bool finer_cascade_has_it(vec3 center, float radius, int cascade) {
+    if (cascade < 1) return false;
+    mat4 vp = F.cascade_vp[cascade - 1];
+    vec3 q = (vp * vec4(center, 1.0)).xyz;
+    float per_meter = length(vec3(vp[0][0], vp[1][0], vp[2][0]));
+    // The widest penumbra, and the band where the two are blended.
+    float reach = (radius + 28.0 * F.cascade_texel[cascade]) * per_meter;
+    return max(abs(q.x), abs(q.y)) + reach < 0.92 && q.z * F.cascade_range[cascade - 1] > 9.0 * radius;
+}
+
 void main() {
     uint id = gl_GlobalInvocationID.x;
     if (id >= uint(pc[6].x)) return;
@@ -70,6 +83,7 @@ void main() {
     bool inside = true;
     for (int i = 0; i < 6; i++) inside = inside && dot(pc[i].xyz, center) + pc[i].w >= -radius;
     if (inside && mode == 2) inside = !occluded(center, radius);
+    if (inside && mode == 0) inside = !finer_cascade_has_it(center, radius, int(pc[7].x));
     if (mode == 2) {
         bool was = seen[id] != 0u;
         seen[id] = inside ? 1u : 0u;
