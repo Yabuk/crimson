@@ -125,11 +125,13 @@ What an engine touches:
 | Start | `Device.windowed`, `Device.headless`, `Renderer.new`, `Renderer.resize` |
 | Assets | `add_mesh`, `add_texture`, `add_material`, `update_material`, `remove_mesh`, `remove_texture` |
 | Entities | `spawn`, `despawn`, `set_transform`, `teleport`, `set_material`, `set_casts_shadow` |
+| Big scenes | `MeshData.ready` on any thread, then `add_ready_mesh` |
+| Puppets | `add_puppet_mesh`, `spawn_puppet`, `move_puppet`, `puppet_jumped` |
 | Lights | `add_light`, `set_light`, `remove_light` |
 | glTF | `Asset.load`, `add_asset`, `spawn_actor`, `pose_actor`, `Clip.sample`, `Pose.blend` |
 | Queries | `pick` (against bounding spheres), `bounds`, `mesh_bounds`, `stats`, `timer.passes` |
 | Particles | `add_emitter`, `set_emitter`, `burst`, `remove_emitter` |
-| Overlay | `overlay.text`, `rect`, `sprite`, `line`, `wire_box`, `wire_sphere`, `axes` |
+| Overlay | `Font.letters`, `overlay.write`, `overlay.text`, `rect`, `sprite`, `line`, `wire_box`, `wire_sphere`, `axes` |
 | Look | the public fields of `r.settings` and `r.environment`, safe to change every frame |
 | Output | `present`, `read_pixels`, `screenshot` |
 
@@ -157,11 +159,20 @@ Conventions: right-handed, +Y up, meters, counter-clockwise front faces, reverse
 
 Meshes get up to five levels of detail when added, simplified with quadric error metrics.
 
+## Puppets
+
+A puppet is one mesh with up to 64 rigid bones and a palette of up to 64 materials of its own, so a thousand people of a few shapes are a
+thousand entities and a few meshes. Every vertex also has a place on a thread. One number per puppet says how much of the thread has been pulled out,
+and everything before it is cut off to a fraction of a stitch; a part can also appear only once its thread is gone. RTX 4060 Laptop, 1920x1080, a street in the sun:
+300 puppets of about 60,000 vertices cost 3.3 ms, 1000 cost 8.7 ms. `direct.blood` does not draw them yet.
+
 ## Files
 
 - `renderer.blood`, `passes.blood`: scene API and the frame itself
 - `scene.blood`, `frame.blood`: materials, lights, camera, settings, environment
 - `particles.blood`: GPU particle emitters
+- `puppet.blood`: people of rigid parts that come undone along a thread
+- `letters.blood`: flat letters of any TrueType font for the overlay, as sharp as the screen
 - `font.blood`: solid, bevelled letters from a TrueType font
 - `mesh.blood`, `lod.blood`, `texture.blood`, `gltf.blood`, `actor.blood`: assets and animation
 - `device.blood`, `window.blood`, `gl.blood`, `targets.blood`: context, input, bindings, render targets
