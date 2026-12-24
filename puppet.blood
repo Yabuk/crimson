@@ -4,9 +4,10 @@ namespace crimson
 // the puppet's own palette, and knows its place on the thread the puppet is made of, so it can come undone from one end.
 
 /// How a vertex belongs to its puppet, packed into one word: which bone (0 to 63), which entry of the palette (0 to 63), and how
-/// far along the thread, from 0 up to `NEVER_UNDONE`.
-pub fn puppet_part(bone: u32, slot: u32, thread: f32) -> u32 {
-    (bone & 63) | (slot & 63) << 6 | std.num.min((thread.max(0.0) * 256.0 + 0.5).to_u32(), 0xF_FFFF) << 12
+/// far along the thread, from 0 up to `NEVER_UNDONE`. It is there until the thread has come off that far or, for what is `left`
+/// behind, only from then on.
+pub fn puppet_part(bone: u32, slot: u32, thread: f32, left: bool) -> u32 {
+    (bone & 63) | (slot & 63) << 6 | if left { 1u32 << 12 } else { 0 } | std.num.min((thread.max(0.0) * 128.0 + 0.5).to_u32(), 0x7_FFFF) << 13
 }
 
 /// No thread is this long: such a vertex stays whatever has come undone.
@@ -141,7 +142,7 @@ priv fn two_balls(mut r: Renderer) -> EntityId needs { Gl } {
     let parts: Vec<u32> = []
     for k in 0u32..2 {
         m.append(ball, IDENTITY)
-        for _ in ball.positions { parts.push(puppet_part(k, k, k.to_f32() * 10.0 + 1.0)) }
+        for _ in ball.positions { parts.push(puppet_part(k, k, k.to_f32() * 10.0 + 1.0, false)) }
     }
     let levels = build_lods(m, 1)
     let mesh = r.add_puppet_mesh(m, parts, levels, Sphere { center: UP, radius: 3.0 })

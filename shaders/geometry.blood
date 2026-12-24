@@ -150,7 +150,7 @@ layout(location = 4) in uint a_instance;
 layout(location = 5) in vec3 a_previous;
 #endif
 #ifdef PUPPET
-// Bone, palette entry and place on the thread. An instance keeps its first bone, first palette entry, how much of the thread is
+// Bone, palette entry, whether it is left behind, and place on the thread. An instance keeps its first bone, first palette entry, how much of the thread is
 // gone and whether it has only just appeared where others keep their last transform.
 layout(location = 5) in uint a_part;
 layout(std430, binding = 12) readonly buffer Bones { vec4 bones[]; };
@@ -174,7 +174,8 @@ void main() {
 #ifdef PUPPET
     uint bone = (uint(it.prev0.x) + (a_part & 63u)) * 3u;
     it.material = palettes[uint(it.prev0.y) + ((a_part >> 6) & 63u)];
-    gl_ClipDistance[0] = float(a_part >> 12) / 256.0 - it.prev0.z;
+    float ahead = float(a_part >> 13) / 128.0 - it.prev0.z;
+    gl_ClipDistance[0] = (a_part & 4096u) != 0u ? -ahead : ahead;
     bool fresh = it.prev0.w > 0.5;
     it.row0 = bones[bone]; it.row1 = bones[bone + 1u]; it.row2 = bones[bone + 2u];
     it.prev0 = bones_before[bone]; it.prev1 = bones_before[bone + 1u]; it.prev2 = bones_before[bone + 2u];
