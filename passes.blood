@@ -448,8 +448,8 @@ priv fn Renderer.draw_cascades(r: Renderer, cascades: [Cascade], parity: u64) ne
         for c in 0..3 { f.planes[16 + c] = 0.0 }
         f.planes[19] = 1.0
         let texels = 1.0 / cascades[i].texel
-        // No shadow is sharper than about two texels.
-        r.cull(VIEW_CASCADE + i.to_u32(), f, 0, texels / 1.5, true)
+        // No shadow is sharper than about four texels.
+        r.cull(VIEW_CASCADE + i.to_u32(), f, 0, texels / 3.0, true)
     }
     Gl.enable(GL_DEPTH_TEST)
     Gl.depth_func(GL_GREATER)
