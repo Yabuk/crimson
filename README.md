@@ -176,7 +176,8 @@ and everything before it is cut off to a fraction of a stitch; a part can also a
 - `font.blood`: solid, bevelled letters from a TrueType font
 - `mesh.blood`, `lod.blood`, `texture.blood`, `gltf.blood`, `actor.blood`: assets and animation
 - `device.blood`, `window.blood`, `gl.blood`, `targets.blood`: context, input, bindings, render targets
-- `platform/`: the window, its input and the OpenGL context in C, once for Linux and once for Windows
+- `speakers.blood`: samples to the speakers, through WASAPI; quiet on Linux. Mixing is up to the program
+- `platform/`: the window, its input, the OpenGL context and the speakers in C, once for Linux and once for Windows
 - `shaders/`: all GLSL
 - `direct.blood`, `gpu/`: the geometry pass a second time, through a GPU interface of our own (see below)
 - `demo/`: the scenes above, built from procedural textures and shapes

@@ -1,0 +1,26 @@
+namespace crimson
+
+/// The speakers of the machine: `RATE` pairs a second, left and right in turn, from -1 to 1. Give them a thread of their own:
+///
+///     Speakers.open()
+///     while playing {
+///         let pairs = Speakers.wait()          // as long as it takes, a tenth of a second at most
+///         mixer.fill(mut buffer[0..pairs * 2]) // whatever makes the sound
+///         Speakers.play(buffer[0..pairs * 2])
+///     }
+///     Speakers.close()
+///
+/// They follow the system from one device to another. Without any, and on Linux, they keep time and stay quiet.
+pub extern service Speakers {
+    /// 1 if there is something to play on now. If not, go on anyway: it may turn up.
+    fn open() -> i32 = "speakers_open";
+    /// Waits until there is room and returns for how many pairs. 0 is no error.
+    fn wait() -> u64 = "speakers_wait";
+    fn play(samples: [f32]) = "speakers_play";
+    fn close() = "speakers_close";
+    /// How often the next samples came too late, so that there was a gap. Counts since the program started.
+    fn gaps() -> u64 = "speakers_gaps";
+}
+
+/// Pairs of samples a second.
+pub const SPEAKERS_RATE: u32 = 48000
