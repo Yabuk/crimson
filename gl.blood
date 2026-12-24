@@ -128,6 +128,7 @@ pub const GL_BLEND: u32 = 0x0BE2
 pub const GL_SCISSOR_TEST: u32 = 0x0C11
 pub const GL_TEXTURE_CUBE_MAP_SEAMLESS: u32 = 0x884F
 pub const GL_DEPTH_CLAMP: u32 = 0x864F
+pub const GL_CLIP_DISTANCE0: u32 = 0x3000
 pub const GL_POLYGON_OFFSET_FILL: u32 = 0x8037
 
 pub const GL_LOWER_LEFT: u32 = 0x8CA1

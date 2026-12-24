@@ -87,7 +87,9 @@ const CLASS_OPAQUE: u32 = 0
 const CLASS_MASKED: u32 = 1
 const CLASS_BLEND: u32 = 2
 const CLASS_SKINNED: u32 = 3
-const CLASS_COUNT: u32 = 4
+/// One mesh moved by rigid bones, see puppet.blood.
+const CLASS_PUPPET: u32 = 4
+const CLASS_COUNT: u32 = 5
 const MAX_LODS: u32 = 5
 const NO_BUCKET: u32 = 0xFFFF_FFFF
 
@@ -133,7 +135,7 @@ priv struct MeshRecord {
     lods: Vec<(u32, u32, f32)>
     bounds: Sphere
     // Command bucket per draw class, or NO_BUCKET.
-    buckets: [u32; 4]
+    buckets: [u32; 5]
     skin_first: u32
     skin_count: u32
     alive: bool
@@ -196,7 +198,7 @@ struct Mirror {
     behind: bool
 }
 
-priv fn new_mirror(stride: u64, capacity: u64) -> Mirror needs { Gl } {
+fn new_mirror(stride: u64, capacity: u64) -> Mirror needs { Gl } {
     Mirror { words: [], stride, buffer: Buffer.new(stride * 4 * capacity), dirty: [], marked: [], changes: 0, behind: false }
 }
 
@@ -251,7 +253,7 @@ fn Mirror.forget(mut m: Mirror) {
 }
 
 /// Rows of an object-to-world matrix as words.
-priv fn row_words(m: Mat4) -> [u32; 12] {
+fn row_words(m: Mat4) -> [u32; 12] {
     let a = m.m
     [
         a[0].to_bits(), a[4].to_bits(), a[8].to_bits(), a[12].to_bits(),

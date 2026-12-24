@@ -110,6 +110,7 @@ pub struct Renderer {
     priv joint_space: RangeAllocator
     priv joints: Mirror
     priv skinned_vao: [u32; 2]
+    priv puppets: Puppets
     // Lights
     priv lights: Vec<LightRecord>
     priv light_free: Vec<u32>
@@ -153,7 +154,7 @@ pub struct Renderer {
     priv fences: [u64; 3]
 }
 
-priv fn scene_vao(positions: Buffer, shading: Buffer, indices: Buffer, visible: Buffer, previous: Option<Buffer>) -> u32 needs { Gl } {
+priv fn scene_vao(positions: Buffer, shading: Buffer, indices: Buffer, visible: Buffer, previous: Option<Buffer>, parts: Option<Buffer>) -> u32 needs { Gl } {
     let ids: [u32; 1] = [0]
     Gl.create_vertex_arrays(1, mut ids)
     let v = ids[0]
@@ -177,6 +178,12 @@ priv fn scene_vao(positions: Buffer, shading: Buffer, indices: Buffer, visible: 
         Gl.va_vertex_buffer(v, 3, p.id, 0, 12)
         Gl.va_attrib(v, 5)
         Gl.va_format(v, 5, 3, GL_FLOAT, 0, 0)
+        Gl.va_binding(v, 5, 3)
+    }
+    if parts is .Some(p) {
+        Gl.va_vertex_buffer(v, 3, p.id, 0, 4)
+        Gl.va_attrib(v, 5)
+        Gl.va_format_i(v, 5, 1, GL_UNSIGNED_INT, 0)
         Gl.va_binding(v, 5, 3)
     }
     v
@@ -246,7 +253,7 @@ pub fn Renderer.new(config: Config) -> Renderer needs { Gl } fails { GpuError } 
         vertex_space: RangeAllocator.new(),
         index_space: RangeAllocator.new(),
         skin_space: RangeAllocator.new(),
-        vao: scene_vao(positions, shading, indices, visible, .None),
+        vao: scene_vao(positions, shading, indices, visible, .None, .None),
         meshes: [], free_meshes: [],
         uploader: Uploader { words: [], jobs: [], staging: Buffer.new(65536) },
         mesh_table: new_mirror(28, 64),
@@ -270,9 +277,10 @@ pub fn Renderer.new(config: Config) -> Renderer needs { Gl } fails { GpuError } 
         joint_space: RangeAllocator.new(),
         joints: new_mirror(12, 16),
         skinned_vao: [
-            scene_vao(skinned_a, skinned_shading, indices, visible, .Some(skinned_b)),
-            scene_vao(skinned_b, skinned_shading, indices, visible, .Some(skinned_a)),
+            scene_vao(skinned_a, skinned_shading, indices, visible, .Some(skinned_b), .None),
+            scene_vao(skinned_b, skinned_shading, indices, visible, .Some(skinned_a), .None),
         ],
+        puppets: new_puppets(),
         lights: [], light_free: [],
         light_table: new_mirror(16, 256),
         clusters: Buffer.new(16 * 9 * 24 * 128 * 4),
@@ -333,6 +341,7 @@ pub fn Renderer.free(move r: Renderer) needs { Gl } {
         r.line_buffer, r.quad_buffer, r.uploader.staging, r.particles,
     ]
     for b in buffers { b.free() }
+    free_puppets(r.puppets)
     let textures: [Texture; 12] = [
         r.cascade_map, r.local_map, r.transmittance, r.multiscatter, r.sky_view, r.sky_source, r.sky_env, r.brdf,
         r.fog[0], r.fog[1], r.fog_light, r.font,
@@ -373,6 +382,13 @@ pub fn Renderer.size(r: Renderer) -> (u32, u32) { (r.config.width, r.config.heig
 /// Upload a mesh and its automatically generated levels of detail.
 pub fn Renderer.add_mesh(mut r: Renderer, move data: MeshData) -> MeshId needs { Gl } {
     data.complete()
+    let levels = build_lods(data, MAX_LODS.to_u64())
+    let bounds = data.bounds()
+    r.place_mesh(data, levels, bounds)
+}
+
+fn Renderer.place_mesh(mut r: Renderer, move data: MeshData, levels: Vec<Lod>, bounds: Sphere) -> MeshId needs { Gl } {
+    data.complete()
     r.meshes_added += 1
     let skinned = data.joints.len() == data.positions.len() && data.joints.len() > 0
     let vertex_count = data.positions.len().to_u32()
@@ -393,7 +409,6 @@ pub fn Renderer.add_mesh(mut r: Renderer, move data: MeshData) -> MeshId needs {
         }
         r.skin_data.write_u32(skin_first.to_u64() * 8, words)
     }
-    let levels = build_lods(data, MAX_LODS.to_u64())
     let all: Vec<u32> = []
     for l in levels { all.append_copy(l.indices) }
     let first_index = r.index_space.alloc(all.len().to_u32())
@@ -407,10 +422,9 @@ pub fn Renderer.add_mesh(mut r: Renderer, move data: MeshData) -> MeshId needs {
         at += n
     }
     if moved_a || moved_b || moved_c { r.rebuild_vaos() }
-    let bounds = data.bounds()
     r.insert_mesh(MeshRecord {
         first_vertex, vertex_count, first_index, index_count: all.len().to_u32(), lods, bounds,
-        buckets: [NO_BUCKET; 4], skin_first, skin_count: if skinned { vertex_count } else { 0 }, alive: true,
+        buckets: [NO_BUCKET; 5], skin_first, skin_count: if skinned { vertex_count } else { 0 }, alive: true,
     })
 }
 
@@ -494,13 +508,14 @@ pub fn Renderer.update_material(mut r: Renderer, id: MaterialId, m: Material) {
 pub fn Renderer.material(r: Renderer, id: MaterialId) -> Material { r.materials[id.index.to_u64()] }
 
 fn Renderer.rebuild_vaos(mut r: Renderer) needs { Gl } {
-    let old: [u32; 3] = [r.vao, r.skinned_vao[0], r.skinned_vao[1]]
-    Gl.delete_vertex_arrays(3, old)
-    r.vao = scene_vao(r.positions, r.shading, r.indices, r.visible, .None)
+    let old: [u32; 4] = [r.vao, r.skinned_vao[0], r.skinned_vao[1], r.puppets.vao]
+    Gl.delete_vertex_arrays(4, old)
+    r.vao = scene_vao(r.positions, r.shading, r.indices, r.visible, .None, .None)
+    r.puppets.vao = scene_vao(r.positions, r.shading, r.indices, r.visible, .None, .Some(r.puppets.parts))
     let a = r.skinned_positions[0]
     let b = r.skinned_positions[1]
-    r.skinned_vao[0] = scene_vao(a, r.skinned_shading, r.indices, r.visible, .Some(b))
-    r.skinned_vao[1] = scene_vao(b, r.skinned_shading, r.indices, r.visible, .Some(a))
+    r.skinned_vao[0] = scene_vao(a, r.skinned_shading, r.indices, r.visible, .Some(b), .None)
+    r.skinned_vao[1] = scene_vao(b, r.skinned_shading, r.indices, r.visible, .Some(a), .None)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -549,7 +564,7 @@ const FLAG_CASTS: u32 = 2
 const FLAG_BLEND: u32 = 4
 const CLASS_SHIFT: u32 = 8
 
-priv fn Renderer.class_of(r: Renderer, index: u32) -> u32 { r.entity_flags[index.to_u64()] >> CLASS_SHIFT }
+fn Renderer.class_of(r: Renderer, index: u32) -> u32 { r.entity_flags[index.to_u64()] >> CLASS_SHIFT }
 
 /// Mesh, material, command slot and flags of an instance.
 priv fn Renderer.write_binding(mut r: Renderer, index: u32) {
@@ -577,7 +592,7 @@ pub fn Renderer.spawn(mut r: Renderer, mesh: MeshId, material: MaterialId, xf: M
     r.spawn_as(mesh, material, xf, class)
 }
 
-priv fn Renderer.spawn_as(mut r: Renderer, mesh: MeshId, material: MaterialId, xf: Mat4, class: u32) -> EntityId {
+fn Renderer.spawn_as(mut r: Renderer, mesh: MeshId, material: MaterialId, xf: Mat4, class: u32) -> EntityId {
     let index: u32 = 0
     if r.entity_free.len() > 0 {
         index = r.entity_free.pop() ?? 0
@@ -614,6 +629,7 @@ pub fn Renderer.despawn(mut r: Renderer, e: EntityId) {
     r.stale_shadows_near(e.index)
     r.leave_bucket(r.entity_mesh[i], r.class_of(e.index))
     if r.class_of(e.index) == CLASS_SKINNED { r.drop_skinned(e.index) }
+    if r.class_of(e.index) == CLASS_PUPPET { r.drop_puppet(e.index) }
     r.entity_flags[i] = 0
     let none: [u32; 1] = [0]
     r.instances.set(e.index, 27, none)
@@ -650,6 +666,8 @@ pub fn Renderer.set_material(mut r: Renderer, e: EntityId, material: MaterialId)
     if !r.is_alive(e) { return }
     let i = e.index.to_u64()
     let old = r.class_of(e.index)
+    // A puppet has a palette of its own.
+    if old == CLASS_PUPPET { return }
     let class = if old == CLASS_SKINNED { old } else { r.pick_class(material, r.transform(e)) }
     r.entity_material[i] = material.index
     if class != old {
@@ -718,7 +736,7 @@ pub fn Renderer.spawn_skinned(mut r: Renderer, mesh: MeshId, material: MaterialI
     let lods = r.meshes[src].lods.clone()
     let private = r.insert_mesh(MeshRecord {
         first_vertex, vertex_count: 0, first_index: 0, index_count: 0, lods, bounds,
-        buckets: [NO_BUCKET; 4], skin_first: r.meshes[src].skin_first, skin_count: 0, alive: true,
+        buckets: [NO_BUCKET; 5], skin_first: r.meshes[src].skin_first, skin_count: 0, alive: true,
     })
     let joint_first = r.joint_space.alloc(joint_count)
     while r.joints.count() < r.joint_space.end.to_u64() { let _ = r.joints.grow() }

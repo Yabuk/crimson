@@ -97,9 +97,11 @@ fn Renderer.draw_gbuffer(mut r: Renderer, v: View) needs { Gl } {
 
     r.timer.mark("upload")
     r.upload_scene()
+    r.upload_puppets(parity)
     r.timer.mark("skinning")
     r.skin_entities(parity)
     r.bind_scene()
+    r.bind_puppets(parity)
 
     // Two-phase occlusion culling: draw what was visible last frame, build a depth pyramid from
     // it, then test everything against that pyramid and draw what was missed.
@@ -209,8 +211,10 @@ priv fn Renderer.upload_scene(mut r: Renderer) needs { Gl } {
         if r.entity_flags[id.to_u64()] & FLAG_ALIVE != 0 { r.stale_shadows_near(id) }
     }
     for k in 0..r.skinned.len() { r.stale_shadows_near(r.skinned[k].entity) }
+    r.puppets.palettes.flush(mut r.uploader)
     r.instances.flush(mut r.uploader)
     r.settle(settling)
+    r.settle_puppets()
     r.mesh_table.flush(mut r.uploader)
     r.material_table.flush(mut r.uploader)
     r.light_table.flush(mut r.uploader)
@@ -225,7 +229,8 @@ priv fn Renderer.upload_scene(mut r: Renderer) needs { Gl } {
 fn Renderer.moved(r: Renderer) -> Vec<u32> {
     let out: Vec<u32> = []
     for id in r.instances.dirty {
-        if r.entity_flags[id.to_u64()] & FLAG_ALIVE == 0 { continue }
+        // A puppet keeps other things where the last transform would be.
+        if r.entity_flags[id.to_u64()] & FLAG_ALIVE == 0 || r.class_of(id) == CLASS_PUPPET { continue }
         let b = id.to_u64() * INSTANCE_WORDS
         for j in 0..12 {
             if r.instances.words[b + j] != r.instances.words[b + 12 + j] {
@@ -354,9 +359,17 @@ priv fn Renderer.cull(r: Renderer, view: u32, f: Frustum, mode: u32, pixels_per_
 priv fn Renderer.draw_class(r: Renderer, view: u32, class: u32, parity: u64) needs { Gl } {
     let n = r.buckets[class.to_u64()].len().to_u32() * MAX_LODS
     if n == 0 { return }
-    Gl.bind_vertex_array(if class == CLASS_SKINNED { r.skinned_vao[parity] } else { r.vao })
+    Gl.bind_vertex_array(if class == CLASS_SKINNED { r.skinned_vao[parity] } else if class == CLASS_PUPPET { r.puppets.vao } else { r.vao })
     let first = (view * r.view_slots() + class * r.bucket_room * MAX_LODS).to_u64()
     Gl.multi_draw_indirect(GL_TRIANGLES, GL_UNSIGNED_INT, first * 20, n.to_i32(), 20)
+}
+
+/// What has come undone is clipped away along the thread.
+priv fn Renderer.draw_puppets(r: Renderer, view: u32, program: u32, parity: u64) needs { Gl } {
+    Gl.enable(GL_CLIP_DISTANCE0)
+    Gl.use_program(program)
+    r.draw_class(view, CLASS_PUPPET, parity)
+    Gl.disable(GL_CLIP_DISTANCE0)
 }
 
 priv fn Renderer.begin_geometry(r: Renderer) needs { Gl } {
@@ -366,7 +379,7 @@ priv fn Renderer.begin_geometry(r: Renderer) needs { Gl } {
     for i in 0i32..5 { Gl.clear_framebuffer_fv(fbo, GL_COLOR, i, zero) }
     Gl.clear_framebuffer_fv(fbo, GL_DEPTH, 0, zero)
     let bias: [f32; 4] = [if r.settings.antialiasing { r.config.render_scale * 0.7 } else { 1.0 }, 0.0, 0.0, 0.0]
-    for class in 0..4 {
+    for class in 0..5 {
         if class != 2 { set_params(r.programs.gbuffer[class], bias) }
     }
     set_params(r.programs.blend, bias)
@@ -389,6 +402,9 @@ priv fn Renderer.draw_geometry(r: Renderer, view: u32, parity: u64) needs { Gl }
     r.draw_class(view, CLASS_MASKED, parity)
     Gl.use_program(r.programs.gbuffer[3])
     r.draw_class(view, CLASS_SKINNED, parity)
+    Gl.enable(GL_CULL_FACE)
+    r.draw_puppets(view, r.programs.gbuffer[4], parity)
+    Gl.disable(GL_CULL_FACE)
     Gl.disable(GL_FRAMEBUFFER_SRGB)
 }
 
@@ -417,6 +433,8 @@ priv fn Renderer.draw_depth(r: Renderer, view: u32, vp: Mat4, fbo: u32, size: u3
     Gl.use_program(r.programs.shadow[0])
     r.draw_class(view, CLASS_OPAQUE, parity)
     r.draw_class(view, CLASS_SKINNED, parity)
+    set_params(r.programs.shadow[4], vp.m)
+    r.draw_puppets(view, r.programs.shadow[4], parity)
     if r.buckets[CLASS_MASKED.to_u64()].len() > 0 {
         Gl.disable(GL_CULL_FACE)
         set_params(r.programs.shadow[1], vp.m)

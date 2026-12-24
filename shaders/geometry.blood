@@ -149,7 +149,17 @@ layout(location = 4) in uint a_instance;
 #ifdef SKINNED
 layout(location = 5) in vec3 a_previous;
 #endif
+#ifdef PUPPET
+// Bone, palette entry and place on the thread. An instance keeps its first bone, first palette entry, how much of the thread is
+// gone and whether it has only just appeared where others keep their last transform.
+layout(location = 5) in uint a_part;
+layout(std430, binding = 12) readonly buffer Bones { vec4 bones[]; };
+layout(std430, binding = 13) readonly buffer BonesBefore { vec4 bones_before[]; };
+layout(std430, binding = 14) readonly buffer Palettes { uint palettes[]; };
+out gl_PerVertex { vec4 gl_Position; float gl_ClipDistance[1]; };
+#else
 out gl_PerVertex { vec4 gl_Position; };
+#endif
 layout(location = 0) out V {
     vec3 normal;
     vec4 tangent;
@@ -161,6 +171,16 @@ layout(location = 0) out V {
 } v;
 void main() {
     Instance it = instances[a_instance];
+#ifdef PUPPET
+    uint bone = (uint(it.prev0.x) + (a_part & 63u)) * 3u;
+    it.material = palettes[uint(it.prev0.y) + ((a_part >> 6) & 63u)];
+    gl_ClipDistance[0] = float(a_part >> 12) / 256.0 - it.prev0.z;
+    bool fresh = it.prev0.w > 0.5;
+    it.row0 = bones[bone]; it.row1 = bones[bone + 1u]; it.row2 = bones[bone + 2u];
+    it.prev0 = bones_before[bone]; it.prev1 = bones_before[bone + 1u]; it.prev2 = bones_before[bone + 2u];
+    // Hidden last frame: there is nothing to smear from.
+    if (fresh || dot(it.prev0.xyz, it.prev0.xyz) + dot(it.prev1.xyz, it.prev1.xyz) == 0.0) { it.prev0 = it.row0; it.prev1 = it.row1; it.prev2 = it.row2; }
+#endif
     vec4 p = vec4(a_position, 1.0);
     vec3 world = vec3(dot(it.row0, p), dot(it.row1, p), dot(it.row2, p));
     v.uv = a_uv;

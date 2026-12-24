@@ -100,8 +100,8 @@ priv struct Programs {
     cull: u32
     hiz: u32
     // Indexed by draw class; the blended slot is unused.
-    gbuffer: [u32; 4]
-    shadow: [u32; 4]
+    gbuffer: [u32; 5]
+    shadow: [u32; 5]
     blend: u32
     blend_resolve: u32
     skin: u32
@@ -148,12 +148,14 @@ priv fn new_programs() -> Programs needs { Gl } fails { GpuError } {
     let skin = scene_program("gbuffer skinned", skinned, [GLSL_COMMON, GLSL_MATERIAL, GLSL_SURFACE, GBUFFER_FS])?
     let shadow = scene_program("shadow", depth, [GLSL_COMMON, DEPTH_FS])?
     let shadow_masked = scene_program("shadow masked", depth_alpha, [GLSL_COMMON, GLSL_MATERIAL, DEPTH_FS])?
+    let puppet = scene_program("gbuffer puppets", "#define PUPPET\n", [GLSL_COMMON, GLSL_MATERIAL, GLSL_SURFACE, GBUFFER_FS])?
+    let shadow_puppet = scene_program("shadow puppets", "#define DEPTH_ONLY\n#define PUPPET\n", [GLSL_COMMON, DEPTH_FS])?
     Programs {
         scatter: compute_program("scatter", [SCATTER_CS])?,
         cull: compute_program("cull", [GLSL_COMMON, CULL_CS])?,
         hiz: compute_program("hi-z", [HIZ_CS])?,
-        gbuffer: [solid, masked, 0, skin],
-        shadow: [shadow, shadow_masked, 0, shadow],
+        gbuffer: [solid, masked, 0, skin, puppet],
+        shadow: [shadow, shadow_masked, 0, shadow, shadow_puppet],
         blend: scene_program("transparent", "", [
             GLSL_COMMON, GLSL_MATERIAL, GLSL_SURFACE, GLSL_SHADOW, GLSL_SHADING, GLSL_FOG, TRANSPARENT_FS,
         ])?,
@@ -196,8 +198,8 @@ priv fn new_programs() -> Programs needs { Gl } fails { GpuError } {
 }
 
 priv fn free_programs(p: Programs) needs { Gl } {
-    let all: [u32; 38] = [
-        p.scatter, p.cull, p.hiz, p.gbuffer[0], p.gbuffer[1], p.gbuffer[3], p.shadow[0], p.shadow[1], p.blend, p.blend_resolve,
+    let all: [u32; 40] = [
+        p.scatter, p.cull, p.hiz, p.gbuffer[0], p.gbuffer[1], p.gbuffer[3], p.gbuffer[4], p.shadow[0], p.shadow[1], p.shadow[4], p.blend, p.blend_resolve,
         p.skin, p.cluster, p.transmittance, p.multiscatter, p.sky_view, p.sky_cube, p.prefilter, p.irradiance, p.brdf,
         p.fog_inject, p.fog_integrate, p.indirect, p.indirect_blur, p.reflect, p.temporal, p.resolve, p.taa, p.focus, p.shutter,
         p.bloom_down, p.bloom_up, p.histogram, p.exposure, p.final, p.line, p.overlay,

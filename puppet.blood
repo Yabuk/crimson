@@ -1,0 +1,190 @@
+namespace crimson
+
+// Puppets: people and other dolls drawn as one mesh each. Every vertex follows one rigid bone, picks its material from
+// the puppet's own palette, and knows its place on the thread the puppet is made of, so it can come undone from one end.
+
+/// How a vertex belongs to its puppet, packed into one word: which bone (0 to 63), which entry of the palette (0 to 63), and how
+/// far along the thread, from 0 up to `NEVER_UNDONE`.
+pub fn puppet_part(bone: u32, slot: u32, thread: f32) -> u32 {
+    (bone & 63) | (slot & 63) << 6 | std.num.min((thread.max(0.0) * 256.0 + 0.5).to_u32(), 0xF_FFFF) << 12
+}
+
+/// No thread is this long: such a vertex stays whatever has come undone.
+pub const NEVER_UNDONE: f32 = 4096.0
+
+const BONE_WORDS: u64 = 12
+
+/// What the renderer keeps about all puppets together.
+priv struct Puppets {
+    // One word a vertex, in step with the shared vertex buffers.
+    parts: Buffer
+    vao: u32
+    // Bones of this frame, and of this and the last one on the GPU, taking turns.
+    words: Vec<f32>
+    bones: [Buffer; 2]
+    bone_space: RangeAllocator
+    palettes: Mirror
+    palette_space: RangeAllocator
+    /// Entities, and how many bones and palette entries each has.
+    all: Vec<(u32, u32, u32)>
+    // Whoever has just appeared has no last frame.
+    fresh: Vec<u32>
+}
+
+fn new_puppets() -> Puppets needs { Gl } {
+    Puppets {
+        parts: Buffer.new(16), vao: 0, words: [], bones: [Buffer.new(16), Buffer.new(16)], bone_space: RangeAllocator.new(),
+        palettes: new_mirror(1, 64), palette_space: RangeAllocator.new(), all: [], fresh: [],
+    }
+}
+
+fn free_puppets(p: Puppets) needs { Gl } {
+    for b in [p.parts, p.bones[0], p.bones[1], p.palettes.buffer] { b.free() }
+    let vaos: [u32; 1] = [p.vao]
+    Gl.delete_vertex_arrays(1, vaos)
+}
+
+/// Upload the mesh of a puppet: `parts` has one `puppet_part` for each vertex, positions are in the space of its bone, and
+/// `levels` are index lists from the finest to the coarsest. `bounds` has to hold it in every pose, seen from where it stands.
+pub fn Renderer.add_puppet_mesh(mut r: Renderer, move data: MeshData, parts: [u32], levels: Vec<Lod>, bounds: Sphere) -> MeshId needs { Gl } {
+    let id = r.place_mesh(data, levels, bounds)
+    r.puppets.parts.reserve_to(r.vertex_space.end.to_u64() * 4)
+    r.puppets.parts.write_u32(r.meshes[id.index.to_u64()].first_vertex.to_u64() * 4, parts)
+    r.rebuild_vaos()
+    id
+}
+
+priv fn Buffer.reserve_to(mut b: Buffer, need: u64) needs { Gl } { let _ = b.reserve(need) }
+
+/// Place a puppet. Its bones start out of sight, until `move_puppet`.
+pub fn Renderer.spawn_puppet(mut r: Renderer, mesh: MeshId, palette: [MaterialId], bones: u32) -> EntityId {
+    let e = r.spawn_as(mesh, MaterialId { index: 0 }, IDENTITY, CLASS_PUPPET)
+    let first = r.puppets.bone_space.alloc(bones)
+    while r.puppets.words.len() < r.puppets.bone_space.end.to_u64() * BONE_WORDS { r.puppets.words.push(0.0) }
+    let count = palette.len().to_u32()
+    let paint = r.puppets.palette_space.alloc(count)
+    while r.puppets.palettes.count() < r.puppets.palette_space.end.to_u64() { let _ = r.puppets.palettes.grow() }
+    for i in 0..count {
+        let word: [u32; 1] = [palette[i.to_u64()].index]
+        r.puppets.palettes.set(paint + i, 0, word)
+    }
+    // Numbers as floats: some drivers flush small integers that pass through one.
+    let words: [u32; 4] = [first.to_f32().to_bits(), paint.to_f32().to_bits(), 0.0f32.to_bits(), 1.0f32.to_bits()]
+    r.instances.set(e.index, 12, words)
+    r.puppets.all.push((e.index, bones, count))
+    r.puppets.fresh.push(e.index)
+    e
+}
+
+/// Where a puppet stands, where its bones are in the world, and how much of the thread has come off. A bone of only zeros hides its part.
+pub fn Renderer.move_puppet(mut r: Renderer, e: EntityId, root: Mat4, bones: [Mat4], undone: f32) {
+    if !r.is_alive(e) || r.class_of(e.index) != CLASS_PUPPET { return }
+    r.instances.set(e.index, 0, row_words(root))
+    let front: [u32; 1] = [undone.to_bits()]
+    r.instances.set(e.index, 14, front)
+    let at = r.puppet_first(e.index, 12) * BONE_WORDS
+    for i in 0..bones.len() {
+        let m = bones[i].m
+        for row in 0..3 { for col in 0..4 { r.puppets.words[at + i * BONE_WORDS + row * 4 + col] = m[col * 4 + row] } }
+    }
+}
+
+/// The next frame does not smear it from where it was.
+pub fn Renderer.puppet_jumped(mut r: Renderer, e: EntityId) {
+    if !r.is_alive(e) || r.class_of(e.index) != CLASS_PUPPET { return }
+    let fresh: [u32; 1] = [1.0f32.to_bits()]
+    r.instances.set(e.index, 15, fresh)
+    r.puppets.fresh.push(e.index)
+}
+
+priv fn Renderer.puppet_first(r: Renderer, entity: u32, word: u64) -> u64 { std.f32.from_bits(r.instances.get(entity, word)).to_u64() }
+
+fn Renderer.drop_puppet(mut r: Renderer, entity: u32) {
+    for k in 0..r.puppets.all.len() {
+        let (who, bones, paints) = r.puppets.all[k]
+        if who != entity { continue }
+        r.puppets.bone_space.release(r.puppet_first(entity, 12).to_u32(), bones)
+        r.puppets.palette_space.release(r.puppet_first(entity, 13).to_u32(), paints)
+        try { let _ = r.puppets.all.swap_remove(k)? } catch { NotFound { .. } => () }
+        return
+    }
+}
+
+/// Send the bones of this frame. Those of the last one stay where they are.
+fn Renderer.upload_puppets(mut r: Renderer, parity: u64) needs { Gl } {
+    if r.puppets.all.len() == 0 { return }
+    let bytes = r.puppets.words.len() * 4
+    let _ = r.puppets.bones[0].reserve(bytes)
+    let _ = r.puppets.bones[1].reserve(bytes)
+    r.puppets.bones[parity].write_f32(0, r.puppets.words)
+}
+
+/// Once shown, a puppet has a last frame.
+fn Renderer.settle_puppets(mut r: Renderer) {
+    let none: [u32; 1] = [0.0f32.to_bits()]
+    for e in r.puppets.fresh.clone() { if r.class_of(e) == CLASS_PUPPET { r.instances.set(e, 15, none) } }
+    r.puppets.fresh.clear()
+}
+
+fn Renderer.bind_puppets(r: Renderer, parity: u64) needs { Gl } {
+    r.puppets.bones[parity].bind_storage(12)
+    r.puppets.bones[1 - parity].bind_storage(13)
+    r.puppets.palettes.buffer.bind_storage(14)
+}
+
+/// Two balls side by side as one puppet, lit from within: the left one is red, on bone 0 at the start of the thread, the right one
+/// green, on bone 1 further along it.
+priv fn two_balls(mut r: Renderer) -> EntityId needs { Gl } {
+    let ball = sphere(0.6, 24)
+    ball.complete()
+    let m = MeshData.empty()
+    let parts: Vec<u32> = []
+    for k in 0u32..2 {
+        m.append(ball, IDENTITY)
+        for _ in ball.positions { parts.push(puppet_part(k, k, k.to_f32() * 10.0 + 1.0)) }
+    }
+    let levels = build_lods(m, 1)
+    let mesh = r.add_puppet_mesh(m, parts, levels, Sphere { center: UP, radius: 3.0 })
+    // Something else in the shared buffers after it.
+    let _ = r.add_mesh(sphere(1.0, 64))
+    let red = r.add_material(Material { color: ZERO3, emissive: vec3(30.0, 0.0, 0.0) })
+    let green = r.add_material(Material { color: ZERO3, emissive: vec3(0.0, 30.0, 0.0) })
+    r.spawn_puppet(mesh, [red, green], 2)
+}
+
+test "a puppet follows its bones, wears its palette and comes undone along the thread" {
+    provide { Gl, Desk, std.sys.Host } {
+        let device = Device.headless(.Fastest, true) ?? return
+        let r = Renderer.new(Config { width: 160, height: 90, cascade_resolution: 256, local_shadow_resolution: 64 })?
+        let camera = Camera.look_at(vec3(0.0, 1.0, 6.0), vec3(0.0, 1.0, 0.0), 0.9)
+        let e = two_balls(mut r)
+        let look: [(f32, str); 4] = [(0.0, "red green"), (5.0, "dark green"), (20.0, "dark dark"), (0.0, "red green")]
+        for step in look {
+            let read = ""
+            for _ in 0..12 {
+                r.move_puppet(e, IDENTITY, [Mat4.translation(vec3(-1.0, 1.0, 0.0)), Mat4.translation(vec3(1.0, 1.0, 0.0))], step.0)
+                r.render(camera, 1.0 / 60.0)
+            }
+            let shot = r.read_pixels()
+            for x in [64u64, 95] {
+                let i = (45 * 160 + x) * 4
+                read = "$read ${if shot[i] > 120 && shot[i] - 60 > shot[i + 1] { "red" } else if shot[i + 1] > 120 && shot[i + 1] - 60 > shot[i] { "green" } else { "dark" }}"
+            }
+            assert read == " ${step.1}"
+        }
+        // The bone of the right ball is gone, and the rest follows.
+        for _ in 0..12 {
+            r.move_puppet(e, IDENTITY, [Mat4.translation(vec3(1.0, 1.0, 0.0)), Mat4 { m: [0.0; 16] }], 0.0)
+            r.render(camera, 1.0 / 60.0)
+        }
+        let shot = r.read_pixels()
+        let i: u64 = (45 * 160 + 95) * 4
+        assert shot[i] > 120 && shot[i] - 60 > shot[i + 1]
+        r.despawn(e)
+        assert r.puppets.bone_space.end == 0 && r.puppets.palette_space.end == 0
+        r.render(camera, 1.0 / 60.0)
+        assert device.messages().len() == 0
+        r.free()
+        device.close()
+    }
+}
