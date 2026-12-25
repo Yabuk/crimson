@@ -7,7 +7,7 @@ MODE="${1:-}"
 VERSION="${2:-}"
 TAG="v$VERSION"
 NAME="crimson"
-ASSETS=(dist/crimson-demo-windows-x64.zip)
+ASSETS=(dist/crimson-demo-windows-x64.zip dist/crimson-demo-linux-x64.tar.gz)
 
 usage() {
     echo "usage: ./release.sh check|dry|publish VERSION" >&2
@@ -153,8 +153,36 @@ else
 fi
 
 # What people download, built from this commit.
+build_linux() {
+    local stage="$TMP/linux/crimson-demo-linux-x64"
+    mkdir -p "$stage" dist
+    "$BLOOD" build crimson.demo.main --release -o "$stage/crimson-demo" || return 1
+    pack_linux "$stage"
+}
+pack_linux() {
+    local stage="$1"
+    cp LICENSE "$stage/LICENSE"
+    cat > "$stage/README.txt" <<'TXT'
+Crimson demo for Linux x86-64
+
+Run ./crimson-demo --window. It needs X11 (or XWayland), EGL, an OpenGL 4.6 driver
+and glibc 2.38 or newer (Ubuntu 24.04, Fedora 39, Debian 13).
+
+Keys:
+  WASD, arrows, mouse drag   move and look around
+  Q / E                      down / up
+  Shift                      move faster
+  T / G                      move the sun
+  F1                         toggle GPU timings
+  Esc                        close
+
+./crimson-demo --help lists headless rendering options and scenes.
+TXT
+    tar -C "$(dirname "$stage")" --owner=0 --group=0 --numeric-owner -czf dist/crimson-demo-linux-x64.tar.gz "$(basename "$stage")"
+}
 build_assets() {
     local vc kits sdk stage zip
+    build_linux || return 1
     vc="$(ls -d "/mnt/c/Program Files"*"/Microsoft Visual Studio/2022/"*"/VC/Tools/MSVC/"* 2>/dev/null | tail -n 1)"
     kits="/mnt/c/Program Files (x86)/Windows Kits/10"
     sdk="$(ls "$kits/Lib" 2>/dev/null | tail -n 1)"
