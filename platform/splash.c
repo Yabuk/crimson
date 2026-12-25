@@ -205,6 +205,8 @@ static void draw(void)
 static DWORD WINAPI run(LPVOID unused)
 {
     (void)unused;
+    // It sleeps nearly all the time, and whoever loads takes every core.
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     draw();
     return 0;
 }
