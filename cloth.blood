@@ -187,9 +187,89 @@ pub struct ClothCapsule { a: Vec3, b: Vec3, ra: f32, rb: f32 }
 @derive(Copy)
 pub struct ClothSeat { middle: Vec3, across: Vec3, along: Vec3 }
 
-/// Everything cloth keeps out of. Fill it anew each frame; it keeps its room. At most 16 capsules count.
+/// A thing a sheet keeps out of: a capsule that may taper, a box with rounded edges or a disc. Each is a core (a segment, a box,
+/// a flat round) and everything within a radius of it. Its `name` is for the sheet to know it again in the next frame.
+@derive(Copy)
+pub struct ClothShape {
+    name: u32 = 0
+    kind: u32 = CLOTH_BAR
+    /// A bar: its ends. A box or a disc: the middle in `a`; of a box the half sides of its core in `b`.
+    a: Vec3
+    b: Vec3
+    /// The unit axes of a box; the third is across both. Of a disc, `x` is the way it faces.
+    x: Vec3 = Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+    y: Vec3 = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    /// A bar: the radius at `a` and at `b`. A box: the radius of its edges in `ra`. A disc: its radius in `ra`, half its thickness in `rb`.
+    ra: f32
+    rb: f32
+}
+
+pub const CLOTH_BAR: u32 = 0
+pub const CLOTH_BOX: u32 = 1
+pub const CLOTH_DISC: u32 = 2
+
+pub fn ClothShape.bar(a: Vec3, b: Vec3, ra: f32, rb: f32) -> ClothShape { ClothShape { a, b, ra, rb } }
+
+/// A box around `middle` that reaches `half` along `x`, `y` and across both, its edges rounded by `round`.
+pub fn ClothShape.rounded_box(middle: Vec3, x: Vec3, y: Vec3, half: Vec3, round: f32) -> ClothShape {
+    let r = round.min(half.x).min(half.y).min(half.z)
+    ClothShape { kind: CLOTH_BOX, a: middle, b: vec3(half.x - r, half.y - r, half.z - r), x, y, ra: r, rb: r }
+}
+
+pub fn ClothShape.disc(middle: Vec3, facing: Vec3, radius: f32, thick: f32) -> ClothShape {
+    let r = thick * 0.5
+    ClothShape { kind: CLOTH_DISC, a: middle, b: ZERO3, x: facing, ra: (radius - r).max(0.0), rb: r }
+}
+
+/// The same shape carried by `m`, which may turn, move and scale it evenly.
+pub fn ClothShape.moved(s: ClothShape, m: Mat4, scale: f32) -> ClothShape {
+    if s.kind == CLOTH_BAR { return ClothShape { a: m.point(s.a), b: m.point(s.b), ra: s.ra * scale, rb: s.rb * scale, ..s } }
+    ClothShape { a: m.point(s.a), b: s.b.scale(scale), x: m.dir(s.x).normalize(), y: m.dir(s.y).normalize(), ra: s.ra * scale, rb: s.rb * scale, ..s }
+}
+
+/// The point of the core nearest to `p`, and the radius there.
+pub fn ClothShape.core(s: ClothShape, p: Vec3) -> (Vec3, f32) {
+    if s.kind == CLOTH_BAR {
+        let way = s.b.sub(s.a)
+        let t = (p.sub(s.a).dot(way) / way.dot(way).max(1.0e-9)).clamp(0.0, 1.0)
+        return (s.a.add(way.scale(t)), s.ra + (s.rb - s.ra) * t)
+    }
+    let off = p.sub(s.a)
+    if s.kind == CLOTH_BOX {
+        let z = s.x.cross(s.y)
+        let q = s.a.add(s.x.scale(off.dot(s.x).clamp(-s.b.x, s.b.x))).add(s.y.scale(off.dot(s.y).clamp(-s.b.y, s.b.y))).add(z.scale(off.dot(z).clamp(-s.b.z, s.b.z)))
+        return (q, s.ra)
+    }
+    let flat = off.sub(s.x.scale(off.dot(s.x)))
+    let far = flat.length()
+    (s.a.add(if far > s.ra { flat.scale(s.ra / far) } else { flat }), s.rb)
+}
+
+/// How far `p` is outside, less than zero inside.
+pub fn ClothShape.off(s: ClothShape, p: Vec3) -> f32 {
+    let (c, r) = s.core(p)
+    p.sub(c).length() - r
+}
+
+/// A ball that holds all of it.
+pub fn ClothShape.around(s: ClothShape) -> (Vec3, f32) {
+    if s.kind == CLOTH_BAR { return (s.a.add(s.b).scale(0.5), s.b.sub(s.a).length() * 0.5 + s.ra.max(s.rb)) }
+    if s.kind == CLOTH_BOX { return (s.a, s.b.length() + s.ra) }
+    (s.a, s.ra + s.rb)
+}
+
+priv fn ClothShape.lerp(from: ClothShape, to: ClothShape, t: f32) -> ClothShape {
+    if to.kind == CLOTH_BAR { return ClothShape { a: from.a.lerp(to.a, t), b: from.b.lerp(to.b, t), ra: from.ra + (to.ra - from.ra) * t, rb: from.rb + (to.rb - from.rb) * t, ..to } }
+    ClothShape { a: from.a.lerp(to.a, t), x: from.x.lerp(to.x, t).normalize(), y: from.y.lerp(to.y, t).normalize(), ..to }
+}
+
+/// Everything cloth keeps out of. Fill it anew each frame; it keeps its room. A closed garment counts at most 16 `capsules` and
+/// no `shapes`. A sheet takes both, any number of them, and keeps out of the 64 nearest to it at once.
 pub struct ClothColliders {
     capsules: Vec<ClothCapsule>
+    shapes: Vec<ClothShape> = []
+    /// Walls a sheet stays in front of, as (the way out, how far that is along it). Level floors are the `ground`.
+    walls: Vec<(Vec3, f32)> = []
     ground: Option<f32>
     seat: Option<ClothSeat>
     /// How far a bar has moved since the step before.
@@ -201,6 +281,10 @@ pub fn ClothColliders.new() -> ClothColliders { ClothColliders { capsules: Vec.w
 pub fn ClothColliders.take(mut c: ClothColliders, from: ClothColliders) {
     c.capsules.clear()
     for k in from.capsules { c.capsules.push(k) }
+    c.shapes.clear()
+    for k in from.shapes { c.shapes.push(k) }
+    c.walls.clear()
+    for k in from.walls { c.walls.push(k) }
     c.ground = from.ground
     c.seat = from.seat
 }
@@ -219,9 +303,26 @@ priv fn ClothColliders.between(mut out: ClothColliders, from: ClothColliders, to
         } else { out.capsules.push(now) }
     }
     out.capsules.truncate(to.capsules.len())
+    for i in 0..to.shapes.len() {
+        let b = to.shapes[i]
+        let a = from.named(b.name, i) ?? b
+        let now = ClothShape.lerp(a, b, t)
+        travel = travel.max(a.a.sub(b.a).length()).max(if b.kind == CLOTH_BAR { a.b.sub(b.b).length() } else { 0.0 })
+        if i < out.shapes.len() { out.shapes[i] = now } else { out.shapes.push(now) }
+    }
+    out.shapes.truncate(to.shapes.len())
+    out.walls.clear()
+    for w in to.walls { out.walls.push(w) }
     out.travel = travel
     out.ground = to.ground
     out.seat = to.seat
+}
+
+/// The shape of this name, most likely at `at`.
+priv fn ClothColliders.named(c: ClothColliders, name: u32, at: u64) -> Option<ClothShape> {
+    if at < c.shapes.len() && c.shapes[at].name == name { return .Some(c.shapes[at]) }
+    for s in c.shapes { if s.name == name { return .Some(s) } }
+    .None
 }
 
 /// What is worked out once a step and then only looked at.
@@ -232,17 +333,26 @@ pub struct ClothScratch {
     near: Vec<u16>
     /// For each particle, where it belongs, in the world.
     sides: Vec<Vec3>
-    /// For a sheet, for each capsule: the side of the sheet it was on when it came near, -1 or 1; `PASSED` once it is through, and
-    /// 0 while it is away. Kept from step to step.
-    came: [f32; 16]
+    /// A sheet: the shapes near it, at most `ACTIVE`, and the same of the step before.
+    active: Vec<ClothShape> = []
+    last: Vec<ClothShape> = []
+    /// For each of the active ones, a ball that holds it, and how far each particle may be to be able to touch it.
+    balls: Vec<(Vec3, f32)> = []
+    reach: Vec<u64> = []
+    /// For each particle and active shape, the side of the shape the particle was on when it came near, -1 or 1 along the way
+    /// the sheet faces; `PASSED` once it is through, and 0 while away. Kept from step to step by the name of the shape.
+    came: Vec<i8> = []
+    had: Vec<i8> = []
 }
 
-/// A capsule that has gone through a sheet and pushes it the shortest way, until it is away again.
-const PASSED: f32 = 2.0
+/// A point that a shape has gone far through, which is pushed the shortest way until it is away again.
+const PASSED: i8 = 2
+/// The most shapes a sheet keeps out of at once.
+const ACTIVE: u64 = 64
 /// How far beyond the plane of a sheet a capsule has gone through it, in meters.
 const THROUGH: f32 = 0.2
 
-pub fn ClothScratch.new(particles: u64) -> ClothScratch { ClothScratch { bars: Vec.with_capacity(16), near: [0u16 for _ in 0..particles], sides: [ZERO3 for _ in 0..particles], came: [0.0; 16] } }
+pub fn ClothScratch.new(particles: u64) -> ClothScratch { ClothScratch { bars: Vec.with_capacity(16), near: [0u16 for _ in 0..particles], sides: [ZERO3 for _ in 0..particles] } }
 
 priv fn ClothScratch.bars_of(mut s: ClothScratch, c: ClothColliders) {
     s.bars.clear()
@@ -271,7 +381,7 @@ priv fn ClothScratch.touching(s: ClothScratch, c: ClothColliders, p: Vec3, spare
 /// The way out of everything for a point, and nothing when it is outside. Of the capsules only those of `bits` are tried. `side` is
 /// where the point belongs: a point leaves a bar towards it, so that neighbours go the same way and are not torn apart. Zero
 /// for the shortest way.
-priv fn ClothColliders.push(c: ClothColliders, s: ClothScratch, p: Vec3, margin: f32, bits: u16, side: Vec3, sheet: bool) -> Vec3 {
+priv fn ClothColliders.push(c: ClothColliders, s: ClothScratch, p: Vec3, margin: f32, bits: u16, side: Vec3) -> Vec3 {
     let at = p
     let left = bits
     let i: u64 = 0
@@ -286,22 +396,10 @@ priv fn ClothColliders.push(c: ClothColliders, s: ClothScratch, p: Vec3, margin:
             if d2 < thick * thick {
                 let d = d2.sqrt()
                 let out = if d > 1.0e-5 { off.scale(1.0 / d) } else { way.any_perpendicular().normalize() }
-                if sheet {
-                    // `side` is the way out of the plane of the sheet. What has come through to the wrong side of the bar goes back
-                    // round it, and the rest leans the way the bar goes.
-                    let came = s.came[i]
-                    if came != 0.0 && came != PASSED {
-                        let to = side.scale(-came)
-                        let back = out.dot(to)
-                        if back < 0.0 { out = out.sub(to.scale(2.0 * back)) }
-                        out = out.add(to.scale(0.35)).normalize()
-                    }
-                } else {
-                    // Only what is across the bar counts, never along it.
-                    let across = side.sub(way.scale(side.dot(way) * inv))
-                    let turned = out.add(across.normalize())
-                    if turned.dot(turned) > 1.0e-4 { out = turned.normalize() }
-                }
+                // Only what is across the bar counts, never along it.
+                let across = side.sub(way.scale(side.dot(way) * inv))
+                let turned = out.add(across.normalize())
+                if turned.dot(turned) > 1.0e-4 { out = turned.normalize() }
                 let along = off.dot(out)
                 at = at.add(out.scale((along * along + thick * thick - d2).sqrt() - along))
             }
@@ -322,7 +420,7 @@ priv fn ClothColliders.depth(c: ClothColliders, p: Vec3, margin: f32) -> Vec3 {
     let s = ClothScratch.new(0)
     s.bars_of(c)
     let all = if c.capsules.len() >= 16 { 65535u16 } else { (1u32 << c.capsules.len().to_u32()).to_u16() - 1 }
-    c.push(s, p, margin, all, ZERO3, false)
+    c.push(s, p, margin, all, ZERO3)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -341,6 +439,7 @@ pub struct ClothDrive {
 /// Move the particles on by `dt`. `pos` are the particles, `prev` where they were one substep ago; both are changed. This is the
 /// whole solver: cage, forces and colliders in, new positions out. `scratch` only saves work.
 pub fn cloth_solve(cage: Cage, yarn: Yarn, mut pos: Vec<Vec3>, mut prev: Vec<Vec3>, mut scratch: ClothScratch, drive: ClothDrive, on: ClothColliders, dt: f32, scale: f32) {
+    if cage.open { sheet_solve(cage, yarn, mut pos, mut prev, mut scratch, drive, on, dt, scale); return }
     let n = cage.count()
     let cols = cage.cols.to_u64()
     let held = cage.held.to_u64() * cols
@@ -356,14 +455,10 @@ pub fn cloth_solve(cage: Cage, yarn: Yarn, mut pos: Vec<Vec3>, mut prev: Vec<Vec
     let margin = yarn.margin
     scratch.bars_of(on)
     let spare = margin + (yarn.top_speed + drive.carried.length()) * dt + on.travel
-    let normal = if cage.open { drive.hips.dir(vec3(0.0, 0.0, 1.0)).normalize() } else { ZERO3 }
-    let touched: u16 = 0
     for i in held..n {
-        scratch.sides[i] = if cage.open { normal } else { drive.hips.dir(cage.sides[i]) }
+        scratch.sides[i] = drive.hips.dir(cage.sides[i])
         scratch.near[i] = scratch.touching(on, pos[i], spare)
-        touched |= scratch.near[i]
     }
-    if cage.open { scratch.come(on, touched, drive.hips.position(), normal) }
     for sub in 0..subs {
         for i in 0..held { prev[i] = pos[i]; pos[i] = drive.hips.point(cage.rest[i]) }
         for i in held..n {
@@ -379,7 +474,7 @@ pub fn cloth_solve(cage: Cage, yarn: Yarn, mut pos: Vec<Vec3>, mut prev: Vec<Vec
         for k in 0..cage.around.len() { cloth_keep(cage.around[k], mut pos, held, inv, scale) }
         for k in 0..cage.links.len() { cloth_keep(cage.links[k], mut pos, held, inv, scale) }
         for i in held..n {
-            let out = on.push(scratch, pos[i], margin, scratch.near[i], scratch.sides[i], cage.open)
+            let out = on.push(scratch, pos[i], margin, scratch.near[i], scratch.sides[i])
             if out.x == 0.0 && out.y == 0.0 && out.z == 0.0 { continue }
             pos[i] = pos[i].add(out)
             // It slides less where it lies.
@@ -389,8 +484,8 @@ pub fn cloth_solve(cage: Cage, yarn: Yarn, mut pos: Vec<Vec3>, mut prev: Vec<Vec
     // A knee is thin enough to come through between particles, so the middles of the edges are kept out too.
     for i in held..n {
         let right = i - i % cols + cage.beside(i % cols).1
-        if right != i { cloth_part(mut pos, on, scratch, margin, i, right, held, cage.open) }
-        cloth_part(mut pos, on, scratch, margin, i, i - cols, held, cage.open)
+        if right != i { cloth_part(mut pos, on, scratch, margin, i, right, held) }
+        cloth_part(mut pos, on, scratch, margin, i, i - cols, held)
     }
     // What the bars have pulled apart is drawn together once more: along the rows, then down every column from the waist, where
     // only the lower one of two gives way, so that one pass puts the whole column right. Then out of the bars again.
@@ -403,10 +498,9 @@ pub fn cloth_solve(cage: Cage, yarn: Yarn, mut pos: Vec<Vec3>, mut prev: Vec<Vec
             if d2 > far * far { pos[i] = above.add(d.scale(far / d2.sqrt())) }
         }
         // Along the rows only what is too long, and a little more than back, for the bars take some of it away again.
-        // A sheet is not drawn tighter than cut: nothing closes it round a body.
-        let short: f32 = if cage.open { 1.0 } else { 0.965 }
+        let short: f32 = 0.965
         for l in cage.around { if pos[l.a.to_u64()].sub(pos[l.b.to_u64()]).length() > l.rest * scale * short { cloth_keep(ClothLink { a: l.a, b: l.b, rest: l.rest * short, give: 0.0, yield: 0.0 }, mut pos, held, inv, scale) } }
-        for i in held..n { pos[i] = pos[i].add(on.push(scratch, pos[i], margin, scratch.near[i], scratch.sides[i], cage.open)) }
+        for i in held..n { pos[i] = pos[i].add(on.push(scratch, pos[i], margin, scratch.near[i], scratch.sides[i])) }
     }
 }
 
@@ -426,24 +520,249 @@ priv fn cloth_keep(l: ClothLink, mut pos: Vec<Vec3>, held: u64, inv: f32, scale:
     pos[b] = pos[b].sub(shift.scale(wb))
 }
 
-/// Which side of a sheet every capsule is on as it comes near, kept until it is away again.
-priv fn ClothScratch.come(mut s: ClothScratch, on: ClothColliders, touched: u16, origin: Vec3, normal: Vec3) {
-    for i in 0..std.num.min(on.capsules.len(), 16) {
-        if (touched & (1u32 << i.to_u32()).to_u16()) == 0 { s.came[i] = 0.0; continue }
-        let k = on.capsules[i]
-        let off = k.a.add(k.b).scale(0.5).sub(origin).dot(normal)
-        if s.came[i] == 0.0 { s.came[i] = if off < 0.0 { -1.0 } else { 1.0 } }
-        if s.came[i] != PASSED && off * s.came[i] < -THROUGH { s.came[i] = PASSED }
-    }
-}
-
-priv fn cloth_part(mut pos: Vec<Vec3>, on: ClothColliders, scratch: ClothScratch, margin: f32, a: u64, b: u64, held: u64, sheet: bool) {
+priv fn cloth_part(mut pos: Vec<Vec3>, on: ClothColliders, scratch: ClothScratch, margin: f32, a: u64, b: u64, held: u64) {
     let bits = scratch.near[a] | scratch.near[b]
     if bits == 0 { return }
-    let out = on.push(scratch, pos[a].add(pos[b]).scale(0.5), margin, bits, scratch.sides[a], sheet)
+    let out = on.push(scratch, pos[a].add(pos[b]).scale(0.5), margin, bits, scratch.sides[a])
     if out.x == 0.0 && out.y == 0.0 && out.z == 0.0 { return }
     if a >= held { pos[a] = pos[a].add(out) }
     if b >= held { pos[b] = pos[b].add(out) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The same for a sheet, which anything may come at from either side
+
+/// A step of an open cage. A particle remembers the side of every shape it was on when the shape came near, and is kept there
+/// however fast the shape is; the squares are tried as surfaces too, so that nothing thinner than them slips through.
+priv fn sheet_solve(cage: Cage, yarn: Yarn, mut pos: Vec<Vec3>, mut prev: Vec<Vec3>, mut scratch: ClothScratch, drive: ClothDrive, on: ClothColliders, dt: f32, scale: f32) {
+    let n = cage.count()
+    let held = cage.held.to_u64() * cage.cols.to_u64()
+    let subs = std.num.max(yarn.substeps, 1)
+    let h = dt / subs.to_f32()
+    let inv = 1.0 / (h * h)
+    let keep = 1.0 / (1.0 + yarn.drag * h)
+    let carry = (yarn.carry * h).min(1.0)
+    let shape = (yarn.shape * h).min(1.0)
+    let fall = vec3(0.0, -yarn.gravity * h * h, 0.0).add(drive.wind.scale(h * h))
+    let limit = yarn.top_speed * h
+    let body = drive.carried.scale(h)
+    let margin = yarn.margin
+    let spare = margin + (yarn.top_speed + drive.carried.length()) * dt + on.travel
+    let normal = drive.hips.dir(vec3(0.0, 0.0, 1.0)).normalize()
+    scratch.gather(on, pos, held, spare)
+    scratch.come(pos, held, margin, spare, normal)
+    for sub in 0..subs {
+        for i in 0..held { prev[i] = pos[i]; pos[i] = drive.hips.point(cage.rest[i]) }
+        for i in held..n {
+            let p = pos[i]
+            let own = p.sub(prev[i]).sub(body).scale(keep * (1.0 - carry))
+            let fast = own.dot(own)
+            if fast > limit * limit { own = own.scale(limit / fast.sqrt()) }
+            prev[i] = p
+            let q = p.add(body).add(own).add(fall)
+            pos[i] = q.lerp(drive.hips.point(cage.rest[i]), shape)
+        }
+        for k in 0..cage.around.len() { cloth_keep(cage.around[k], mut pos, held, inv, scale) }
+        for k in 0..cage.links.len() { cloth_keep(cage.links[k], mut pos, held, inv, scale) }
+        for i in held..n {
+            let at = scratch.kept_out(on, i, pos[i], margin, normal)
+            if at.x == pos[i].x && at.y == pos[i].y && at.z == pos[i].z { continue }
+            pos[i] = at
+            prev[i] = prev[i].lerp(at, yarn.friction)
+        }
+    }
+    // What the shapes have pulled apart is drawn together, and then everything goes out of them once more, squares and all.
+    for _ in 0..yarn.tighten {
+        for i in held..n {
+            let above = pos[i - cage.cols.to_u64()]
+            let d = pos[i].sub(above)
+            let far = cage.down[i] * scale * 1.01
+            let d2 = d.dot(d)
+            if d2 > far * far { pos[i] = above.add(d.scale(far / d2.sqrt())) }
+        }
+    }
+    for i in held..n { pos[i] = scratch.kept_out(on, i, pos[i], margin, normal) }
+    scratch.squares(cage, mut pos, held, margin, normal)
+}
+
+/// The shapes within `spare` of the sheet, the nearest `ACTIVE` of them, and what was remembered about them.
+priv fn ClothScratch.gather(mut s: ClothScratch, on: ClothColliders, pos: Vec<Vec3>, held: u64, spare: f32) {
+    std.mem.swap(mut s.active, mut s.last)
+    std.mem.swap(mut s.came, mut s.had)
+    s.active.clear()
+    s.balls.clear()
+    let lo = pos[0]
+    let hi = pos[0]
+    for p in pos { lo = lo.min(p); hi = hi.max(p) }
+    for i in 0..on.capsules.len() {
+        let k = on.capsules[i]
+        s.consider(ClothShape { name: 0x8000_0000u32 | i.to_u32(), a: k.a, b: k.b, ra: k.ra, rb: k.rb }, lo, hi, spare)
+    }
+    for k in on.shapes { s.consider(k, lo, hi, spare) }
+    s.came.clear()
+    for _ in 0..pos.len() * ACTIVE { s.came.push(0) }
+    for i in 0..s.active.len() {
+        let name = s.active[i].name
+        let was: Option<u64> = .None
+        if i < s.last.len() && s.last[i].name == name { was = .Some(i) } else { for j in 0..s.last.len() { if s.last[j].name == name { was = .Some(j); break } } }
+        if was is .Some(j) { for p in held..pos.len() { s.came[p * ACTIVE + i] = s.had[p * ACTIVE + j] } }
+    }
+}
+
+priv fn ClothScratch.consider(mut s: ClothScratch, k: ClothShape, lo: Vec3, hi: Vec3, spare: f32) {
+    if s.active.len() >= ACTIVE { return }
+    let (middle, r) = k.around()
+    let near = middle.max(lo).min(hi)
+    let far = r + spare
+    if near.sub(middle).dot(near.sub(middle)) >= far * far { return }
+    s.active.push(k)
+    s.balls.push((middle, r))
+}
+
+/// Which shapes each particle can touch in this step, and the side of those that have just come near.
+priv fn ClothScratch.come(mut s: ClothScratch, pos: Vec<Vec3>, held: u64, margin: f32, spare: f32, normal: Vec3) {
+    s.reach.clear()
+    for _ in 0..pos.len() { s.reach.push(0) }
+    for i in 0..s.active.len() {
+        let k = s.active[i]
+        let (middle, r) = s.balls[i]
+        // Where it was, which is the side it comes from.
+        let was = k
+        if i < s.last.len() && s.last[i].name == k.name { was = s.last[i] } else { for o in s.last { if o.name == k.name { was = o } } }
+        let far = r + margin + spare
+        for p in held..pos.len() {
+            let q = pos[p]
+            let at = p * ACTIVE + i
+            if q.sub(middle).dot(q.sub(middle)) >= far * far || k.off(q) >= margin + spare { s.came[at] = 0; continue }
+            s.reach[p] |= 1u64 << i.to_u32()
+            if s.came[at] == 0 { s.came[at] = if q.sub(was.core(q).0).dot(normal) < 0.0 { -1i8 } else { 1i8 } }
+        }
+    }
+}
+
+/// Where a point goes to be out of `k`, `margin` away from it. `side` is the way it should leave along, or zero for the shortest.
+priv fn cloth_out(k: ClothShape, p: Vec3, margin: f32, side: Vec3) -> (Vec3, bool) {
+    let (core, r) = k.core(p)
+    let off = p.sub(core)
+    let thick = r + margin
+    let d2 = off.dot(off)
+    let sided = side.x != 0.0 || side.y != 0.0 || side.z != 0.0
+    if sided {
+        let w = off.dot(side)
+        // On the wrong side and in the way of it: back through to the right one.
+        let aside = d2 - w * w
+        if w < 0.0 && aside < thick * thick { return (p.add(side.scale((thick * thick - aside).sqrt() - w)), w < -(thick + THROUGH)) }
+    }
+    if d2 >= thick * thick { return (p, false) }
+    let d = d2.sqrt()
+    let out = if d > 1.0e-5 { off.scale(1.0 / d) } else if sided { side } else { Vec3 { x: 0.0, y: 1.0, z: 0.0 } }
+    if sided {
+        let back = out.dot(side)
+        if back < 0.0 { out = out.sub(side.scale(2.0 * back)) }
+        out = out.add(side.scale(0.35)).normalize()
+    }
+    let along = off.dot(out)
+    (p.add(out.scale((along * along + thick * thick - d2).sqrt() - along)), false)
+}
+
+priv fn ClothScratch.kept_out(mut s: ClothScratch, on: ClothColliders, i: u64, p: Vec3, margin: f32, normal: Vec3) -> Vec3 {
+    let at = p
+    let left = s.reach[i]
+    let k: u64 = 0
+    while left != 0 {
+        if (left & 1) != 0 {
+            let came = s.came[i * ACTIVE + k]
+            let side = if came == PASSED || came == 0 { ZERO3 } else { normal.scale(came.to_f32()) }
+            let (to, through) = cloth_out(s.active[k], at, margin, side)
+            at = to
+            if through { s.came[i * ACTIVE + k] = PASSED }
+        }
+        left >>= 1
+        k += 1
+    }
+    if on.seat is .Some(seat) {
+        let off = at.sub(seat.middle)
+        if off.y < margin && off.y > -0.2 && off.dot(seat.across).abs() < seat.across.dot(seat.across) && off.dot(seat.along).abs() < seat.along.dot(seat.along) { at.y = seat.middle.y + margin }
+    }
+    for w in on.walls {
+        let short = w.1 + margin - at.dot(w.0)
+        if short > 0.0 { at = at.add(w.0.scale(short)) }
+    }
+    if on.ground is .Some(y) { if at.y < y + margin { at.y = y + margin } }
+    at
+}
+
+/// The same for the two triangles of every square: what is nearest to a shape on them goes out of it, and their corners go along.
+priv fn ClothScratch.squares(s: ClothScratch, cage: Cage, mut pos: Vec<Vec3>, held: u64, margin: f32, normal: Vec3) {
+    let w = cage.cols.to_u64()
+    for j in 0..cage.rows.to_u64() - 1 {
+        for i in 0..w - 1 {
+            let a = j * w + i
+            let corners = [a, a + 1, a + w, a + w + 1]
+            let left = s.reach[corners[0]] | s.reach[corners[1]] | s.reach[corners[2]] | s.reach[corners[3]]
+            let k: u64 = 0
+            while left != 0 {
+                if (left & 1) != 0 {
+                    s.triangle(k, mut pos, corners[0], corners[1], corners[2], held, margin, normal)
+                    s.triangle(k, mut pos, corners[1], corners[3], corners[2], held, margin, normal)
+                }
+                left >>= 1
+                k += 1
+            }
+        }
+    }
+}
+
+priv fn ClothScratch.triangle(s: ClothScratch, k: u64, mut pos: Vec<Vec3>, a: u64, b: u64, c: u64, held: u64, margin: f32, normal: Vec3) {
+    let shape = s.active[k]
+    let (pa, pb, pc) = (pos[a], pos[b], pos[c])
+    let q = pa.add(pb).add(pc).scale(1.0 / 3.0)
+    let (middle, r) = s.balls[k]
+    let size = pa.sub(q).dot(pa.sub(q)).max(pb.sub(q).dot(pb.sub(q))).max(pc.sub(q).dot(pc.sub(q)))
+    let gap = q.sub(middle).length() - r - margin
+    if gap > 0.0 && gap * gap > size { return }
+    let weights: [f32; 3] = [0.0; 3]
+    for _ in 0..3 {
+        weights = nearest_on(pa, pb, pc, shape.core(q).0)
+        q = pa.scale(weights[0]).add(pb.scale(weights[1])).add(pc.scale(weights[2]))
+    }
+    // The corners are seen to on their own.
+    if weights[0] > 0.9 || weights[1] > 0.9 || weights[2] > 0.9 { return }
+    let votes = sided(s.came[a * ACTIVE + k]) + sided(s.came[b * ACTIVE + k]) + sided(s.came[c * ACTIVE + k])
+    let side = if votes > 0 { normal } else if votes < 0 { normal.scale(-1.0) } else { ZERO3 }
+    let push = cloth_out(shape, q, margin, side).0.sub(q)
+    if push.x == 0.0 && push.y == 0.0 && push.z == 0.0 { return }
+    let wa: f32 = if a < held { 0.0 } else { weights[0] }
+    let wb: f32 = if b < held { 0.0 } else { weights[1] }
+    let wc: f32 = if c < held { 0.0 } else { weights[2] }
+    let all = wa * wa + wb * wb + wc * wc
+    if all < 0.05 { return }
+    pos[a] = pa.add(push.scale(wa / all))
+    pos[b] = pb.add(push.scale(wb / all))
+    pos[c] = pc.add(push.scale(wc / all))
+}
+
+priv fn sided(came: i8) -> i32 { if came == 1 { 1 } else if came == -1i8 { -1i32 } else { 0 } }
+
+/// The weights of the point of the triangle `a` `b` `c` nearest to `p` (Ericson, Real-Time Collision Detection, 5.1.5).
+priv fn nearest_on(a: Vec3, b: Vec3, c: Vec3, p: Vec3) -> [f32; 3] {
+    let (ab, ac, ap) = (b.sub(a), c.sub(a), p.sub(a))
+    let (d1, d2) = (ab.dot(ap), ac.dot(ap))
+    if d1 <= 0.0 && d2 <= 0.0 { return [1.0, 0.0, 0.0] }
+    let bp = p.sub(b)
+    let (d3, d4) = (ab.dot(bp), ac.dot(bp))
+    if d3 >= 0.0 && d4 <= d3 { return [0.0, 1.0, 0.0] }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 { let t = d1 / (d1 - d3); return [1.0 - t, t, 0.0] }
+    let cp = p.sub(c)
+    let (d5, d6) = (ab.dot(cp), ac.dot(cp))
+    if d6 >= 0.0 && d5 <= d6 { return [0.0, 0.0, 1.0] }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 { let t = d2 / (d2 - d6); return [1.0 - t, 0.0, t] }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 { let t = (d4 - d3) / (d4 - d3 + (d5 - d6)); return [0.0, 1.0 - t, t] }
+    let all = 1.0 / (va + vb + vc)
+    [1.0 - (vb + vc) * all, vb * all, vc * all]
 }
 
 // ---------------------------------------------------------------------------------------------
