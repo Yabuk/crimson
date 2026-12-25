@@ -404,10 +404,10 @@ pub fn Renderer.make_room(mut r: Renderer, vertices: u64, indices: u64, meshes: 
     let room = r.bucket_room
     while room < meshes { room *= 2 }
     if room > r.bucket_room { r.widen_classes(room) }
-    let a = r.positions.reserve(vertices * 12)
-    let b = r.shading.reserve(vertices * 16)
-    let c = r.indices.reserve(indices * 4)
-    r.puppets.parts.reserve_to(vertices * 8)
+    let a = r.positions.reserve_room(vertices * 12)
+    let b = r.shading.reserve_room(vertices * 16)
+    let c = r.indices.reserve_room(indices * 4)
+    let _ = r.puppets.parts.reserve_room(vertices * 8)
     if a || b || c { r.rebuild_vaos() }
 }
 

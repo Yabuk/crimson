@@ -107,18 +107,18 @@ pub struct Buffer {
 }
 
 /// An uninitialized-to-zero buffer of `size` bytes.
-pub fn Buffer.new(size: u64) -> Buffer needs { Gl } { Buffer.zeroed(size, false) }
+pub fn Buffer.new(size: u64) -> Buffer needs { Gl } { Buffer.zeroed(size, false, true) }
 
 /// Like `new`, for large pools that draws read while more is added. Writing into such a buffer in place
 /// can stall for hundreds of milliseconds, or move it out of video memory; a copy made on the GPU's side does neither.
-pub fn Buffer.fixed(size: u64) -> Buffer needs { Gl } { Buffer.zeroed(size, true) }
+pub fn Buffer.fixed(size: u64) -> Buffer needs { Gl } { Buffer.zeroed(size, true, true) }
 
-priv fn Buffer.zeroed(size: u64, fixed: bool) -> Buffer needs { Gl } {
+priv fn Buffer.zeroed(size: u64, fixed: bool, clear: bool) -> Buffer needs { Gl } {
     let ids: [u32; 1] = [0]
     Gl.create_buffers(1, mut ids)
     let bytes = std.num.max(size, 16)
     Gl.buffer_storage(ids[0], bytes.to_i64(), .None, if fixed { 0 } else { GL_DYNAMIC_STORAGE_BIT })
-    Gl.buffer_clear(ids[0], GL_R32UI, 0, (bytes & ~3).to_i64(), GL_RED_INTEGER, GL_UNSIGNED_INT, .None)
+    if clear { Gl.buffer_clear(ids[0], GL_R32UI, 0, (bytes & ~3).to_i64(), GL_RED_INTEGER, GL_UNSIGNED_INT, .None) }
     Buffer { id: ids[0], size: bytes, fixed }
 }
 
@@ -129,9 +129,15 @@ pub fn Buffer.free(b: Buffer) needs { Gl } {
 
 /// Make room for `need` bytes, keeping the contents. Returns true if the buffer moved, which means
 /// its bindings (VAOs) must be refreshed.
-pub fn Buffer.reserve(mut b: Buffer, need: u64) -> bool needs { Gl } {
+pub fn Buffer.reserve(mut b: Buffer, need: u64) -> bool needs { Gl } { b.grown(need, true) }
+
+/// `reserve` for a pool of which only what was written is ever read: the new room is left as the driver hands it out.
+/// Clearing gigabytes holds up everything else the card has to do, another context's pictures with it.
+fn Buffer.reserve_room(mut b: Buffer, need: u64) -> bool needs { Gl } { b.grown(need, false) }
+
+priv fn Buffer.grown(mut b: Buffer, need: u64, clear: bool) -> bool needs { Gl } {
     if need <= b.size { return false }
-    let bigger = Buffer.zeroed(std.num.max(b.size * 2, need), b.fixed)
+    let bigger = Buffer.zeroed(std.num.max(b.size * 2, need), b.fixed, clear)
     Gl.buffer_copy(b.id, bigger.id, 0, 0, b.size.to_i64())
     b.free()
     b = bigger
