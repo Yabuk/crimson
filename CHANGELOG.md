@@ -28,7 +28,9 @@ All notable changes to this project are documented in this file. The format is b
   bloom, automatic exposure and filmic tone mapping.
 - glTF loading with assets, actors, clips and poses; ready meshes prepared on any thread;
   puppets with up to 64 rigid bones and a palette of up to 64 materials, including thread-cut
-  and soft-vertex modes; and cloth cages moved with XPBD around collider capsules.
+  and soft-vertex modes; and cloth moved with XPBD around collider
+  capsules: garments, and open sheets that hang from a cord, move in the wind and let somebody
+  walk through them.
 - TrueType font support for extruded letters and a screen-resolution overlay with text, flat
   letters, rectangles, sprites, lines, wire boxes and spheres, axes, rounded corners, rings,
   strands and soft shadows.

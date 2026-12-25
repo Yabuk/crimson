@@ -109,7 +109,7 @@ while IFS= read -r line; do
         *) TEST_ARGS+=(-k "$name") ;;
     esac
 done < <("$BLOOD" test . --list 2>/dev/null | sed -n 's/^crimson\.//p')
-if [ "${#TEST_ARGS[@]}" -gt 0 ] && output="$("$BLOOD" test . --exact "${TEST_ARGS[@]}" 2>&1)"; then
+if [ "${#TEST_ARGS[@]}" -gt 0 ] && output="$("$BLOOD" test . --timeout=300 --exact "${TEST_ARGS[@]}" 2>&1)"; then
     pass "blood test . (tests without a graphics card)"
 else
     fail "blood test . (tests without a graphics card)"
