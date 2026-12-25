@@ -16,6 +16,8 @@ All notable changes to this project are documented in this file. The format is b
 - Depth of field no longer gets slower with the size of the blur. At 2880x1800 with a wide aperture it
   took 175 ms on an RTX 4060 Laptop; it takes 5.4 ms now, gathered at half the size and joined with the
   sharp picture at full size.
+- `build_lods` and `simplify` take about a third of the time, with the same result to the last bit: 457 meshes
+  with 1.1 million triangles went from 5.8 s to 1.65 s on one core.
 - `make_room` no longer clears the pools it makes, which took over a second for large ones.
 
 ## [0.1.0] - 2026-12-25
