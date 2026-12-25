@@ -187,7 +187,8 @@ void desk_present(void)
 // A surface can be current to one thread only, so the first context lets go of it for the while.
 int32_t desk_second_open(void)
 {
-    if (!s.surface) return 0;
+    // Under WSL, Mesa's Direct3D 12 driver presents hardly anything for seconds after the surface changed hands.
+    if (!s.surface || access("/dev/dxg", F_OK) == 0) return 0;
     const int32_t version[] = {0x3098, 4, 0x30FB, 6, 0x30FD, 1, 0x3038};
     s.second = eglCreateContext(s.display, s.config, NULL, version);
     if (!s.second) return 0;
