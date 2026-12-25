@@ -21,6 +21,7 @@ __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 
 typedef HGLRC(WINAPI *CreateContext)(HDC, HGLRC, const int *);
 typedef BOOL(WINAPI *SwapInterval)(int);
+typedef HRESULT(WINAPI *Flush)(void);
 
 enum { QUEUE = 1024 };
 static struct {
@@ -28,6 +29,7 @@ static struct {
     HDC dc, aside_dc;
     HGLRC context, second;
     int32_t vsync;
+    Flush composed;
     int visible, held, known, last_x, last_y;
     int32_t width, height;
     int32_t queue[QUEUE][EVENT_NUMBERS];
@@ -266,11 +268,18 @@ int32_t desk_second_bind(void)
 {
     if (!wglMakeCurrent(s.dc, s.second)) return 0;
     const SwapInterval interval = (SwapInterval)(void *)wglGetProcAddress("wglSwapIntervalEXT");
-    if (interval) interval(1);
+    // Presenting does not wait in the driver, which would hold up the other context's calls; the compositor is waited for.
+    if (interval) interval(0);
+    const HMODULE dwm = LoadLibraryA("dwmapi.dll");
+    s.composed = dwm ? (Flush)(void *)GetProcAddress(dwm, "DwmFlush") : NULL;
     return 1;
 }
 
-void desk_second_swap(void) { SwapBuffers(s.dc); }
+void desk_second_swap(void)
+{
+    SwapBuffers(s.dc);
+    if (s.composed) s.composed();
+}
 void desk_second_release(void) { wglMakeCurrent(NULL, NULL); }
 
 void desk_second_close(void)
