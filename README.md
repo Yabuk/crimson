@@ -1,8 +1,8 @@
 # Crimson
 
-A GPU-driven real-time renderer written in [Blood](https://blood-lang.org), built to sit under a
-game engine. It talks to OpenGL 4.6 directly through Blood's FFI: no C code and no engine
-dependencies. The only package it uses is Blood's own `image`, for PNG and JPEG.
+A GPU-driven real-time renderer written in [Blood](https://blood-lang.org). It talks to OpenGL 4.6
+directly through Blood's FFI: no C code and no engine dependencies. The only package it uses is
+Blood's own `image`, for PNG and JPEG.
 
 ![Temple at dusk](renders/dusk.png)
 
@@ -11,6 +11,28 @@ dependencies. The only package it uses is Blood's own `image`, for PNG and JPEG.
 | ![Temple](renders/temple.png) | ![Night](renders/night.png) |
 | ![Altar](renders/altar.png) | ![Materials](renders/materials.png) |
 | ![Sparks](renders/sparks.png) | ![Crowd](renders/crowd.png) |
+
+## Install
+
+Add the package to a Blood project with:
+
+```sh
+blood pkg add github:Yabuk/crimson@v0.1.0 --caps .Fs --allow-ffi
+```
+
+Or add it directly in `package.blood`:
+
+```blood
+Dep { name: "crimson", source: .Git { url: "https://github.com/Yabuk/crimson.git", tag: "v0.1.0" }, caps: [.Fs], allow_ffi: true }
+```
+
+`blood pkg lock` pins the dependency. A program that uses the renderer provides the drivers in its
+own `main`: `provide { crimson.Gl, crimson.Desk } { ... }`.
+
+## Versions
+
+The package is in `0.x`: a minor version may break the interface and says what changed in the
+changelog. A patch release only mends.
 
 ## Try it
 
@@ -64,7 +86,7 @@ contact shadows and temporal antialiasing (`--off ao,bounce,ssr,taa,fog,contact`
 ## Next to other Blood renderers
 
 As of 23 December 2026, these are the other 3D renderers found through GitHub search and the three `awesome-blood`
-lists. The table comes from reading their source; they were not run side by side. Several browser games also use
+lists. The table comes from reading their source; they were not run side by side. Several browser projects also use
 Blood, but draw with JavaScript and WebGPU or WebGL.
 
 | | Crimson | [Bloody](https://github.com/devteapot/bloody) `bc60e63`, PBR path | [Vein](https://github.com/michaelignat/vein) `a4a0c39` | [Clot](https://github.com/TeodorVecerdi/claude-clot-engine) `fdbf07f` |
@@ -86,10 +108,10 @@ geometric density better, Bloody is a whole engine with an editor, physics and a
 ## Using it
 
 ```blood
-namespace mygame
+namespace myapp
 
-fn game() needs { crimson.Gpu, std.sys.Fs, std.sys.Clock } fails { crimson.GpuError } {
-    let device = crimson.Device.windowed("my game", 1280, 720, true, .Fastest, false)?
+fn app() needs { crimson.Gpu, std.sys.Fs, std.sys.Clock } fails { crimson.GpuError } {
+    let device = crimson.Device.windowed("my app", 1280, 720, true, .Fastest, false)?
     let r = crimson.Renderer.new(crimson.Config { width: 1280, height: 720 })?
     r.environment.sun = crimson.vec3(0.4, 0.6, 0.3)
 
@@ -115,10 +137,10 @@ fn game() needs { crimson.Gpu, std.sys.Fs, std.sys.Clock } fails { crimson.GpuEr
 }
 ```
 
-`main` supplies the drivers: `provide { crimson.Gl, crimson.Desk } { game()? }`.
+`main` supplies the drivers: `provide { crimson.Gl, crimson.Desk } { app()? }`.
 Blood only accepts that in the package's `entry`. For a complete `main`, see [demo/main.blood](demo/main.blood).
 
-What an engine touches:
+What a program touches:
 
 | Task | Calls |
 |---|---|
@@ -172,6 +194,7 @@ and everything before it is cut off to a fraction of a stitch; a part can also a
 - `scene.blood`, `frame.blood`: materials, lights, camera, settings, environment
 - `particles.blood`: GPU particle emitters
 - `puppet.blood`: people of rigid parts that come undone along a thread
+- `cloth.blood`: cages of particles around a body, moved by XPBD
 - `letters.blood`: flat letters of any TrueType font for the overlay, as sharp as the screen
 - `font.blood`: solid, bevelled letters from a TrueType font
 - `mesh.blood`, `lod.blood`, `texture.blood`, `gltf.blood`, `actor.blood`: assets and animation
@@ -186,7 +209,16 @@ and everything before it is cut off to a fraction of a stitch; a part can also a
 ## Windows
 
 Windows programs are built from WSL (or Linux) with the libraries of Visual Studio Build Tools. Put their folders into `LIB` and
-`INCLUDE`, separated by semicolons, and add `--target x86_64-pc-windows-msvc`. Crochet Killer does this in `crochet-killer/windows.sh`.
+`INCLUDE`, separated by semicolons, and add `--target x86_64-pc-windows-msvc`:
+
+```sh
+vc="$(ls -d "/mnt/c/Program Files"*"/Microsoft Visual Studio/2022/"*"/VC/Tools/MSVC/"* | tail -1)"
+kits="/mnt/c/Program Files (x86)/Windows Kits/10"
+sdk="$(ls "$kits/Lib" | tail -1)"
+export LIB="$vc/lib/x64;$kits/Lib/$sdk/um/x64;$kits/Lib/$sdk/ucrt/x64"
+export INCLUDE="$vc/include;$kits/Include/$sdk/ucrt;$kits/Include/$sdk/um;$kits/Include/$sdk/shared"
+blood build crimson.demo.main --release --target x86_64-pc-windows-msvc -o crimson-demo.exe
+```
 
 - `platform/gl_names.inc` lists every function `gl.blood` declares. Add new ones to both.
 - Laptops with two GPUs get the fast one. Sizes are in real pixels, whatever the scale of the screen.
@@ -202,11 +234,11 @@ interface of memory addresses, pipelines, barriers and indirect draws. OpenGL st
 - `gpu/load.c` looks for `crimson_gpu.dll` at run time, so programs link and run without it. `gpu/build.sh FOLDER` builds it from WSL and
   needs the Vulkan SDK 1.4.357 or newer, CMake, Python and Visual Studio Build Tools on Windows.
 
-RTX 4060 Laptop, a level of Crochet Killer at 1920x1080, geometry pass only, plugged in, milliseconds, OpenGL / `gpu.h`:
+RTX 4060 Laptop, 1920x1080, geometry pass only, plugged in, milliseconds, OpenGL / `gpu.h`:
 
 | Anisotropy | Frame | Upload | Drawing | Depth pyramid |
 |---|---|---|---|---|
-| 8 / 4, as the game is set | 1.15 / 0.91 | 0.23 / 0.005 | 0.68 / 0.66 | 0.09 / 0.11 |
+| 8 / 4 | 1.15 / 0.91 | 0.23 / 0.005 | 0.68 / 0.66 | 0.09 / 0.11 |
 | none | 0.94 / 0.79 | 0.21 / 0.005 | 0.68 / 0.75 | 0.09 / 0.075 |
 
 Depth is equal to the last bit; without anisotropic filtering so are 99.9% of all pixels. The gain is in the upload, where OpenGL also

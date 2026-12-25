@@ -1,0 +1,9 @@
+Package {
+    name: "crimson-demo"
+    version: "0.1.0"
+    entry: "crimson.demo.main"
+    deps: [
+        Dep { name: "crimson", source: .Path { path: ".." }, caps: [.Clock, .Env, .Fs, .Stdio], allow_ffi: true },
+        Dep { name: "image", source: .Blood },
+    ]
+}

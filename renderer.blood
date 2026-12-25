@@ -726,7 +726,7 @@ pub fn Renderer.set_casts_shadow(mut r: Renderer, e: EntityId, on: bool) {
     r.write_binding(e.index)
 }
 
-/// World-space bounds of an entity, for gameplay queries and picking.
+/// World-space bounds of an entity, for scene queries and picking.
 pub fn Renderer.bounds(r: Renderer, e: EntityId) -> Sphere { r.world_bounds(e.index) }
 
 priv fn Renderer.world_bounds(r: Renderer, index: u32) -> Sphere {

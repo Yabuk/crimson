@@ -1,0 +1,37 @@
+# Changelog
+
+All notable changes to this project are documented in this file. The format is based on
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses
+[0.x versions](README.md#versions).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-25
+
+### Added
+
+- A GPU-driven real-time renderer written in Blood that calls OpenGL 4.6 directly through
+  Blood's FFI, with no C++ or engine dependencies. It supports Linux (EGL and X11) and Windows
+  (WGL), and uses only Blood's own `image` package for PNG and JPEG.
+- Windowed and headless devices, configurable render scale, screenshots and pixel readback,
+  per-pass GPU timers, and keyboard, mouse, pointer and window events.
+- A scene API for meshes, textures and physically based materials (color, normal, roughness,
+  metal, emissive and occlusion maps), entities with generation-checked handles, lights,
+  cameras, settings and environment controls.
+- One packed upload for changed data, compute skinning, GPU frustum and occlusion culling with
+  a depth pyramid, per-object level of detail with up to five levels built by quadric error
+  metrics, and indirect multi-draws by material class.
+- Four stable sun shadow cascades with contact-hardening penumbrae, clustered local lights with
+  a pooled shadow cache, a physically based atmosphere, ambient occlusion with one diffuse
+  bounce, screen-space reflections, volumetric fog, order-independent transparency, GPU
+  particles, temporal antialiasing with upsampling, optional depth of field and motion blur,
+  bloom, automatic exposure and filmic tone mapping.
+- glTF loading with assets, actors, clips and poses; ready meshes prepared on any thread;
+  puppets with up to 64 rigid bones and a palette of up to 64 materials, including thread-cut
+  and soft-vertex modes; and cloth cages moved with XPBD around collider capsules.
+- TrueType font support for extruded letters and a screen-resolution overlay with text, flat
+  letters, rectangles, sprites, lines, wire boxes and spheres, axes, rounded corners, rings,
+  strands and soft shadows.
+- A demo program with procedural scenes, a benchmark mode, a trailer and synthesized score,
+  a cloth demo, a glTF scene, and an experimental Direct geometry pass through a separate GPU
+  interface.

@@ -108,7 +108,7 @@ static LRESULT CALLBACK on_message(HWND hwnd, UINT message, WPARAM w, LPARAM l)
         }
         if (s.held) confine();
         return 0;
-    // Alt+F4 and the like stay with the system; the rest of the keys held with Alt are the game's.
+    // Alt+F4 and the like stay with the system; the rest of the keys held with Alt are the program's.
     case WM_SYSKEYDOWN: if (w == VK_F4) break; key(w, 1); return 0;
     case WM_SYSKEYUP: key(w, 0); return 0;
     case WM_KEYDOWN: key(w, 1); return 0;

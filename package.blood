@@ -1,7 +1,6 @@
 Package {
     name: "crimson"
     version: "0.1.0"
-    entry: "crimson.demo.main"
     deps: [Dep { name: "image", source: .Blood }]
     ffi: Ffi {
         symbols: ["gl*", "desk_*", "speakers_*", "gpu_*"]

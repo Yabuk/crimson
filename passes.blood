@@ -196,7 +196,7 @@ pub fn Renderer.wait_for_slot(mut r: Renderer) needs { Gl } {
     let slot = (r.index + 1 - back) % 3
     let fence = r.fences[slot]
     if fence == 0 { return }
-    // One second is far beyond any frame: a lost device must not hang the game.
+    // One second is far beyond any frame: a lost device must not hang the program.
     let _ = Gl.client_wait_sync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, 1_000_000_000)
     Gl.delete_sync(fence)
     r.fences[slot] = 0

@@ -1,5 +1,5 @@
 // gpu.h without linking to any implementation: the first one that is asked for is loaded from crimson_gpu.dll, next to the
-// program. A game that never opens it neither needs the file nor notices that it is missing.
+// program. A program that never opens it neither needs the file nor notices that it is missing.
 #include "gpu.h"
 #include <string.h>
 
