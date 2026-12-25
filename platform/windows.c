@@ -24,8 +24,8 @@ typedef BOOL(WINAPI *SwapInterval)(int);
 
 enum { QUEUE = 1024 };
 static struct {
-    HWND window;
-    HDC dc;
+    HWND window, aside;
+    HDC dc, aside_dc;
     HGLRC context, second;
     int32_t vsync;
     int visible, held, known, last_x, last_y;
@@ -241,13 +241,25 @@ void desk_present(void)
     if (s.visible && !desk_splashing) SwapBuffers(s.dc);
 }
 
+// The first context goes to a hidden window of its own meanwhile: left on the one that is presented to, its calls wait
+// for the other thread's refresh.
 int32_t desk_second_open(void)
 {
     if (!s.visible) return 0;
     const CreateContext create = (CreateContext)(void *)wglGetProcAddress("wglCreateContextAttribsARB");
     const int wanted[] = {0x2091, 4, 0x2092, 6, 0x9126, 1, 0};
     if (create) s.second = create(s.dc, NULL, wanted);
-    return s.second != NULL;
+    if (!s.second) return 0;
+    const WNDCLASSEXW c = {.cbSize = sizeof c, .style = CS_OWNDC, .lpfnWndProc = DefWindowProcW, .hInstance = GetModuleHandleW(NULL), .lpszClassName = L"crimson aside"};
+    RegisterClassExW(&c);
+    s.aside = CreateWindowExW(0, c.lpszClassName, L"", WS_OVERLAPPEDWINDOW, 0, 0, 16, 16, NULL, NULL, c.hInstance, NULL);
+    PIXELFORMATDESCRIPTOR p;
+    const int format = GetPixelFormat(s.dc);
+    DescribePixelFormat(s.dc, format, sizeof p, &p);
+    if (s.aside) s.aside_dc = GetDC(s.aside);
+    if (s.aside_dc && SetPixelFormat(s.aside_dc, format, &p) && wglMakeCurrent(s.aside_dc, s.context)) return 1;
+    desk_second_close();
+    return 0;
 }
 
 int32_t desk_second_bind(void)
@@ -263,8 +275,13 @@ void desk_second_release(void) { wglMakeCurrent(NULL, NULL); }
 
 void desk_second_close(void)
 {
+    wglMakeCurrent(s.dc, s.context);
     if (s.second) wglDeleteContext(s.second);
     s.second = NULL;
+    if (s.aside_dc) ReleaseDC(s.aside, s.aside_dc);
+    if (s.aside) DestroyWindow(s.aside);
+    s.aside_dc = NULL;
+    s.aside = NULL;
     // Some drivers keep the interval with the window, not with the context.
     const SwapInterval interval = (SwapInterval)(void *)wglGetProcAddress("wglSwapIntervalEXT");
     if (interval) interval(s.vsync);
