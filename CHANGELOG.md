@@ -6,6 +6,12 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Fixed
+
+- Depth of field no longer gets slower with the size of the blur. At 2880x1800 with a wide aperture it
+  took 175 ms on an RTX 4060 Laptop; it takes 5.4 ms now, gathered at half the size and joined with the
+  sharp picture at full size.
+
 ## [0.1.0] - 2026-12-25
 
 ### Added

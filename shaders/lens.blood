@@ -1,12 +1,58 @@
 namespace crimson
 
-/// Depth of field: a spiral of taps, each spreading as far as its own blur circle reaches, so
-/// sharp things keep their edges and near ones melt over them.
-/// pc[0]: aperture in pixels of blur, 1 / focus distance, largest radius in pixels
+/// Depth of field, first half: a spiral of taps at half the size, each spreading as far as its own blur circle
+/// reaches, so sharp things keep their edges and near ones melt over them. Alpha is how much of the pixel is covered by
+/// something nearer that is out of focus.
+/// pc[0]: aperture in pixels of blur at full size, 1 / focus distance, largest radius in those pixels
 pub const FOCUS_CS: str = r#"
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0, rgba16f) writeonly uniform image2D dst;
 layout(binding = 26) uniform sampler2D src;
+float view_depth(vec2 uv) { return linear_depth(textureLod(t_depth, uv, 0.0).r); }
+float circle(float z) { return min(pc[0].x * abs(pc[0].y - 1.0 / z), pc[0].z); }
+const int TAPS = 44;
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(dst);
+    if (any(greaterThanEqual(at, size))) return;
+    vec2 uv = (vec2(at) + 0.5) / vec2(size);
+    float z = view_depth(uv);
+    float own = circle(z);
+    vec3 sum = textureLod(src, uv, 0.0).rgb;
+    float total = 1.0;
+    float over = 0.0;
+    float angle = ign(vec2(at), F.clip.z) * 2.0 * PI;
+    // Every tap stands for the same area of the largest circle: the work is the same whatever the blur.
+    for (int i = 0; i < TAPS; i++) {
+        float r = sqrt((float(i) + 0.5) / float(TAPS)) * pc[0].z;
+        angle += 2.39996323;
+        vec2 p = uv + vec2(cos(angle), sin(angle)) * r * F.target.zw;
+        float d = view_depth(p);
+        float all = circle(d);
+        float reach = d > z ? min(all, own * 2.0) : all;
+        // A small circle has few taps in it, so they shrink with it instead of missing it.
+        if (r > reach && own > 1.0) {
+            p = uv + (p - uv) * min(own / pc[0].z, 1.0);
+            d = view_depth(p);
+            all = circle(d);
+            reach = d > z ? min(all, own * 2.0) : all;
+            r *= min(own / pc[0].z, 1.0);
+        }
+        float k = smoothstep(r - 1.5, r + 1.5, reach);
+        sum += textureLod(src, p, 0.0).rgb * k;
+        total += k;
+        if (d < z * 0.97) over += k * smoothstep(1.0, 4.0, all);
+    }
+    imageStore(dst, at, vec4(sum / total, clamp(over * 2.0 / float(TAPS), 0.0, 1.0)));
+}
+"#
+
+/// Second half: what is in focus stays as it was at full size, the rest comes from the blurred half.
+pub const FOCUS_JOIN_CS: str = r#"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0, rgba16f) writeonly uniform image2D dst;
+layout(binding = 26) uniform sampler2D src;
+layout(binding = 27) uniform sampler2D half_src;
 float view_depth(vec2 uv) { return linear_depth(textureLod(t_depth, uv, 0.0).r); }
 float circle(float z) { return min(pc[0].x * abs(pc[0].y - 1.0 / z), pc[0].z); }
 void main() {
@@ -14,24 +60,20 @@ void main() {
     if (any(greaterThanEqual(at, ivec2(F.target.xy)))) return;
     vec2 uv = (vec2(at) + 0.5) * F.target.zw;
     vec4 mid = texelFetch(src, at, 0);
-    float z = view_depth(uv);
-    float own = circle(z);
-    vec3 sum = mid.rgb;
-    float total = 1.0;
-    float angle = ign(vec2(at), F.clip.z) * 2.0 * PI;
-    // Taps get sparser in step with the largest circle, which bounds the work.
-    float spread = max(pc[0].z / 14.0, 0.5);
-    for (float r = spread; r < pc[0].z; r += spread / r) {
-        angle += 2.39996323;
-        vec2 p = uv + vec2(cos(angle), sin(angle)) * r * F.target.zw;
-        vec3 c = textureLod(src, p, 0.0).rgb;
-        float d = view_depth(p);
-        float reach = circle(d);
-        if (d > z) reach = min(reach, own * 2.0);
-        sum += mix(sum / total, c, smoothstep(r - 0.5, r + 0.5, reach));
-        total += 1.0;
+    float own = circle(view_depth(uv));
+    // Four soft taps take out the grain of the spiral. One from something sharp does not count beside something blurred.
+    vec4 sum = textureLod(half_src, uv, 0.0) * 0.25;
+    float total = 0.25;
+    for (int i = 0; i < 8; i++) {
+        float a = (float(i) + 0.5) * 0.25 * PI;
+        vec2 p = uv + vec2(cos(a), sin(a)) * (i % 2 == 0 ? 2.0 : 4.0) * F.target.zw;
+        float k = smoothstep(0.3, 0.7, circle(view_depth(p)) / max(own, 0.5)) + 1e-3;
+        sum += textureLod(half_src, p, 0.0) * k;
+        total += k;
     }
-    imageStore(dst, at, vec4(sum / total, mid.a));
+    sum /= total;
+    float share = max(smoothstep(0.8, 3.0, own), sum.a);
+    imageStore(dst, at, vec4(mix(mid.rgb, sum.rgb, share), mid.a));
 }
 "#
 

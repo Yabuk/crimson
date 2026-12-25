@@ -728,7 +728,10 @@ priv fn Renderer.expose_lens(r: Renderer, source: Texture, zoom: f32) -> Texture
         let p: [f32; 4] = [s.aperture * zoom * 0.5 * height, 1.0 / s.focus.max(0.05), height / 34.0, 0.0]
         set_params(r.programs.focus, p)
         picture.bind(26)
-        run_over(r.programs.focus, r.targets.lens[0], 0, GL_WRITE_ONLY)
+        run_over(r.programs.focus, r.targets.lens_half, 0, GL_WRITE_ONLY)
+        set_params(r.programs.focus_join, p)
+        r.targets.lens_half.bind(27)
+        run_over(r.programs.focus_join, r.targets.lens[0], 0, GL_WRITE_ONLY)
         picture = r.targets.lens[0]
     }
     if s.shutter > 0.0 && r.history_valid {
