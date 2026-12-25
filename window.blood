@@ -14,6 +14,10 @@ pub extern service Desk {
     fn resize(width: u32, height: u32) = "desk_resize";
     fn fullscreen(on: i32) = "desk_fullscreen";
     fn plugged_in() -> i32 = "desk_plugged_in";
+    // `splash.blood`, the thread of `platform/splash.c`.
+    fn splash_start(source: [u8]) -> i32 = "desk_splash_start";
+    fn splash_aim(reached: f32, limit: f32, pace: f32) = "desk_splash_aim";
+    fn splash_stop(finish: f32, mut out: [f32]) -> u64 = "desk_splash_stop";
 }
 
 /// One input or window event. Keys are X keysyms (`'w'` is 0x77, Escape is 0xFF1B) on every system.

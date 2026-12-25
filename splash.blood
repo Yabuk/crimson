@@ -1,0 +1,47 @@
+namespace crimson
+
+// A picture that keeps moving while the program is busy with something long, such as loading. A thread of its own draws
+// one shader over the whole window every refresh, with a context of its own, so it needs no `Renderer` and can start
+// before one is made. Until it is stopped, nothing else presents to the window; go on polling its events.
+
+/// A running splash. There is one at a time.
+pub struct Splash {}
+
+/// What the thread did, for measurements.
+pub struct SplashReport {
+    /// How long it ran, as the shader saw it at its last picture.
+    pub seconds: f32
+    /// The longest time between two pictures shown, in seconds.
+    pub longest_gap: f32
+    /// What the thread took of the processor, in seconds.
+    pub processor: f32
+    /// Seconds since the start and share shown, of each picture.
+    pub pictures: Vec<(f32, f32)>
+}
+
+/// Draw `fragment` until stopped. It is a whole GLSL 4.60 fragment shader for one triangle over the window, with
+/// `layout(location = 0) uniform vec4 splash;`: width and height in pixels, seconds since the start, and a share of 0 to 1.
+/// Fails without a window, a second context or a shader that compiles; the window is then as it was.
+pub fn Splash.start(_d: Device, fragment: str) -> Splash needs { Desk } fails { GpuError } {
+    let bytes: Vec<u8> = []
+    for i in 0..fragment.len() { bytes.push(fragment.byte(i)) }
+    if Desk.splash_start(bytes) == 0 {
+        let why: [u8; 256] = [0; 256]
+        let n = Desk.error(mut why)
+        fail GpuError { stage: "splash", message: std.text.from_utf8_lossy(why[0..n]) }
+    }
+    Splash {}
+}
+
+/// Where the share shown is heading. It moves by `pace` a second toward `reached` and on, slows down before `limit`,
+/// never goes back and never quite stands still. Any time, as often as you like.
+pub fn Splash.aim(_s: Splash, reached: f32, limit: f32, pace: f32) needs { Desk } { Desk.splash_aim(reached, limit, pace) }
+
+/// Let the share run to 1 within `finish` seconds, show that, and give the window back.
+pub fn Splash.stop(move _s: Splash, finish: f32) -> SplashReport needs { Desk } {
+    let raw: Vec<f32> = [0.0 for _ in 0..8196]
+    let n = Desk.splash_stop(finish, mut raw)
+    let pictures: Vec<(f32, f32)> = []
+    for i in 0..(n - std.num.min(n, 4)) / 2 { pictures.push((raw[4 + i * 2], raw[5 + i * 2])) }
+    SplashReport { seconds: raw[1], longest_gap: raw[2], processor: raw[3], pictures }
+}

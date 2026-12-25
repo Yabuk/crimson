@@ -26,7 +26,8 @@ enum { QUEUE = 1024 };
 static struct {
     HWND window;
     HDC dc;
-    HGLRC context;
+    HGLRC context, second;
+    int32_t vsync;
     int visible, held, known, last_x, last_y;
     int32_t width, height;
     int32_t queue[QUEUE][EVENT_NUMBERS];
@@ -36,6 +37,9 @@ static struct {
     WINDOWPLACEMENT before;
 } s;
 static char error_text[256];
+int32_t desk_splashing;
+
+void desk_splash_refuse(const char *why) { snprintf(error_text, sizeof error_text, "%s", why); }
 
 static int32_t refuse(const char *why)
 {
@@ -200,7 +204,8 @@ int32_t desk_open(const char *title, uint32_t width, uint32_t height, int32_t vs
         return refuse(why);
     }
     const SwapInterval interval = (SwapInterval)(void *)wglGetProcAddress("wglSwapIntervalEXT");
-    if (interval) interval(vsync && title ? 1 : 0);
+    s.vsync = vsync && title ? 1 : 0;
+    if (interval) interval(s.vsync);
     if (title) {
         s.visible = 1;
         desk_resize(width, height);
@@ -213,6 +218,7 @@ int32_t desk_open(const char *title, uint32_t width, uint32_t height, int32_t vs
 
 void desk_close(void)
 {
+    if (desk_splashing) desk_splash_quit();
     if (s.held) desk_hold_mouse(0);
     if (s.context) {
         wglMakeCurrent(NULL, NULL);
@@ -232,7 +238,44 @@ uint64_t desk_error(uint8_t *out, size_t room)
 
 void desk_present(void)
 {
-    if (s.visible) SwapBuffers(s.dc);
+    if (s.visible && !desk_splashing) SwapBuffers(s.dc);
+}
+
+int32_t desk_second_open(void)
+{
+    if (!s.visible) return 0;
+    const CreateContext create = (CreateContext)(void *)wglGetProcAddress("wglCreateContextAttribsARB");
+    const int wanted[] = {0x2091, 4, 0x2092, 6, 0x9126, 1, 0};
+    if (create) s.second = create(s.dc, NULL, wanted);
+    return s.second != NULL;
+}
+
+int32_t desk_second_bind(void)
+{
+    if (!wglMakeCurrent(s.dc, s.second)) return 0;
+    const SwapInterval interval = (SwapInterval)(void *)wglGetProcAddress("wglSwapIntervalEXT");
+    if (interval) interval(1);
+    return 1;
+}
+
+void desk_second_swap(void) { SwapBuffers(s.dc); }
+void desk_second_release(void) { wglMakeCurrent(NULL, NULL); }
+
+void desk_second_close(void)
+{
+    if (s.second) wglDeleteContext(s.second);
+    s.second = NULL;
+    // Some drivers keep the interval with the window, not with the context.
+    const SwapInterval interval = (SwapInterval)(void *)wglGetProcAddress("wglSwapIntervalEXT");
+    if (interval) interval(s.vsync);
+}
+
+void desk_second_size(int32_t *width, int32_t *height)
+{
+    RECT r = {0};
+    GetClientRect(s.window, &r);
+    *width = r.right;
+    *height = r.bottom;
 }
 
 uint64_t desk_poll(int32_t *out, size_t room)

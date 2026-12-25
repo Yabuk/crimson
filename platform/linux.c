@@ -30,6 +30,7 @@ uint32_t eglMakeCurrent(Handle d, Handle draw, Handle read, Handle context);
 uint32_t eglSwapBuffers(Handle d, Handle surface);
 uint32_t eglSwapInterval(Handle d, int32_t n);
 
+int XInitThreads(void);
 Handle XOpenDisplay(const char *name);
 int XCloseDisplay(Handle d);
 int XDefaultScreen(Handle d);
@@ -57,7 +58,8 @@ Id XCreateBitmapFromData(Handle d, Id w, const char *data, unsigned width, unsig
 Id XCreatePixmapCursor(Handle d, Id source, Id mask, void *front, void *back, unsigned x, unsigned y);
 
 static struct {
-    Handle display, context, surface, x;
+    Handle display, context, surface, x, config, second;
+    int32_t vsync;
     Id window, closing, blank;
     int32_t width, height;
     // The pointer: where it was, and whether it can be kept in the middle of the window. Where it cannot,
@@ -66,6 +68,9 @@ static struct {
     double moved_at, polled_at;
 } s;
 static char error_text[256];
+int32_t desk_splashing;
+
+void desk_splash_refuse(const char *why) { snprintf(error_text, sizeof error_text, "%s", why); }
 
 static int32_t refuse(const char *why)
 {
@@ -110,6 +115,8 @@ int32_t desk_open(const char *title, uint32_t width, uint32_t height, int32_t vs
     error_text[0] = 0;
     choose_adapter(adapter);
     if (title) {
+        // A second thread may present on the same connection, see splash.c.
+        XInitThreads();
         s.x = XOpenDisplay(NULL);
         if (!s.x) return refuse("cannot reach an X server; is DISPLAY set?");
     }
@@ -144,13 +151,16 @@ int32_t desk_open(const char *title, uint32_t width, uint32_t height, int32_t vs
     XFlush(s.x);
     s.surface = eglCreateWindowSurface(s.display, config, s.window, NULL);
     if (!s.surface || !eglMakeCurrent(s.display, s.surface, s.surface, s.context)) return refuse("cannot present to the window");
-    eglSwapInterval(s.display, vsync != 0);
+    s.config = config;
+    s.vsync = vsync != 0;
+    eglSwapInterval(s.display, s.vsync);
     s.polled_at = now();
     return 1;
 }
 
 void desk_close(void)
 {
+    if (desk_splashing) desk_splash_quit();
     if (s.display) {
         eglMakeCurrent(s.display, NULL, NULL, NULL);
         if (s.surface) eglDestroySurface(s.display, s.surface);
@@ -171,7 +181,46 @@ uint64_t desk_error(uint8_t *out, size_t room)
 
 void desk_present(void)
 {
-    if (s.surface) eglSwapBuffers(s.display, s.surface);
+    if (s.surface && !desk_splashing) eglSwapBuffers(s.display, s.surface);
+}
+
+// A surface can be current to one thread only, so the first context lets go of it for the while.
+int32_t desk_second_open(void)
+{
+    if (!s.surface) return 0;
+    const int32_t version[] = {0x3098, 4, 0x30FB, 6, 0x30FD, 1, 0x3038};
+    s.second = eglCreateContext(s.display, s.config, NULL, version);
+    if (!s.second) return 0;
+    if (eglMakeCurrent(s.display, NULL, NULL, s.context)) return 1;
+    eglDestroyContext(s.display, s.second);
+    s.second = NULL;
+    return 0;
+}
+
+int32_t desk_second_bind(void)
+{
+    eglBindAPI(0x30A2);
+    if (!eglMakeCurrent(s.display, s.surface, s.surface, s.second)) return 0;
+    eglSwapInterval(s.display, 1);
+    return 1;
+}
+
+void desk_second_swap(void) { eglSwapBuffers(s.display, s.surface); }
+void desk_second_release(void) { eglMakeCurrent(s.display, NULL, NULL, NULL); }
+
+void desk_second_close(void)
+{
+    if (s.second) eglDestroyContext(s.display, s.second);
+    s.second = NULL;
+    eglMakeCurrent(s.display, s.surface, s.surface, s.context);
+    eglSwapInterval(s.display, s.vsync);
+}
+
+// As desk_open made it, or as the last event said.
+void desk_second_size(int32_t *width, int32_t *height)
+{
+    *width = __atomic_load_n(&s.width, __ATOMIC_RELAXED);
+    *height = __atomic_load_n(&s.height, __ATOMIC_RELAXED);
 }
 
 static void moved(int32_t x, int32_t y, int32_t *dx, int32_t *dy)

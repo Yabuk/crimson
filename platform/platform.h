@@ -29,6 +29,18 @@ void desk_screen(int32_t *out, size_t room);
 void desk_resize(uint32_t width, uint32_t height);
 // Cover the whole screen, or go back to the window there was before.
 void desk_fullscreen(int32_t on);
+// A second context for the same window, for a thread of its own to draw with (splash.c). `open` and `close` belong to the
+// thread of desk_open, `bind`, `swap` and `release` to the other one. While it is open, only that one presents.
+int32_t desk_second_open(void);
+int32_t desk_second_bind(void);
+void desk_second_swap(void);
+void desk_second_release(void);
+void desk_second_close(void);
+void desk_second_size(int32_t *width, int32_t *height);
+void desk_splash_refuse(const char *why);
+void desk_splash_quit(void);
+// Set by splash.c: desk_present does nothing and desk_close stops the thread first.
+extern int32_t desk_splashing;
 // 1 when plugged in, 0 on battery, -1 when the machine does not say.
 int32_t desk_plugged_in(void);
 
