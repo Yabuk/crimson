@@ -1,8 +1,8 @@
 # Crimson
 
-A GPU-driven real-time renderer written in [Blood](https://blood-lang.org). It talks to OpenGL 4.6
-directly through Blood's FFI: no C code and no engine dependencies. The only package it uses is
-Blood's own `image`, for PNG and JPEG.
+A GPU-driven real-time renderer written in [Blood](https://blood-lang.org), built to sit under a
+game engine. It talks to OpenGL 4.6 directly through Blood's FFI: no C code and no engine
+dependencies. The only package it uses is Blood's own `image`, for PNG and JPEG.
 
 ![Temple at dusk](renders/dusk.png)
 
@@ -86,7 +86,7 @@ contact shadows and temporal antialiasing (`--off ao,bounce,ssr,taa,fog,contact`
 ## Next to other Blood renderers
 
 As of 23 December 2026, these are the other 3D renderers found through GitHub search and the three `awesome-blood`
-lists. The table comes from reading their source; they were not run side by side. Several browser projects also use
+lists. The table comes from reading their source; they were not run side by side. Several browser games also use
 Blood, but draw with JavaScript and WebGPU or WebGL.
 
 | | Crimson | [Bloody](https://github.com/devteapot/bloody) `bc60e63`, PBR path | [Vein](https://github.com/michaelignat/vein) `a4a0c39` | [Clot](https://github.com/TeodorVecerdi/claude-clot-engine) `fdbf07f` |
@@ -108,10 +108,10 @@ geometric density better, Bloody is a whole engine with an editor, physics and a
 ## Using it
 
 ```blood
-namespace myapp
+namespace mygame
 
-fn app() needs { crimson.Gpu, std.sys.Fs, std.sys.Clock } fails { crimson.GpuError } {
-    let device = crimson.Device.windowed("my app", 1280, 720, true, .Fastest, false)?
+fn game() needs { crimson.Gpu, std.sys.Fs, std.sys.Clock } fails { crimson.GpuError } {
+    let device = crimson.Device.windowed("my game", 1280, 720, true, .Fastest, false)?
     let r = crimson.Renderer.new(crimson.Config { width: 1280, height: 720 })?
     r.environment.sun = crimson.vec3(0.4, 0.6, 0.3)
 
@@ -137,10 +137,10 @@ fn app() needs { crimson.Gpu, std.sys.Fs, std.sys.Clock } fails { crimson.GpuErr
 }
 ```
 
-`main` supplies the drivers: `provide { crimson.Gl, crimson.Desk } { app()? }`.
+`main` supplies the drivers: `provide { crimson.Gl, crimson.Desk } { game()? }`.
 Blood only accepts that in the package's `entry`. For a complete `main`, see [demo/main.blood](demo/main.blood).
 
-What a program touches:
+What an engine touches:
 
 | Task | Calls |
 |---|---|

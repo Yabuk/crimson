@@ -24,7 +24,7 @@ pub fn Camera.from_angles(eye: Vec3, yaw: f32, pitch: f32, fov_y: f32) -> Camera
 
 @derive(Copy, Eq)
 pub enum ToneMapper {
-    /// Filmic with a graceful path to white; the default for scenes.
+    /// Filmic with a graceful path to white; the default for games.
     Agx
     /// Punchier and more saturated.
     Aces
