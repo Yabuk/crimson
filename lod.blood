@@ -78,20 +78,38 @@ priv fn find_locked(positions: [Vec3], welded: [u32], indices: [u32]) -> Vec<boo
         let r = welded[i].to_u64()
         if owner[r] == std.u32.MAX { owner[r] = i.to_u32() } else { locked[r] = true }
     }
-    let edges: Map<u64, u32> = Map.new()
+    // Every edge is filed under the lower of its two ends, in compressed rows; the few entries of a row are compared one by one.
+    let start: Vec<u32> = [0 for _ in 0..positions.len() + 1]
+    for t in 0..indices.len() / 3 {
+        let (a, b, c) = (welded[indices[t * 3].to_u64()], welded[indices[t * 3 + 1].to_u64()], welded[indices[t * 3 + 2].to_u64()])
+        start[std.num.min(a, b).to_u64() + 1] += 1
+        start[std.num.min(b, c).to_u64() + 1] += 1
+        start[std.num.min(c, a).to_u64() + 1] += 1
+    }
+    for v in 0..positions.len() { start[v + 1] += start[v] }
+    let filled: Vec<u32> = [0 for _ in 0..positions.len()]
+    let ends: Vec<u32> = [0 for _ in 0..indices.len()]
+    let uses: Vec<u32> = [0 for _ in 0..indices.len()]
     for t in 0..indices.len() / 3 {
         for k in 0..3 {
-            let a = welded[indices[t * 3 + k].to_u64()].to_u64()
-            let b = welded[indices[t * 3 + (k + 1) % 3].to_u64()].to_u64()
-            let key = (std.num.min(a, b) << 32) | std.num.max(a, b)
-            let n = edges.lookup(key) ?? 0
-            edges.insert(key, n + 1)
+            let a = welded[indices[t * 3 + k].to_u64()]
+            let b = welded[indices[t * 3 + (if k == 2 { 0 } else { k + 1 })].to_u64()]
+            let (low, high) = (std.num.min(a, b).to_u64(), std.num.max(a, b))
+            let row = start[low].to_u64()
+            let end = row + filled[low].to_u64()
+            let at = row
+            while at < end && ends[at] != high { at += 1 }
+            if at == end { ends[at] = high; filled[low] += 1 }
+            uses[at] += 1
         }
     }
-    edges.for_each { key, n =>
-        if n != 2 {
-            locked[key >> 32] = true
-            locked[key & 0xFFFF_FFFF] = true
+    for low in 0..positions.len() {
+        let row = start[low].to_u64()
+        for at in row..row + filled[low].to_u64() {
+            if uses[at] != 2 {
+                locked[low] = true
+                locked[ends[at].to_u64()] = true
+            }
         }
     }
     locked
@@ -100,8 +118,12 @@ priv fn find_locked(positions: [Vec3], welded: [u32], indices: [u32]) -> Vec<boo
 /// Reduce `indices` towards `target` indices by quadric-error half-edge collapse. Output indices
 /// refer to the same vertices, so every level of detail shares one vertex buffer.
 pub fn simplify(positions: [Vec3], indices: [u32], target: u64, max_error: f32) -> Lod {
+    simplify_welded(positions, weld(positions), indices, target, max_error)
+}
+
+/// The same for whoever has welded the positions already.
+priv fn simplify_welded(positions: [Vec3], welded: [u32], indices: [u32], target: u64, max_error: f32) -> Lod {
     let count = positions.len()
-    let welded = weld(positions)
     let locked = find_locked(positions, welded, indices)
     let current = indices.to_vec()
     let quadrics: Vec<Quadric> = [Quadric.zero() for _ in 0..count]
@@ -147,8 +169,7 @@ pub fn simplify(positions: [Vec3], indices: [u32], target: u64, max_error: f32) 
                 if cost <= limit { candidates.push(Collapse { cost, from, to: dst }) }
             }
         }
-        // Costs are never negative, so their bit patterns sort like the numbers.
-        candidates.sort_by { a, b => a.cost.to_bits().cmp(b.cost.to_bits()) }
+        cheapest_first(mut candidates)
         let touched: Vec<bool> = [false for _ in 0..count]
         let remap: Vec<u32> = [i.to_u32() for i in 0..count]
         let remaining = current.len()
@@ -190,6 +211,25 @@ pub fn simplify(positions: [Vec3], indices: [u32], target: u64, max_error: f32) 
     Lod { indices: current, error: worst.sqrt().to_f32() }
 }
 
+/// Sort by cost, equal ones in the order they came. Costs are never negative, so their bit patterns sort like the numbers.
+priv fn cheapest_first(mut c: Vec<Collapse>) {
+    if c.len() < 512 { c.sort_by { a, b => a.cost.to_bits().cmp(b.cost.to_bits()) }; return }
+    // Eleven bits at a time, from the lowest.
+    let other = c.clone()
+    for pass in 0..6 {
+        let shift = (pass * 11).to_u32()
+        let at: Vec<u32> = [0 for _ in 0..2049]
+        for x in c { at[((x.cost.to_bits() >> shift) & 2047) + 1] += 1 }
+        for i in 0..2048 { at[i + 1] += at[i] }
+        for x in c {
+            let digit = (x.cost.to_bits() >> shift) & 2047
+            other[at[digit].to_u64()] = x
+            at[digit] += 1
+        }
+        std.mem.swap(mut c, mut other)
+    }
+}
+
 /// Would moving `v` onto `w` turn any surviving triangle of the fan over (or nearly so)?
 priv fn flips(positions: [Vec3], welded: [u32], current: [u32], fan: [u32], v: u64, w: u64) -> bool {
     for t in fan {
@@ -214,11 +254,12 @@ priv fn flips(positions: [Vec3], welded: [u32], current: [u32], fan: [u32], v: u
 pub fn build_lods(m: MeshData, max_levels: u64) -> Vec<Lod> {
     let out: Vec<Lod> = [Lod { indices: m.indices.clone(), error: 0.0 }]
     let radius = m.bounds().radius
+    let welded = weld(m.positions)
     while out.len() < max_levels {
         let last = out.len() - 1
         let have = out[last].indices.len()
         if have < 384 { break }
-        let next = simplify(m.positions, out[last].indices, have * 2 / 5, radius * 0.08)
+        let next = simplify_welded(m.positions, welded, out[last].indices, have * 2 / 5, radius * 0.08)
         if next.indices.len() * 5 > have * 4 { break }
         let total = out[last].error + next.error
         out.push(Lod { indices: next.indices.clone(), error: total })
