@@ -1,6 +1,7 @@
 namespace crimson.demo
 
-// `--drape FILE`: a plain skirt on capsules, three times over: hanging, with one thigh raised, and sitting.
+// `--drape FILE`: a plain skirt on capsules, three times over: hanging, with one thigh raised, and sitting. Behind them a
+// sheet on a cord that somebody is halfway through.
 
 priv fn legs(mut c: crimson.ClothColliders, at: f32, forward: [f32; 2], sits: bool) {
     c.capsules.clear()
@@ -77,7 +78,8 @@ priv fn drape(o: Options) needs { crimson.Gpu, std.sys.Fs, std.sys.Stdio } fails
             let _ = r.spawn(shape, body_paint, crimson.Mat4.trs(bar.a.lerp(bar.b, 0.5), turn, crimson.ONE3))
         }
     }
-    let camera = crimson.Camera.look_at(crimson.vec3(1.0, 1.05, 2.6), crimson.vec3(0.0, 0.38, 0.0), 0.62)
+    drape_sheet(mut r, crimson.vec3(0.0, 1.3, -0.9), cloth_paint, body_paint)
+    let camera = crimson.Camera.look_at(crimson.vec3(1.0, 1.05, 2.9), crimson.vec3(0.0, 0.5, -0.3), 0.66)
     for _ in 0..40 {
         r.render(camera, 1.0 / 60.0)
         device.flush()
@@ -86,6 +88,57 @@ priv fn drape(o: Options) needs { crimson.Gpu, std.sys.Fs, std.sys.Stdio } fails
     std.sys.Stdio.write_out("wrote ${o.drape}\n")?
     r.free()
     device.close()
+}
+
+/// A sheet hung on a cord at `at`, with a capsule that has come from the front and stands in it.
+priv fn drape_sheet(mut r: crimson.Renderer, at: crimson.Vec3, cloth: crimson.MaterialId, body: crimson.MaterialId) needs { crimson.Gpu } {
+    let yarn = crimson.Yarn { drag: 2.0, shape: 0.05, margin: 0.02, tighten: 0, top_speed: 6.0 }
+    let hung = crimson.Cloth.new(crimson.Cage.sheet(17, 12, 1.6, 1.0, 1, yarn), yarn)
+    let none = crimson.ClothColliders.new()
+    let cord = crimson.Mat4.translation(at)
+    hung.settle(cord, none, none, 60)
+    let on = crimson.ClothColliders.new()
+    for k in 0..60 {
+        let z = at.z + 0.5 - 0.6 * (k.to_f32() / 45.0).min(1.0)
+        on.capsules.clear()
+        on.capsules.push(crimson.ClothCapsule { a: crimson.vec3(at.x + 0.25, 0.35, z), b: crimson.vec3(at.x + 0.25, 0.85, z), ra: 0.16, rb: 0.16 })
+        hung.advance(cord, none, on, 1.0 / 60.0)
+    }
+    // Both faces, every vertex between four nodes of the cage.
+    let (across, down) = (64u32, 40u32)
+    let mesh = crimson.MeshData.empty()
+    let parts: Vec<u32> = []
+    let softs: Vec<u32> = []
+    for side in [1.0f32, -1.0] {
+        let base = mesh.positions.len().to_u32()
+        for j in 0..down + 1 {
+            for i in 0..across + 1 {
+                let p = crimson.vec3((i.to_f32() / across.to_f32() - 0.5) * 1.6, -j.to_f32() / down.to_f32(), 0.003 * side)
+                mesh.positions.push(p)
+                mesh.normals.push(crimson.vec3(0.0, 0.0, side))
+                mesh.uvs.push(crimson.vec2(p.x, p.y))
+                let (u, v) = hung.cage.place(p)
+                parts.push(crimson.puppet_part(0, 0, 0.0, false))
+                softs.push(crimson.puppet_soft(17, u, v))
+            }
+        }
+        for j in 0..down {
+            for i in 0..across {
+                let a = base + j * (across + 1) + i
+                let quad = [a, a + across + 1, a + across + 2, a, a + across + 2, a + 1]
+                for k in 0..6 { mesh.indices.push(quad[if side > 0.0 { k } else { 5 - k }]) }
+            }
+        }
+    }
+    let levels = crimson.build_lods(mesh, 1)
+    let id = r.add_soft_puppet_mesh(mesh, parts, softs, levels, crimson.Sphere { center: crimson.ZERO3, radius: 4.0 })
+    let puppet = r.spawn_puppet(id, [cloth], hung.cage.count().to_u32())
+    let bones: Vec<crimson.Mat4> = [crimson.IDENTITY for _ in 0..hung.cage.count()]
+    hung.bones(mut bones, 0)
+    r.move_puppet(puppet, crimson.IDENTITY, bones, 0.0)
+    let bar = on.capsules[0]
+    let shape = r.add_mesh(crimson.capsule(bar.ra, bar.b.y - bar.a.y, 24))
+    let _ = r.spawn(shape, body, crimson.Mat4.translation(bar.a.lerp(bar.b, 0.5)))
 }
 
 /// `--cloth-bench`: what a frame of walking costs, for one skirt and for ten. No graphics card.
