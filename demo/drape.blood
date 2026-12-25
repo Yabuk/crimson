@@ -166,4 +166,27 @@ priv fn cloth_bench() needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoE
         let each = (std.sys.Clock.now() - begun).to_f64() / 1.0e6 / frames.to_f64()
         std.sys.Stdio.write_out("$many skirts: $each ms a frame\n")?
     }
+    // A sheet that somebody goes to and fro through, with six bars.
+    let yarn = crimson.Yarn { drag: 3.0, shape: 0.05, margin: 0.025, tighten: 0, top_speed: 6.0 }
+    let hung = crimson.Cloth.new(crimson.Cage.sheet(13, 10, 2.2, 1.6, 1, yarn), yarn)
+    let cord = crimson.Mat4.translation(crimson.vec3(0.0, 2.7, 0.0))
+    let none = crimson.ClothColliders.new()
+    let on = crimson.ClothColliders.new()
+    let bones: Vec<crimson.Mat4> = [crimson.IDENTITY for _ in 0..130]
+    let frames: u64 = 1200
+    for walking in [true, false] {
+        let begun: u64 = std.sys.Clock.now()
+        for f in 0..frames {
+            on.capsules.clear()
+            let z = if walking { (f.to_f32() / 60.0 * 1.5).sin() * 1.5 } else { 30.0 }
+            for k in 0..6u32 {
+                let x = (k.to_f32() - 2.5) * 0.08
+                on.capsules.push(crimson.ClothCapsule { a: crimson.vec3(x, 1.0, z), b: crimson.vec3(x, 1.7 - 0.1 * k.to_f32(), z), ra: 0.12, rb: 0.1 })
+            }
+            hung.advance(cord, none, on, 1.0 / 60.0)
+            hung.bones(mut bones, 0)
+        }
+        let each = (std.sys.Clock.now() - begun).to_f64() / 1.0e6 / frames.to_f64()
+        std.sys.Stdio.write_out("a sheet, ${if walking { "walked through" } else { "left alone" }}: $each ms a frame\n")?
+    }
 }
