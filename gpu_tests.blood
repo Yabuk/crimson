@@ -171,6 +171,34 @@ test "a detail picture brightens what is near and leaves what is beyond its reac
     }
 }
 
+/// The stored colors at two heights of the same wall, with a detail picture that is dark in the lower half of its four meters and bright in
+/// the upper.
+priv fn banded_albedo() -> (i32, i32) needs { Gl } fails { GpuError, image.Error } {
+    let r = Renderer.new(Config { width: 64, height: 64, cascade_resolution: 256, local_shadow_resolution: 64 })?
+    let bands = r.add_texture(TextureData.generate(64, |u, v| if v < 0.5 { [0.25, 0.25, 0.25, 1.0] } else { [0.75, 0.75, 0.75, 1.0] }), .Data)?
+    let wall = r.add_mesh(cuboid(vec3(1.0, 1.0, 1.0), 1.0))
+    let paint = r.add_material(Material { color: vec3(0.2, 0.2, 0.2), detail_map: bands, detail_size: 4.0, detail_reach: 100.0 })
+    let _ = r.spawn(wall, paint, Mat4.trs(vec3(0.0, 1.0, 0.0), IDENTITY_QUAT, vec3(30.0, 30.0, 0.5)))
+    for _ in 0..3 { r.render(test_camera(), 1.0 / 60.0) }
+    let raw: Vec<u8> = [0 for _ in 0u64..64 * 64 * 4]
+    Gl.barrier(GL_BARRIER_TEXTURE | GL_BARRIER_FRAMEBUFFER)
+    Gl.get_texture_u8(r.targets.albedo.id, 0, GL_RGBA, GL_UNSIGNED_BYTE, raw.len().to_i32(), mut raw)
+    r.free()
+    (texel(raw, 64, 32, 32).0, texel(raw, 64, 32, 48).0)
+}
+
+test "a detail picture lies on a wall along the wall, not smeared down it from above" {
+    provide { Gl, Desk, std.sys.Host } {
+        let device = Device.headless(.Fastest, true) ?? return
+        // The middle of the picture is a meter up, sixteen rows off it some three meters up or down: one in the dark half of the picture,
+        // the other in the bright one. 0.1 is stored as 89 and 0.3 as 149.
+        let (middle, off) = banded_albedo()?
+        assert (middle - 89).abs() <= 3
+        assert (off - 149).abs() <= 3
+        device.close()
+    }
+}
+
 /// How red the middle of the picture is, with a red ball there whose one coarser level is empty from `error` on.
 priv fn ball_with_empty_level(error: f32) -> i32 needs { Gl } fails { GpuError } {
     let r = Renderer.new(Config { width: 160, height: 90, cascade_resolution: 256, local_shadow_resolution: 64 })?

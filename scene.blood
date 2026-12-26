@@ -60,8 +60,9 @@ pub struct Material {
     pub emissive_map: TextureId = NO_TEXTURE
     /// Occlusion in R. `TextureKind.Data`.
     pub occlusion_map: TextureId = NO_TEXTURE
-    /// A second picture laid from above, in meters of the world (X and Z), for grain that the surface's own pictures are too coarse or too
-    /// regular for: grass, sand, gravel. Its RGB multiplies the color twice over, so 0.5 changes nothing. `TextureKind.Data`.
+    /// A second picture laid in meters of the world, for grain that the surface's own pictures are too coarse or too regular for: grass,
+    /// sand, gravel. It lies along the axis the surface faces most (from above on the ground, from the side on a wall), blended with the
+    /// second where it faces between two. Its RGB multiplies the color twice over, so 0.5 changes nothing. `TextureKind.Data`.
     pub detail_map: TextureId = NO_TEXTURE
     /// Meters that one repeat of `detail_map` covers.
     pub detail_size: f32 = 4.0

@@ -280,12 +280,23 @@ Surface evaluate_surface() {
     vec3 tn = fetch_linear(m.maps.z, uv, dx, dy, vec4(0.5, 0.5, 1.0, 1.0)).xyz * 2.0 - 1.0;
     Surface s;
     s.albedo = base.rgb;
-    // The detail picture, from above. One material to a triangle, so the derivatives may be taken inside the branch.
+    // The detail picture, laid in meters of the world along the axis the surface faces most, blended with the second: two samples at most,
+    // and one on flat ground. One material to a triangle, so the derivatives may be taken inside the branch.
     if (m.maps2.y != 0u) {
-        vec2 p = v.world.xz * uintBitsToFloat(m.maps2.z);
-        vec2 px = dFdx(p) * pc[0].x, py = dFdy(p) * pc[0].x;
+        vec3 w = abs(normalize(v.normal));
+        w -= min(w.x, min(w.y, w.z));   // The third axis gets nothing, and the weights change without a jump.
+        w *= w; w *= w;
+        w.y += 1e-7;
+        w = max(w / (w.x + w.y + w.z) - 0.02, 0.0);
+        float scale = uintBitsToFloat(m.maps2.z);
+        vec3 p = v.world * scale;
+        vec3 px = dFdx(v.world) * scale * pc[0].x, py = dFdy(v.world) * scale * pc[0].x;
+        vec3 grain = vec3(0.0);
+        if (w.y > 0.0) grain += fetch_linear(m.maps2.y, p.xz, px.xz, py.xz, vec4(0.5)).rgb * w.y;
+        if (w.x > 0.0) grain += fetch_linear(m.maps2.y, p.zy, px.zy, py.zy, vec4(0.5)).rgb * w.x;
+        if (w.z > 0.0) grain += fetch_linear(m.maps2.y, p.xy, px.xy, py.xy, vec4(0.5)).rgb * w.z;
         float near = saturate(2.0 - 2.0 * distance(v.world, F.camera.xyz) / uintBitsToFloat(m.maps2.w));
-        s.albedo *= mix(vec3(1.0), fetch_linear(m.maps2.y, p, px, py, vec4(0.5)).rgb * 2.0, near);
+        s.albedo *= mix(vec3(1.0), grain * (2.0 / (w.x + w.y + w.z)), near);
     }
     s.alpha = base.a;
     s.cutoff = m.emissive.a;
