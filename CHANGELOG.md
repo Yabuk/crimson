@@ -10,6 +10,10 @@ All notable changes to this project are documented in this file. The format is b
 
 - `Splash`: a full-screen fragment shader drawn every refresh by a thread of its own while the program loads.
   It needs no `Renderer`. Works on Windows; native Linux is untested, and under WSL it declines to start.
+- `MeshData.ready_levels`: a mesh with levels of detail of your own, of which the last may be empty, so that
+  what is too small to matter far away is not drawn at all.
+- `Material.detail_map`: a second picture laid over a surface from above, in meters of the world, that fades out
+  with distance. For grain on the ground; a material without it costs what it did.
 
 ### Fixed
 

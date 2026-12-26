@@ -60,6 +60,13 @@ pub struct Material {
     pub emissive_map: TextureId = NO_TEXTURE
     /// Occlusion in R. `TextureKind.Data`.
     pub occlusion_map: TextureId = NO_TEXTURE
+    /// A second picture laid from above, in meters of the world (X and Z), for grain that the surface's own pictures are too coarse or too
+    /// regular for: grass, sand, gravel. Its RGB multiplies the color twice over, so 0.5 changes nothing. `TextureKind.Data`.
+    pub detail_map: TextureId = NO_TEXTURE
+    /// Meters that one repeat of `detail_map` covers.
+    pub detail_size: f32 = 4.0
+    /// Distance from the camera at which `detail_map` is gone. It begins to fade at half of that.
+    pub detail_reach: f32 = 60.0
 }
 
 @derive(Copy, Eq)
@@ -122,7 +129,7 @@ fn Material.pack(m: Material) -> [u32; 24] {
         m.metallic.to_bits(), m.roughness.to_bits(), m.normal_strength.to_bits(), m.occlusion_strength.to_bits(),
         ext.to_bits(), model.to_bits(), m.uv_scale.x.to_bits(), m.uv_scale.y.to_bits(),
         m.color_map.bits, m.surface_map.bits, m.normal_map.bits, m.emissive_map.bits,
-        m.occlusion_map.bits, 0, 0, 0,
+        m.occlusion_map.bits, m.detail_map.bits, (1.0 / m.detail_size.max(1.0e-3)).to_bits(), m.detail_reach.max(1.0e-3).to_bits(),
     ]
 }
 
@@ -301,4 +308,11 @@ priv fn pack_light(r: LightRecord) -> [u32; 16] {
         dir.x.to_bits(), dir.y.to_bits(), dir.z.to_bits(), cos_outer.to_bits(),
         scale.to_bits(), offset.to_bits(), layer.to_bits(), point.to_bits(),
     ]
+}
+
+test "a material tells the card where its detail picture is and how it is laid" {
+    let plain = Material {}.pack()
+    assert plain[21] == 0
+    let words = Material { detail_size: 8.0, detail_reach: 40.0 }.pack()
+    assert words[22] == 0.125f32.to_bits() && words[23] == 40.0f32.to_bits()
 }

@@ -397,6 +397,24 @@ pub fn MeshData.ready(m: MeshData) -> ReadyMesh {
     ReadyMesh { levels: build_lods(data, MAX_LODS.to_u64()), bounds: data.bounds(), data }
 }
 
+/// The same with the caller's own levels of detail instead of simplified ones. `m.indices` is the finest; `coarser` is what is drawn farther
+/// away, at most four levels over the vertices of `m` (any past the fourth are dropped). A level is drawn once its `error`, in mesh units,
+/// comes to less than `Settings.lod_error` pixels on the screen, so errors have to grow from level to level; a smaller one is raised to the
+/// one before. A level may be empty: then nothing is drawn from there on. Vertices that only a coarser level uses need normals of their
+/// own, and tangents too under a normal map: what is missing is derived from the finest level alone.
+pub fn MeshData.ready_levels(m: MeshData, coarser: Vec<Lod>) -> ReadyMesh {
+    let data = m.clone()
+    data.complete()
+    let levels: Vec<Lod> = [Lod { indices: data.indices.clone(), error: 0.0 }]
+    let error: f32 = 0.0
+    for l in coarser {
+        if levels.len() >= MAX_LODS.to_u64() { break }
+        error = error.max(l.error)
+        levels.push(Lod { indices: l.indices.clone(), error })
+    }
+    ReadyMesh { levels, bounds: data.bounds(), data }
+}
+
 /// Take room now for this many vertices, indices and different meshes. The pools and the command table grow by
 /// themselves, but growing copies or rewrites all of one, which in mid-play costs a frame of up to hundreds of
 /// milliseconds: a program that knows what it will load calls this while nothing moves yet.
@@ -887,4 +905,15 @@ fn Renderer.stale_shadows_near(mut r: Renderer, entity: u32) {
         let d = b.center.sub(l.light.position)
         if d.dot(d) < reach * reach { l.stale = (1 << l.shadow_faces) - 1 }
     }
+}
+
+test "a mesh takes the levels of detail it is given, whose errors never shrink" {
+    let quad = plane(1.0, 1.0, 1, 1.0)
+    let ready = quad.ready_levels([Lod { indices: [0, 1, 2], error: 0.2 }, Lod { indices: [], error: 0.1 }])
+    assert ready.levels.len() == 3
+    assert ready.levels[0].indices.len() == 6 && ready.levels[0].error == 0.0
+    assert ready.levels[1].indices.len() == 3
+    assert ready.levels[2].indices.len() == 0 && ready.levels[2].error == 0.2
+    let many = quad.ready_levels([Lod { indices: [], error: 1.0 } for _ in 0..9])
+    assert many.levels.len() == MAX_LODS.to_u64()
 }

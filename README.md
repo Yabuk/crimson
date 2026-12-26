@@ -147,7 +147,7 @@ What an engine touches:
 | Start | `Device.windowed`, `Device.headless`, `Renderer.new`, `Renderer.resize` |
 | Assets | `add_mesh`, `add_texture`, `add_material`, `update_material`, `remove_mesh`, `remove_texture` |
 | Entities | `spawn`, `despawn`, `set_transform`, `teleport`, `set_material`, `set_casts_shadow` |
-| Big scenes | `MeshData.ready` on any thread, then `add_ready_mesh` |
+| Big scenes | `MeshData.ready` on any thread, then `add_ready_mesh`; `MeshData.ready_levels` for levels of detail of your own |
 | Puppets | `add_puppet_mesh`, `spawn_puppet`, `move_puppet`, `puppet_jumped` |
 | Lights | `add_light`, `set_light`, `remove_light` |
 | glTF | `Asset.load`, `add_asset`, `spawn_actor`, `pose_actor`, `Clip.sample`, `Pose.blend` |

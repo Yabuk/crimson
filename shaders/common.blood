@@ -52,7 +52,7 @@ struct Material {
     vec4 surface;    // metallic, roughness, normal scale, occlusion strength
     vec4 extra;      // extension strength, model, uv scale x, uv scale y
     uvec4 maps;      // base color, metallic-roughness, normal, emissive
-    uvec4 maps2;     // occlusion
+    uvec4 maps2;     // occlusion, detail, repeats of it per meter, distance where it is gone
 };
 const float MODEL_STANDARD = 0.0;
 const float MODEL_CLEARCOAT = 1.0;

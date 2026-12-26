@@ -99,6 +99,8 @@ void main() {
     for (uint i = 1u; i < m.info.x; i++) {
         if (m.lods[i].error * scale * per_unit < 1.0) lod = i;
     }
+    // A level may be empty: nothing is left to draw from there on.
+    if (m.lods[lod].count == 0u) return;
     uint slot = (uint(pc[6].y) + it.bucket + lod) * 5u;
     uint n = atomicAdd(cmd[slot + 1u], 1u);
     visible[cmd[slot + 4u] + n] = id;
@@ -278,6 +280,13 @@ Surface evaluate_surface() {
     vec3 tn = fetch_linear(m.maps.z, uv, dx, dy, vec4(0.5, 0.5, 1.0, 1.0)).xyz * 2.0 - 1.0;
     Surface s;
     s.albedo = base.rgb;
+    // The detail picture, from above. One material to a triangle, so the derivatives may be taken inside the branch.
+    if (m.maps2.y != 0u) {
+        vec2 p = v.world.xz * uintBitsToFloat(m.maps2.z);
+        vec2 px = dFdx(p) * pc[0].x, py = dFdy(p) * pc[0].x;
+        float near = saturate(2.0 - 2.0 * distance(v.world, F.camera.xyz) / uintBitsToFloat(m.maps2.w));
+        s.albedo *= mix(vec3(1.0), fetch_linear(m.maps2.y, p, px, py, vec4(0.5)).rgb * 2.0, near);
+    }
     s.alpha = base.a;
     s.cutoff = m.emissive.a;
     s.metallic = saturate(mr.b * m.surface.x);
