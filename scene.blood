@@ -35,6 +35,22 @@ pub enum Model {
     Clearcoat { strength: f32 }
     /// Thin translucent surfaces lit from behind: leaves, cloth, wax.
     Foliage { translucency: f32 }
+    /// Wool, felt, velvet: fine fibers that stand up catch the light where the surface turns away. `sheen` is how much, 0 to 1.
+    Cloth { sheen: f32 }
+}
+
+/// Fibers that stand off a surface. A mesh is drawn once more with a material that has them, over the mesh itself: pushed out along its
+/// normals by `rise` meters, and only strands are left of it. One such layer with `rim` makes the fuzz of a sweater, a dozen of growing
+/// `rise` and falling `cover` are fur. Skinned meshes and plain ones may have them, puppets not yet.
+@derive(Copy, Eq)
+pub struct Fibers {
+    pub rise: f32
+    /// Strands to one repeat of the texture coordinates.
+    pub density: f32 = 60.0
+    /// The share of the surface that strands cover, 0 to 1.
+    pub cover: f32 = 0.35
+    /// 1 leaves strands only along the outline, where fuzz is seen against what is behind it; 0 everywhere.
+    pub rim: f32 = 1.0
 }
 
 /// Metallic-roughness PBR material, a superset of glTF's core model.
@@ -68,6 +84,8 @@ pub struct Material {
     pub detail_size: f32 = 4.0
     /// Distance from the camera at which `detail_map` is gone. It begins to fade at half of that.
     pub detail_reach: f32 = 60.0
+    /// See `Fibers`. Such a material is drawn as a cut-out one.
+    pub fibers: Option<Fibers> = .None
 }
 
 @derive(Copy, Eq)
@@ -105,14 +123,14 @@ fn Material.draw_class(m: Material) -> u32 {
     match m.blend {
         .Transparent => CLASS_BLEND,
         .Masked(_) => CLASS_MASKED,
-        .Opaque => if m.double_sided { CLASS_MASKED } else { CLASS_OPAQUE },
+        .Opaque => if m.double_sided || m.fibers.is_some() { CLASS_MASKED } else { CLASS_OPAQUE },
     }
 }
 
-const MATERIAL_WORDS: u64 = 24
+const MATERIAL_WORDS: u64 = 28
 
 /// The std430 `Material` struct as words.
-fn Material.pack(m: Material) -> [u32; 24] {
+fn Material.pack(m: Material) -> [u32; 28] {
     let cutoff: f32 = match m.blend { .Masked(c) => c, _ => 0.0 }
     let model: f32 = 0.0
     let ext: f32 = 0.0
@@ -124,6 +142,11 @@ fn Material.pack(m: Material) -> [u32; 24] {
         model = 2.0
         ext = k
     }
+    if m.model is .Cloth(k) {
+        model = 3.0
+        ext = k
+    }
+    let f = m.fibers ?? Fibers { rise: 0.0, density: 0.0, cover: 0.0, rim: 0.0 }
     [
         m.color.x.to_bits(), m.color.y.to_bits(), m.color.z.to_bits(), m.alpha.to_bits(),
         m.emissive.x.to_bits(), m.emissive.y.to_bits(), m.emissive.z.to_bits(), cutoff.to_bits(),
@@ -131,6 +154,7 @@ fn Material.pack(m: Material) -> [u32; 24] {
         ext.to_bits(), model.to_bits(), m.uv_scale.x.to_bits(), m.uv_scale.y.to_bits(),
         m.color_map.bits, m.surface_map.bits, m.normal_map.bits, m.emissive_map.bits,
         m.occlusion_map.bits, m.detail_map.bits, (1.0 / m.detail_size.max(1.0e-3)).to_bits(), m.detail_reach.max(1.0e-3).to_bits(),
+        f.rise.to_bits(), f.density.to_bits(), f.cover.to_bits(), f.rim.to_bits(),
     ]
 }
 
@@ -316,4 +340,15 @@ test "a material tells the card where its detail picture is and how it is laid" 
     assert plain[21] == 0
     let words = Material { detail_size: 8.0, detail_reach: 40.0 }.pack()
     assert words[22] == 0.125f32.to_bits() && words[23] == 40.0f32.to_bits()
+}
+
+test "fibers are drawn as cut-outs and travel at the end of a material" {
+    let fuzz = Material { model: .Cloth(0.5), fibers: .Some(Fibers { rise: 0.01, density: 90.0 }) }
+    assert fuzz.draw_class() == CLASS_MASKED
+    assert Material { model: .Cloth(0.5) }.draw_class() == CLASS_OPAQUE
+    let words = fuzz.pack()
+    assert words[12] == (0.5f32).to_bits() && words[13] == (3.0f32).to_bits()
+    assert words[24] == (0.01f32).to_bits() && words[25] == (90.0f32).to_bits()
+    // Without fibers no strand is looked for.
+    assert Material {}.pack()[25] == (0.0f32).to_bits()
 }

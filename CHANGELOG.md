@@ -15,6 +15,9 @@ All notable changes to this project are documented in this file. The format is b
 - `Material.detail_map`: a second picture laid over a surface in meters of the world along the axis it faces most
   (two samples at most), that fades out with distance. For grain on the ground and on slopes and walls; a material
   without it costs what it did.
+- `Model.Cloth`: the sheen of wool, felt and velvet, whose fibers catch the light where a surface turns away.
+- `Material.fibers`: strands that stand off a surface. A mesh drawn once more with such a material gets the fuzz of a
+  sweater along its outline; a dozen of growing layers are fur. `--scene wool` of the demo shows all of it.
 
 ### Fixed
 

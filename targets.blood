@@ -142,8 +142,8 @@ priv fn scene_program(label: str, defines: str, fragment: [view str]) -> u32 nee
 }
 
 priv fn new_programs() -> Programs needs { Gl } fails { GpuError } {
-    let alpha = "#define ALPHA_TEST\n"
-    let skinned = "#define ALPHA_TEST\n#define SKINNED\n"
+    let alpha = "#define ALPHA_TEST\n#define FIBERS\n"
+    let skinned = "#define ALPHA_TEST\n#define FIBERS\n#define SKINNED\n"
     let depth = "#define DEPTH_ONLY\n"
     let depth_alpha = "#define DEPTH_ONLY\n#define ALPHA_TEST\n"
     let solid = scene_program("gbuffer", "", [GLSL_COMMON, GLSL_MATERIAL, GLSL_SURFACE, GBUFFER_FS])?

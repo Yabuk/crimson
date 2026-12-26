@@ -119,6 +119,7 @@ pub fn build(o: Options, mut r: crimson.Renderer) -> Scene needs { crimson.Gl, s
         "crowd" => crowd(o, mut r)?,
         "grid" => grid(o, mut r),
         "sparks" => sparks(o, mut r)?,
+        "wool" => wool(o, mut r)?,
         _ => temple(o, mut r)?,
     }
 }
@@ -160,6 +161,41 @@ pub fn materials(o: Options, mut r: crimson.Renderer) -> Scene needs { crimson.G
     } else {
         look(crimson.vec3(0.0, 4.2, 8.6), crimson.vec3(0.0, 0.1, -0.9), 46.0)
     }
+    Scene { camera: cam }
+}
+
+/// The same shapes four times: plain, with the sheen of cloth, with fuzz along the outline as well, and as fur.
+pub fn wool(o: Options, mut r: crimson.Renderer) -> Scene needs { crimson.Gl } fails { image.Error } {
+    let slab = r.add_material(add_surface(mut r, slabs(), 1.0)?)
+    let _ = r.spawn(r.add_mesh(crimson.plane(40.0, 40.0, 4, 0.25)), slab, crimson.IDENTITY)
+    let shapes = [(r.add_mesh(crimson.sphere(0.5, 96)), 0.5f32, 1.0f32), (r.add_mesh(crimson.torus(0.36, 0.16, 96, 48)), 1.16, 2.0)]
+    let colors = [crimson.vec3(0.42, 0.03, 0.05), crimson.vec3(0.03, 0.12, 0.2), crimson.vec3(0.5, 0.36, 0.2)]
+    for row in 0u64..3 {
+        for i in 0u32..4 {
+            let base = crimson.Material { color: colors[row], roughness: 0.85, model: if i == 0 { .Standard } else { .Cloth(1.0) } }
+            let coat = r.add_material(base)
+            let layers: Vec<crimson.MaterialId> = []
+            if i == 2 {
+                for k in 0u32..2 { layers.push(r.add_material(crimson.Material { fibers: .Some(crimson.Fibers { rise: 0.008 + 0.009 * k.to_f32(), density: 170.0, cover: 0.5 - 0.22 * k.to_f32() }), ..base })) }
+            }
+            if i == 3 {
+                for k in 0u32..16 {
+                    let up = (k + 1).to_f32() / 16.0
+                    let tone = base.color.scale(0.35 + 0.95 * up)
+                    layers.push(r.add_material(crimson.Material { color: tone, fibers: .Some(crimson.Fibers { rise: 0.09 * up, density: 120.0, cover: 0.62 * (1.0 - up * up) + 0.04, rim: 0.0 }), ..base }))
+                }
+            }
+            for (mesh, high, _) in shapes {
+                let xf = at((i.to_f32() - 1.5) * 1.35, high, 0.4 - row.to_f32() * 1.7)
+                let _ = r.spawn(mesh, coat, xf)
+                for layer in layers {
+                    let e = r.spawn(mesh, layer, xf)
+                    r.set_casts_shadow(e, false)
+                }
+            }
+        }
+    }
+    let cam = if o.view == 1 { look(crimson.vec3(1.35, 0.95, 2.6), crimson.vec3(1.35, 0.72, 0.4), 36.0) } else { look(crimson.vec3(0.0, 1.7, 5.4), crimson.vec3(0.0, 0.75, 0.0), 40.0) }
     Scene { camera: cam }
 }
 

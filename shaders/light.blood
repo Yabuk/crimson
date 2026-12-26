@@ -190,6 +190,15 @@ float smith(float nv, float nl, float a) {
     float a2 = a * a;
     return 0.5 / max(nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2), 1e-5);
 }
+// The sheen of cloth: fibers that stand up, after Estevez and Kulla, with Neubelt's visibility. The width of the lobe is fixed.
+const float SHEEN_ROUGH = 0.45;
+vec3 sheen_color(Shade s) { return mix(s.diffuse, sqrt(s.diffuse), 0.5) * s.ext; }
+float charlie(float nh) {
+    float inv = 1.0 / SHEEN_ROUGH;
+    return (2.0 + inv) * pow(max(1.0 - nh * nh, 1e-4), inv * 0.5) / (2.0 * PI);
+}
+// How much of light from everywhere the lobe sends to the viewer: a fit of the integral for that width.
+float sheen_all(float nv) { return 0.09 + 0.62 * pow(1.0 - nv, 3.2); }
 // Radiance leaving the surface towards the viewer per unit of irradiance arriving along l.
 // `spread` widens the lobe to stand in for the light's solid angle.
 vec3 brdf(Shade s, vec3 l, float spread) {
@@ -208,6 +217,11 @@ vec3 brdf(Shade s, vec3 l, float spread) {
             float ac = saturate(0.01 + spread);
             r = r * (1.0 - fc) + fc * ggx(nh, ac) * sq(0.01 / ac) * smith(s.nv, nl, 0.01) * nl;
         }
+    }
+    if (s.model == MODEL_CLOTH && nl > 0.0) {
+        vec3 c = sheen_color(s);
+        float nh = saturate(dot(s.n, normalize(s.v + l)));
+        r = r * (1.0 - max(c.r, max(c.g, c.b)) * sheen_all(s.nv)) + c * charlie(nh) / (4.0 * (nl + s.nv - nl * s.nv)) * nl;
     }
     if (s.model == MODEL_FOLIAGE) {
         // Thin translucency: wrapped back lighting tinted by the leaf.
@@ -256,6 +270,10 @@ vec3 shade_ambient(Shade s, float ao, vec3 bounce, vec4 reflection) {
         vec3 coat = textureLod(t_env, reflect(-s.v, s.n), 0.1 * levels).rgb * so;
         coat = mix(coat, reflection.rgb, reflection.a);
         return (diff + spec) * (1.0 - fc) + coat * fc;
+    }
+    if (s.model == MODEL_CLOTH) {
+        vec3 c = sheen_color(s) * sheen_all(s.nv);
+        return (diff + spec) * (1.0 - max(c.r, max(c.g, c.b))) + (sky_irradiance(normalize(s.n + r * 0.5)) * ao + bounce) * c;
     }
     if (s.model == MODEL_FOLIAGE) diff += sky_irradiance(-s.n) * ao * s.diffuse * s.ext * 0.5;
     return diff + spec;

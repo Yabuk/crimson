@@ -53,10 +53,12 @@ struct Material {
     vec4 extra;      // extension strength, model, uv scale x, uv scale y
     uvec4 maps;      // base color, metallic-roughness, normal, emissive
     uvec4 maps2;     // occlusion, detail, repeats of it per meter, distance where it is gone
+    vec4 fibers;     // rise in meters, strands per repeat of the texture (0 for none), share they cover, how much only along the outline
 };
 const float MODEL_STANDARD = 0.0;
 const float MODEL_CLEARCOAT = 1.0;
 const float MODEL_FOLIAGE = 2.0;
+const float MODEL_CLOTH = 3.0;
 
 struct Light {
     vec4 position;   // xyz, range
