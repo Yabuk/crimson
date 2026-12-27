@@ -14,6 +14,8 @@ pub struct Scene {
     fires: Vec<(crimson.EmitterId, crimson.Emitter)> = []
     /// The Christmas tree with all that hangs on it, where it stands before anyone lights the engines.
     tree: Vec<(crimson.EntityId, crimson.Mat4)> = []
+    /// The boulders on the slopes and where they lie, for whoever wants them out of the way.
+    stones: Vec<(crimson.EntityId, crimson.Vec3)> = []
     /// Everybody in the crowd: place, size and turn.
     herd: Vec<(crimson.EntityId, crimson.Vec3, f32, f32)> = []
 }
@@ -270,7 +272,11 @@ pub fn temple(o: Options, mut r: crimson.Renderer) -> Scene needs { crimson.Gl }
         let step = r.add_mesh(crimson.cuboid(crimson.vec3(14.8 + k * 1.2, 0.3, 40.8 + k * 1.2), 0.25))
         let _ = r.spawn(step, lime, at(0.0, -0.152 - k * 0.3, -6.0))
     }
-    let hills = r.add_mesh(crimson.heightfield(500.0, 500.0, 256, 0.16, ground_height))
+    // `--off hills` presses them flat in front of the temple, for what needs level ground there.
+    let level = o.off.contains("hills")
+    let hills = r.add_mesh(crimson.heightfield(500.0, 500.0, 256, 0.16, |x, z| {
+        if level && x.abs() < 44.0 && z > 8.0 && z < 72.0 { ground_height(x, z).min(-0.1) } else { ground_height(x, z) }
+    }))
     let _ = r.spawn(hills, ground, crimson.IDENTITY)
 
     // Colonnades with architraves and cross beams, so the sun falls in as shafts.
@@ -402,7 +408,7 @@ pub fn temple(o: Options, mut r: crimson.Renderer) -> Scene needs { crimson.Gl }
         let axis = dice.direction()
         let turn = crimson.Quat.axis_angle(if yule { crimson.UP } else { axis }, dice.roll() * 6.28)
         let stand = crimson.Mat4.trs(crimson.vec3(x, ground_height(x, z) + size * 0.2, z), turn, crimson.Vec3.splat(size))
-        let _ = r.spawn(rocks[(i % 4).to_u64()], rock, stand)
+        scene.stones.push((r.spawn(rocks[(i % 4).to_u64()], rock, stand), crimson.vec3(x, 0.0, z)))
         if yule { quiet(mut r, r.spawn(caps[(i % 4).to_u64()], snow, stand)) }
     }
 

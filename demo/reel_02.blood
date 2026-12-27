@@ -18,8 +18,6 @@ struct Stage {
     /// Where the clerk stands, how he is turned and how big he is.
     mark: crimson.Mat4 = crimson.IDENTITY
     puff: Option<crimson.EmitterId> = .None
-    /// Cold triangles that only the crowd and the meadow have to say how many.
-    note: str = ""
 }
 
 fn shots_02(gag: u32) -> u32 {
@@ -739,12 +737,12 @@ priv fn gag6(shot: u32, mut r: crimson.Renderer, font: crimson.Font, mut s: Stag
             stand_in(mut r, font, mut s, v(-3.5, 0.0, 0.25), yawed(0.85).mul(nod(-0.38)), 6.0)
         }
         1 => {
-            furry_words(mut r, font, "it is spreading", 0.56, v(-0.95, 0.02, 4.4), 0.72)
+            furry_words(mut r, font, "it is spreading", 0.56, v(-0.95, 0.02, 4.4), 0.72, v(1.0, 0.86, 0.6))
             stand_in(mut r, font, mut s, v(-3.4, 0.0, 5.8), yawed(2.3).mul(nod(-0.3)), 5.6)
         }
         _ => {
-            furry_words(mut r, font, "it is spreading", 0.68, v(-3.7, 0.02, -2.1), std.f32.HALF_PI)
-            stand_in(mut r, font, mut s, v(-1.6, 0.0, 1.5), yawed(2.3).mul(nod(-0.42)), 5.8)
+            furry_words(mut r, font, "it is spreading", 0.68, v(-3.7, 0.02, -2.1), std.f32.HALF_PI, v(0.7, 0.02, 0.03))
+            stand_in(mut r, font, mut s, v(-1.8, 0.0, 2.55), yawed(2.3).mul(nod(-0.42)), 5.8)
             woolly_sun(mut r, SUN_EYE.add(SUN_WAY.normalize().scale(150.0)), 9.5)
         }
     }
@@ -752,8 +750,7 @@ priv fn gag6(shot: u32, mut r: crimson.Renderer, font: crimson.Font, mut s: Stag
 }
 
 /// Letters with fur of their own.
-priv fn furry_words(mut r: crimson.Renderer, font: crimson.Font, text: str, size: f32, at: crimson.Vec3, yaw: f32) needs { crimson.Gl } {
-    let pale = v(1.0, 0.86, 0.6)
+priv fn furry_words(mut r: crimson.Renderer, font: crimson.Font, text: str, size: f32, at: crimson.Vec3, yaw: f32, pale: crimson.Vec3) needs { crimson.Gl } {
     let under = r.add_material(crimson.Material { color: pale.scale(0.8), roughness: 0.9, model: .Cloth(0.6) })
     let coats = coats_of(mut r, pale, 12, size * 0.11, 70.0)
     let letters = say(mut r, font, text, size, at, yaw, under)
@@ -799,8 +796,9 @@ priv fn bare_cube(mut r: crimson.Renderer, parts: [crimson.MeshId], skin: crimso
 priv fn gag7(shot: u32, mut r: crimson.Renderer, font: crimson.Font, mut s: Stage) needs { crimson.Gl } {
     let bone = bone_of(mut r)
     if shot == 0 {
-        let _ = say(mut r, font, "Faster: levels of detail.", 0.55, v(0.0, 4.6, 48.0), 0.0, bone)
-        stand_in(mut r, font, mut s, v(1.6, 0.0, 52.0), yawed(0.0), 7.0)
+        let red = blood_of(mut r)
+        let _ = say(mut r, font, "Faster: levels of detail.", 0.6, v(0.0, 5.7, 48.0), 0.0, red)
+        stand_in(mut r, font, mut s, v(1.8, 0.0, 46.0), yawed(0.0), 7.5)
         return
     }
     let parts = [r.add_mesh(crimson.cuboid(v(1.0, 1.0, 1.0), 1.0)), r.add_mesh(crimson.cuboid(v(1.0, 1.0, 1.0), 1.0))]
@@ -870,8 +868,9 @@ priv fn gag8(shot: u32, mut r: crimson.Renderer, font: crimson.Font, mut s: Stag
     let _ = r.spawn(r.add_mesh(crimson.plane(16.4, 42.4, 4, 0.25)), ground, crimson.Mat4.translation(v(0.0, 0.03, -6.0)))
     meadow(mut r, -70.0, 70.0, -90.0, 44.0, false, |x, z| if z > 14.0 { 0.62 } else { 1.0 })
     if shot == 0 {
-        let _ = say(mut r, font, "Known issues:", 0.62, v(0.0, 5.3, 20.0), 0.0, bone)
-        let _ = say(mut r, font, "the grass does not move.", 0.62, v(0.0, 4.3, 20.0), 0.0, bone)
+        let red = blood_of(mut r)
+        let _ = say(mut r, font, "Known issues:", 0.62, v(0.0, 6.65, 20.0), 0.0, red)
+        let _ = say(mut r, font, "the grass does not move.", 0.62, v(0.0, 5.75, 20.0), 0.0, red)
         stand_in(mut r, font, mut s, v(0.9, 0.0, 24.0), yawed(0.0), 5.6)
         return
     }
@@ -902,7 +901,7 @@ priv fn gag8(shot: u32, mut r: crimson.Renderer, font: crimson.Font, mut s: Stag
     let mouth = mark.point(v(0.0, 0.062, 0.075))
     let ahead = mark.point(v(0.0, 0.062, 1.0)).sub(mouth).normalize()
     s.puff = .Some(r.add_emitter(crimson.Emitter {
-        position: mouth, radius: 0.015, direction: v(ahead.x, -0.02, ahead.z), spread: 0.17, rate: 420.0, lifetime: crimson.vec2(0.45, 0.9), speed: crimson.vec2(1.3, 2.6),
+        position: mouth, radius: 0.015, direction: v(ahead.x, -0.02, ahead.z), spread: 0.17, rate: 420.0, lifetime: crimson.vec2(0.45, 0.9), speed: crimson.vec2(2.0, 3.4),
         drag: 0.7, turbulence: 0.35, size: crimson.vec2(0.008, 0.022), stretch: 0.07, color: v(2.2, 2.2, 2.3), color_end: v(1.8, 1.8, 1.9), alpha: crimson.vec2(0.75, 0.0), softness: 0.05,
     }, 0))
     let _ = say(mut r, font, "0.3", 0.55, v(1.15, 0.9, 23.6), -0.06, bone)
@@ -910,6 +909,7 @@ priv fn gag8(shot: u32, mut r: crimson.Renderer, font: crimson.Font, mut s: Stag
 
 priv fn direct8(shot: u32, t: f32, mut r: crimson.Renderer, s: Stage) -> crimson.Camera {
     set_time(mut r, 17.0)
+    r.environment.fog_density = 0.005
     if shot == 0 {
         film(mut r, 0.0, v(0.0, 2.6, 36.0), v(0.0, 3.1, 0.0), 34.0, v(0.6, 0.8, 24.0), 0.012)
     } else {
@@ -970,7 +970,7 @@ priv fn covered(tris: [(crimson.Vec3, crimson.Vec3, crimson.Vec3)], x: f32, y: f
 priv fn lawn(mut r: crimson.Renderer, font: crimson.Font, lines: [(str, f32, f32, f32)], stripe: (f32, f32, f32)) needs { crimson.Gl } fails { image.Error } {
     let ground = sward(mut r, v(0.035, 0.075, 0.01), 3.0)?
     let _ = r.spawn(r.add_mesh(crimson.plane(80.0, 66.0, 4, 0.25)), ground, crimson.Mat4.translation(v(0.0, 0.0, 47.0)))
-    let mown = r.add_material(crimson.Material { color: v(0.5, 0.45, 0.13), roughness: 0.9 })
+    let mown = r.add_material(crimson.Material { color: v(0.78, 0.7, 0.2), emissive: v(0.3, 0.27, 0.05), roughness: 0.9 })
     let tris: Vec<(crimson.Vec3, crimson.Vec3, crimson.Vec3)> = []
     for (text, x, size, foot) in lines {
         let mesh = font.solid(text, size, 0.04, 0.0)
@@ -986,8 +986,8 @@ priv fn lawn(mut r: crimson.Renderer, font: crimson.Font, lines: [(str, f32, f32
     let tufts: Vec<crimson.MeshId> = []
     let stubble: Vec<crimson.MeshId> = []
     for k in 0u32..3 {
-        tufts.push(r.add_ready_mesh(turf(700 + k, 0.2, 15, 0.4, 0.032)))
-        stubble.push(r.add_ready_mesh(turf(710 + k, 0.17, 9, 0.055, 0.02)))
+        tufts.push(r.add_ready_mesh(turf(700 + k, 0.2, 17, 0.27, 0.034)))
+        stubble.push(r.add_ready_mesh(turf(710 + k, 0.17, 9, 0.04, 0.02)))
     }
     let paint = greens(mut r)
     let dice = Dice { state: 97 }
@@ -1011,7 +1011,12 @@ priv fn lawn(mut r: crimson.Renderer, font: crimson.Font, lines: [(str, f32, f32
         }
         z += step
     }
-    meadow(mut r, -40.0, 40.0, 14.0, 62.0, true, |x, z| if x > -12.0 && x < 12.0 && z > 20.0 && z < 34.0 { 0.0 } else { 0.78 })
+    meadow(mut r, -40.0, 40.0, 14.0, 62.0, true, |x, z| if x > -12.0 && x < 12.0 && z > 20.0 && z < 34.0 { 0.0 } else { 0.52 })
+}
+
+/// Nobody mows around rocks.
+priv fn clear_stones(mut r: crimson.Renderer, scene: Scene) {
+    for (e, p) in scene.stones { if p.x.abs() < 44.0 && p.z > 0.0 && p.z < 72.0 { away(mut r, e) } }
 }
 
 /// Bits of grass thrown about.
@@ -1027,7 +1032,7 @@ priv fn gag9(shot: u32, mut r: crimson.Renderer, font: crimson.Font, mut s: Stag
     let bone = bone_of(mut r)
     match shot {
         0 => {
-            lawn(mut r, font, [("CRIMSON", 0.0, 3.4, 25.4), ("0.2", 0.0, 3.4, 30.2)], (2.2, 9.0, 29.2))?
+            lawn(mut r, font, [("CRIMSON", 0.0, 3.4, 25.4), ("0.2", 0.0, 3.6, 30.4)], (3.2, 9.0, 29.2))?
             let m = crimson.Mat4.trs(v(8.6, 0.05, 29.2), yawed(std.f32.HALF_PI), crimson.Vec3.splat(2.1))
             let mow = mower(mut r)
             mow.place(mut r, m)
@@ -1074,7 +1079,7 @@ priv fn gag9(shot: u32, mut r: crimson.Renderer, font: crimson.Font, mut s: Stag
                 r.set_transform(s.clerk.body[1 + side].0, stick(shoulder, grip.add(v(side.to_f32() * 0.35 - 0.15, 0.0, 0.0)), 0.26))
             }
             // The last caption goes with it.
-            let letters = say(mut r, font, "0.3", 1.0, eye.add(way.scale(17.0)).add(v(-4.3, -2.6, 0.0)), 0.0, bone)
+            let letters = say(mut r, font, "0.3", 1.0, eye.add(way.scale(17.0)).add(v(-4.0, -1.0, 0.5)), 0.0, bone)
             for i in 0..letters.items.len() {
                 let (e, b) = letters.items[i]
                 r.set_transform(e, crimson.Mat4.translation(v(0.0, i.to_f32() * 0.45, 0.0)).mul(b).mul(crimson.Mat4.trs(crimson.ZERO3, roll_of(0.5 - i.to_f32() * 0.4), crimson.Vec3.splat(1.0))))
@@ -1090,12 +1095,12 @@ const SKY_WAY: crimson.Vec3 = crimson.Vec3 { x: 0.06, y: 0.34, z: -1.0 }
 
 priv fn direct9(shot: u32, t: f32, mut r: crimson.Renderer, s: Stage) -> crimson.Camera {
     set_time(mut r, 16.8)
+    r.environment.fog_density = 0.002
     match shot {
-        0 => film(mut r, 0.0, v(1.2, 17.0, 43.5), v(0.8, 0.0, 27.0), 36.0, v(0.8, 0.0, 27.0), 0.0),
+        0 => film(mut r, 0.0, v(1.0, 21.0, 40.5), v(0.8, 0.0, 27.0), 36.0, v(0.8, 0.0, 27.0), 0.0),
         1 => film(mut r, 0.0, v(0.2, 1.7, 34.5), v(0.0, 0.95, 27.0), 32.0, v(0.0, 0.8, 27.0), 0.03),
         _ => {
             r.environment.sun = SKY_WAY.normalize()
-            r.environment.fog_density = 0.002
             r.settings.exposure = -0.2
             film(mut r, 0.0, SKY_EYE, SKY_EYE.add(SKY_WAY.normalize().scale(20.0)).add(v(0.0, -0.8, 0.0)), 38.0, SKY_EYE.add(SKY_WAY.normalize().scale(17.0)), 0.02)
         }
@@ -1127,8 +1132,14 @@ priv fn stage_02(gag: u32, shot: u32, mut r: crimson.Renderer, scene: Scene) -> 
         5 => { gag5(shot, mut r, font, mut s)? }
         6 => { gag6(shot, mut r, font, mut s) }
         7 => { gag7(shot, mut r, font, mut s) }
-        8 => { gag8(shot, mut r, font, mut s)? }
-        9 => { gag9(shot, mut r, font, mut s)? }
+        8 => {
+            clear_stones(mut r, scene)
+            gag8(shot, mut r, font, mut s)?
+        }
+        9 => {
+            clear_stones(mut r, scene)
+            gag9(shot, mut r, font, mut s)?
+        }
         _ => {}
     }
     s
@@ -1155,7 +1166,7 @@ priv fn direct_02(gag: u32, shot: u32, t: f32, mut r: crimson.Renderer, scene: S
 }
 
 /// Render gag `gag` to raw RGBA on standard output, or only the moments in `o.at` as PNGs.
-fn reel_02(o: Options, gag: u32) needs { crimson.Gpu, std.sys.Fs, std.sys.Stdio } fails { crimson.GpuError, crimson.GltfError, crimson.FontError, image.Error, std.sys.IoError } {
+fn reel_02(o: Options, gag: u32) needs { crimson.Gpu, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { crimson.GpuError, crimson.GltfError, crimson.FontError, image.Error, std.sys.IoError } {
     let device = crimson.Device.headless(.Fastest, false)?
     let stills: Vec<f32> = []
     if o.at != "" { for t in o.at.split(",") { stills.push((std.num.parse_f64(t) ?? 0.0).to_f32()) } }
@@ -1181,10 +1192,13 @@ fn reel_02(o: Options, gag: u32) needs { crimson.Gpu, std.sys.Fs, std.sys.Stdio 
             }
             continue
         }
+        let begun = std.sys.Clock.now()
         let r = crimson.Renderer.new(crimson.Config { width: o.width, height: o.height, render_scale: o.scale })?
         let (name, hour) = place_02(gag, shot)
-        let scene = if name == "none" { Scene { camera: look(v(0.0, 1.0, 5.0), crimson.ZERO3, 40.0) } } else { build(Options { scene: name.clone(), hour, ..o.clone() }, mut r)? }
+        let scene = if name == "none" { Scene { camera: look(v(0.0, 1.0, 5.0), crimson.ZERO3, 40.0) } } else { build(Options { scene: name.clone(), hour, off: if gag == 9 { "hills" } else { "" }, ..o.clone() }, mut r)? }
         let s = stage_02(gag, shot, mut r, scene)?
+        device.finish()
+        let load = ((std.sys.Clock.now() - begun).to_f64() * 1.0e-9).to_f32()
         let dt = 1.0 / REEL_FPS
         let from = shot.to_f32() * SHOT
         if stills.len() > 0 {
@@ -1199,7 +1213,7 @@ fn reel_02(o: Options, gag: u32) needs { crimson.Gpu, std.sys.Fs, std.sys.Stdio 
             std.sys.Fs.write("$stem-$n.png", r.screenshot()?)?
             r.read_stats()
             let counts = r.stats
-            std.sys.Stdio.write_out("gag $gag shot $shot: gpu ${fixed(r.timer.total_ms(), 1)} ms, triangles ${counts.triangles}, drawn ${counts.visible} of ${counts.entities} ${s.note}\n")?
+            std.sys.Stdio.write_out("gag $gag shot $shot: gpu ${fixed(r.timer.total_ms(), 1)} ms, triangles ${counts.triangles}, drawn ${counts.visible} of ${counts.entities}, loaded in ${fixed(load, 2)} s\n")?
         } else {
             for i in 0u32..45 {
                 r.render(direct_02(gag, shot, 0.0, mut r, scene, s), dt)
