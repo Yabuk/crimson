@@ -221,3 +221,27 @@ test "an empty level of detail draws nothing once its error is under a pixel" {
         device.close()
     }
 }
+
+/// One row of the picture of a wall that a broad lamp close to it lights sideways, with nothing in the way of the light.
+priv fn row_by_a_lamp(shadows: bool) -> Vec<i32> needs { Gl } fails { GpuError } {
+    let r = Renderer.new(Config { width: 160, height: 90, cascade_resolution: 256, local_shadow_resolution: 512 })?
+    r.environment.sun_illuminance = 0.0
+    r.settings.bloom = 0.0
+    let wall = r.add_mesh(cuboid(vec3(1.0, 1.0, 1.0), 1.0))
+    let paint = r.add_material(Material { color: vec3(0.5, 0.5, 0.5), roughness: 1.0 })
+    let _ = r.spawn(wall, paint, Mat4.trs(vec3(0.0, 1.0, 0.0), IDENTITY_QUAT, vec3(30.0, 30.0, 0.5)))
+    let _ = r.add_light(Light { position: vec3(0.0, 1.0, 1.05), intensity: 60.0, range: 12.0, radius: 0.2, shadows })
+    for _ in 0..40 { r.render(test_camera(), 1.0 / 60.0) }
+    let seen = r.read_pixels()
+    r.free()
+    [texel(seen, 160, x, 45).1 for x in 0u64..160]
+}
+
+test "a wall does not shade itself from a broad lamp close to it" {
+    provide { Gl, Desk, std.sys.Host } {
+        let device = Device.headless(.Fastest, true) ?? return
+        let (free, shaded) = (row_by_a_lamp(false)?, row_by_a_lamp(true)?)
+        for x in 0u64..160 { assert (free[x] - shaded[x]).abs() <= 2 }
+        device.close()
+    }
+}
