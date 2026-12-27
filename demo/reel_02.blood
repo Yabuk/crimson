@@ -8,7 +8,7 @@ const GAGS: u32 = 9
 /// Frames that fires, smoke, the exposure and the temporal antialiasing get before a still.
 const SETTLE: u32 = 60
 /// Whole seconds the temple took to load on the release build, the middle one of three.
-const LOADED: u32 = 8
+const LOADED: u32 = 7
 
 /// How long each shot of a gag is, in seconds. All nine together are a minute.
 fn shots_02(gag: u32) -> Vec<f32> {
@@ -508,14 +508,16 @@ priv fn gag1(mut r: crimson.Renderer, mut s: Stage) needs { crimson.Gl } fails {
     r.environment.sun_illuminance = 0.02
     r.environment.fog_density = 0.0
     let ink = light_ink(mut r)
-    caption(mut r, mut s, "Added: something", 0.4, v(0.75, 1.55, 1.5), 0.0, ink, 1.25, 3.5)
-    caption(mut r, mut s, "to look at while", 0.4, v(0.75, 1.05, 1.5), 0.0, ink, 1.45, 3.5)
-    caption(mut r, mut s, "nothing happens.", 0.4, v(0.75, 0.55, 1.5), 0.0, ink, 1.65, 3.5)
-    caption(mut r, mut s, "loading took $LOADED seconds.", 0.34, v(0.6, 1.15, 1.5), 0.0, ink, 3.5, 100.0)
-    caption(mut r, mut s, "sorry.", 0.46, v(0.6, 0.45, 1.5), 0.0, ink, 4.95, 100.0)
-    stand_in(mut r, mut s, v(-2.25, 0.0, 1.9), yawed(0.12), 7.0)
-    let _ = spot(mut r, v(-3.5, 4.0, 7.0), v(-2.2, 0.8, 1.9), 5.0, 20.0)
-    let _ = spot(mut r, v(3.5, 2.5, -1.5), v(-2.2, 1.0, 1.9), 4.0, 24.0)
+    caption(mut r, mut s, "Added: something", 0.34, v(0.95, 1.48, 1.5), 0.0, ink, 1.25, 3.5)
+    caption(mut r, mut s, "to look at while", 0.34, v(0.95, 1.08, 1.5), 0.0, ink, 1.45, 3.5)
+    caption(mut r, mut s, "nothing happens.", 0.34, v(0.95, 0.54, 1.5), 0.0, ink, 1.65, 3.5)
+    // Narrow enough for an upright crop.
+    caption(mut r, mut s, "loading took", 0.4, v(0.85, 1.37, 1.5), 0.0, ink, 3.5, 100.0)
+    caption(mut r, mut s, "$LOADED seconds.", 0.4, v(0.85, 0.95, 1.5), 0.0, ink, 3.65, 100.0)
+    caption(mut r, mut s, "sorry.", 0.46, v(0.85, 0.25, 1.5), 0.0, ink, 4.95, 100.0)
+    stand_in(mut r, mut s, v(-1.65, 0.0, 1.9), yawed(0.1), 7.0)
+    let _ = spot(mut r, v(-3.0, 4.0, 7.0), v(-1.65, 0.8, 1.9), 5.0, 20.0)
+    let _ = spot(mut r, v(3.5, 2.5, -1.5), v(-1.65, 1.0, 1.9), 4.0, 24.0)
 }
 
 priv fn pose1(t: f32, mut r: crimson.Renderer, mut s: Stage) -> crimson.Camera needs { crimson.Gl } fails { image.Error, crimson.GpuError } {
@@ -592,7 +594,7 @@ priv fn pose2(t: f32, mut r: crimson.Renderer, scene: Scene, mut s: Stage) -> cr
     if s.puff is .Some(x) {
         r.set_emitter(x.0, crimson.Emitter { position: v(head.x + 0.3, 0.12, head.z + 0.3), rate: 90.0 * beat.cos().max(0.0), ..x.1 })
     }
-    film(mut r, 0.0, v(0.5, 1.35, 11.0), v(0.0, 0.85, 5.0), 32.0, v(-1.5, 0.8, 5.5), 0.03)
+    film(mut r, 0.0, v(0.45, 1.5, 11.2), v(-0.05, 0.85, 5.0), 43.0, v(-1.5, 0.8, 5.5), 0.035)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -624,7 +626,7 @@ priv fn gag3(mut r: crimson.Renderer, mut s: Stage) needs { crimson.Gl } {
     s.moved.push(watch)
     s.moved.push(beard(mut r))
     caption(mut r, mut s, "Fixed: blur.", 0.42, v(0.0, 2.02, 2.4), 0.0, ink, 0.2, 100.0)
-    caption(mut r, mut s, "it was 175 ms", 0.3, v(-0.55, 0.02, 4.4), 0.0, ink, 2.5, 100.0)
+    caption(mut r, mut s, "it was 175 ms", 0.3, v(-0.45, 0.02, 4.4), 0.0, ink, 2.5, 100.0)
     caption(mut r, mut s, "5.4", 0.48, v(1.2, 0.02, 4.0), -0.12, ink, 4.8, 100.0)
     let _ = spot(mut r, v(-3.0, 4.0, 8.0), v(0.0, 0.8, 3.0), 3.0, 30.0)
 }
@@ -1037,8 +1039,8 @@ priv fn gag7(mut r: crimson.Renderer, mut s: Stage) needs { crimson.Gl } {
     let light = light_ink(mut r)
     let red = dark_ink(mut r)
     // In front of the camera: the captions and the one who counts them.
-    caption(mut r, mut s, "Faster:", 0.9, v(-0.6, 5.7, 46.0), 0.0, red, 0.2, 2.9)
-    caption(mut r, mut s, "levels of detail.", 0.9, v(-0.6, 4.6, 46.0), 0.0, red, 0.8, 2.9)
+    caption(mut r, mut s, "Faster:", 0.9, v(-0.2, 5.7, 46.0), 0.0, red, 0.2, 2.9)
+    caption(mut r, mut s, "levels of detail.", 0.9, v(-0.2, 4.6, 46.0), 0.0, red, 0.8, 2.9)
     s.other = hire(mut r, s.font, .Flat)
     let _ = s.other.pose(mut r, v(2.4, 0.0, 47.0), yawed(-0.1), 7.5)
     // Behind it: those who thought nobody would look.
@@ -1055,7 +1057,7 @@ priv fn gag7(mut r: crimson.Renderer, mut s: Stage) needs { crimson.Gl } {
     let oh = Bits {}
     oh.items.push((mouth, crimson.Mat4.trs(v(0.0, 0.062, 0.056), nod(std.f32.HALF_PI), crimson.Vec3.splat(1.0))))
     s.moved.push(oh)
-    caption(mut r, mut s, "please knock first", 0.34, v(0.0, 0.02, 41.7 + BEHIND), std.f32.PI, light, 4.5, 100.0)
+    caption(mut r, mut s, "please knock first", 0.3, v(0.0, 0.02, 41.7 + BEHIND), std.f32.PI, light, 4.5, 100.0)
 }
 
 /// The clerk caught as a cube: no legs, hat beside him, until he has pulled himself together.
@@ -1120,8 +1122,9 @@ priv fn gag8(shot: u32, mut r: crimson.Renderer, mut s: Stage) needs { crimson.G
     meadow(mut r, -70.0, 70.0, -90.0, 44.0, false, |x, z| if z > 14.0 { 0.62 } else { 1.0 })
     if shot == 0 {
         let red = dark_ink(mut r)
-        caption(mut r, mut s, "Known issues:", 0.66, v(0.0, 6.65, 20.0), 0.0, red, 0.25, 100.0)
-        caption(mut r, mut s, "the grass does not move.", 0.66, v(0.0, 5.75, 20.0), 0.0, red, 1.35, 100.0)
+        caption(mut r, mut s, "Known issues:", 0.82, v(0.0, 7.75, 20.0), 0.0, red, 0.25, 100.0)
+        caption(mut r, mut s, "the grass", 0.82, v(0.0, 6.63, 20.0), 0.0, red, 1.35, 100.0)
+        caption(mut r, mut s, "does not move.", 0.82, v(0.0, 5.85, 20.0), 0.0, red, 1.5, 100.0)
         stand_in(mut r, mut s, v(0.9, 0.0, 24.0), yawed(0.0), 5.6)
         return
     }
@@ -1177,7 +1180,7 @@ priv fn gag8(shot: u32, mut r: crimson.Renderer, mut s: Stage) needs { crimson.G
 priv fn pose8(shot: u32, t: f32, mut r: crimson.Renderer, s: Stage) -> crimson.Camera {
     set_time(mut r, 17.0)
     r.environment.fog_density = 0.005
-    if shot == 0 { return film(mut r, 0.0, v(0.0, 2.6, 36.0), v(0.0, 3.1, 0.0), 34.0, v(0.6, 0.8, 24.0), 0.012) }
+    if shot == 0 { return film(mut r, 0.0, v(0.0, 2.6, 36.0), v(0.0, 5.2, 0.0), 34.0, v(0.6, 0.8, 24.0), 0.012) }
     // A breath in, the cheeks full, and out it goes.
     let full = ease(3.1, 3.5, t) * (1.0 - ease(4.6, 4.9, t))
     let mark = s.clerk.pose(mut r, BLOWER, yawed(1.15).mul(nod(0.12 - 0.16 * ease(3.0, 3.4, t) + 0.2 * ease(3.65, 3.85, t))), 5.8)
@@ -1196,7 +1199,7 @@ priv fn pose8(shot: u32, t: f32, mut r: crimson.Renderer, s: Stage) -> crimson.C
     if s.puff is .Some(x) {
         r.set_emitter(x.0, crimson.Emitter { rate: if t > 3.7 && t < 4.75 { 420.0 } else { 0.0 }, ..x.1 })
     }
-    film(mut r, 0.0, v(0.1, 1.45, 29.2), v(0.0, 0.98, 24.0), 30.0, v(-0.4, 1.0, 24.3), 0.035)
+    film(mut r, 0.0, v(0.1, 1.45, 29.2), v(0.0, 0.98, 24.0), 36.0, v(-0.4, 1.0, 24.3), 0.035)
 }
 
 // ---------------------------------------------------------------------------------------------

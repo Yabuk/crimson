@@ -59,6 +59,21 @@ blood run crimson.demo.main --release -- --reel 4 --size 1920x1080 | ffmpeg -f r
 blood run crimson.demo.main --release -- --score --out score.wav
 ```
 
+The film about version 0.2 is in nine gags: `--reel-02 N` writes gag N (1 to 9) as raw RGBA frames, or with `--at 1.5,4` the moments so many
+seconds into it as PNGs, and `--reel-02 1 --score` writes its effects. Its music is notation, [`demo/patch-notes.alda`](demo/patch-notes.alda),
+rendered by [Bandage](https://github.com/Yabuk/bandage) from a checkout of that project:
+
+```bash
+blood run crimson.demo.main --release -- --reel-02 4 --size 1920x1080 | ffmpeg -f rawvideo -pix_fmt rgba -s 1920x1080 -r 30 -i - gag4.mp4
+blood run crimson.demo.main --release -- --reel-02 1 --score --out effects.wav
+# the next one from Bandage's checkout
+blood run bandage.main --release -- wav CRIMSON/demo/patch-notes.alda CRIMSON/music.wav --mix CRIMSON/demo/patch-notes.mix.json
+ffmpeg -i film.mp4 -i music.wav -i effects.wav -filter_complex "[1:a][2:a]amix=inputs=2:normalize=0,alimiter=limit=0.89:level=disabled[a]" \
+  -map 0:v -map "[a]" -c:v copy -c:a aac sound.mp4
+```
+
+`CRIMSON` is where this repository is, and `film.mp4` the nine gags joined in order.
+
 ## Speed
 
 RTX 4060 Laptop, WSL2 (OpenGL over Direct3D 12), 1920x1080, everything on. Wall time per frame,
