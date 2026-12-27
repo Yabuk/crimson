@@ -1,0 +1,87 @@
+{
+  "length_s": 60.0,
+  "lufs": -16.0,
+  "peak_db": -1.6,
+  "room": {
+    "kind": "small_wood",
+    "wet_db": -16.0
+  },
+  "tape": {
+    "depth": 0.3
+  },
+  "parts": {
+    "harmonium": {
+      "voice": "harmonium",
+      "gain_db": -15.0,
+      "pan": -0.2
+    },
+    "celesta": {
+      "voice": "celesta",
+      "gain_db": 0.0,
+      "pan": 0.12,
+      "ring_last": true
+    },
+    "accordion": {
+      "voice": "accordion",
+      "gain_db": -8.0,
+      "pan": 0.22
+    },
+    "bass": {
+      "voice": "bass",
+      "gain_db": -3.0,
+      "pan": -0.06
+    },
+    "bones": {
+      "voice": "clicks",
+      "gain_db": -5.0,
+      "pan": -0.1
+    }
+  },
+  "cuts": [
+    {
+      "from": "gag1",
+      "to": "gag2",
+      "fade_ms": 40
+    },
+    {
+      "from": "gag2",
+      "to": "gag3",
+      "fade_ms": 40
+    },
+    {
+      "from": "gag3",
+      "to": "gag4",
+      "fade_ms": 40
+    },
+    {
+      "from": "gag4",
+      "to": "meadow",
+      "fade_ms": 14
+    },
+    {
+      "from": "meadow",
+      "to": "gag5",
+      "fade_ms": 120
+    },
+    {
+      "from": "gag5",
+      "to": "gag6",
+      "fade_ms": 200
+    },
+    {
+      "from": "gag6",
+      "to": "gag7",
+      "fade_ms": 60
+    },
+    {
+      "from": "gag7",
+      "to": "gag8",
+      "fade_ms": 200
+    },
+    {
+      "from": "gag9",
+      "to": "end",
+      "fade_ms": 250
+    }
+  ]
+}

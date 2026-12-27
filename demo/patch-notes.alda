@@ -1,0 +1,179 @@
+# Patch notes: the music of the film about 0.2.
+# Mykola Leontovych's "Shchedryk" (1916, public domain), four notes over and over in G minor,
+# played on an instrument that gets poorer from gag to gag. A bar is 1.2 s, so every mark
+# falls on a cut of demo/reel_02.blood. The effects come from the demo itself.
+#! metre 3/4
+#! chords gag1: Gm | Bb | Eb | D | Gm
+#! chords gag4: Gm | Eb | D
+#! chords gag6: Gm | Gm | Eb | Eb | Cm | Cm | D | D
+(tempo! 150)
+(quant 92)
+
+midi-reed-organ "harmonium":
+  %gag1
+  (vol 82) o5 b-4 a8 b-8 g4 |
+  (vol 82) o5 b-4 a8 b-8 g4 |
+  (vol 82) o5 b-4 a8 b-8 g4 |
+  (vol 82) o5 b-4 a8 b-8 g4 |
+  (vol 82) o5 b-4 a8 b-8 g4 |
+  %gag2
+  r2. |
+  r2. |
+  %gag3
+  r2. |
+  r2. |
+  r2. |
+  r2. |
+  r2. |
+  %gag4
+  (vol 86) o4 g2./b-2./>d2. |
+  (vol 90) o4 e-2./g2./b-2. |
+  (vol 94) o4 d2./f+2./a2. |
+  %meadow
+  r2. |
+  r2. |
+  r2. |
+  %gag5
+  r2. |
+  r2. |
+  r2. |
+  r2. |
+  r2. |
+  r2. |
+  %gag6
+  (vol 20) o4 g2./b-2./>d2. |
+  (vol 28) o4 g2./b-2./>d2. |
+  (vol 36) o4 e-2./g2./b-2. |
+  (vol 46) o4 e-2./g2./b-2. |
+  (vol 56) o4 e-2./g2./>c2. |
+  (vol 68) o4 e-2./g2./>c2. |
+  (vol 80) o4 d2./f+2./a2. |
+  (vol 92) o4 d2./f+2./a2. |
+  %gag7
+  r2. |
+  r2. |
+  r2. |
+  r2. |
+  r2. |
+  %gag8
+  r2. |
+  r2. |
+  r2. |
+  r2. |
+  r2. |
+  %gag9
+  r2. |
+  r2. |
+  r2. |
+  r2. |
+  r2. |
+  r2. |
+  r2. |
+  r2. |
+  %end
+
+midi-celesta "celesta":
+  @gag1
+  (vol 66) o6 b-4 a8 b-8 g4 |
+  (vol 66) o6 b-4 a8 b-8 g4 |
+  (vol 66) o6 b-4 a8 b-8 g4 |
+  (vol 66) o6 b-4 a8 b-8 g4 |
+  (vol 66) o6 b-4 a8 b-8 g4 |
+  @gag2
+  (vol 72) o5 b-4 a8 b-8 g4 |
+  (vol 72) o5 b-4 a8 b-8 g4 |
+  @gag4
+  (vol 84) o6 b-4 a8 b-8 g4 |
+  (vol 84) o6 b-4 a8 b-8 g4 |
+  (vol 84) o6 b-4 a8 b-8 g4 |
+  @gag5
+  (vol 70) o5 b-4 r2 |
+  (vol 62) o5 a4 r2 |
+  (vol 56) o5 b-4 r2 |
+  (vol 50) o5 g4 r2 |
+  r2. |
+  (vol 46) o6 g8 r8 r2 |
+  @gag9
+  r2. |
+  r2. |
+  r2. |
+  r2. |
+  r2. |
+  r2. |
+  r2. |
+  (vol 80) (quant 100) o5 g2. |
+
+accordion "accordion":
+  @gag1
+  (vol 70) o3 r4 g4/b-4/>d4 o3 g4/b-4/>d4 |
+  (vol 70) o3 r4 f4/b-4/>d4 o3 f4/b-4/>d4 |
+  (vol 70) o3 r4 g4/b-4/>e-4 o3 g4/b-4/>e-4 |
+  (vol 70) o3 r4 f+4/a4/>d4 o3 f+4/a4/>d4 |
+  (vol 70) o3 r4 g4/b-4/>d4 o3 g4/b-4/>d4 |
+  @gag3
+  (vol 70) o5 b-4 a8 b-8 g4 |
+  (vol 70) o5 b-4 a8 b-8 g4 |
+  (vol 70) o5 b-4 a8 b-8 g4 |
+  (vol 58) o5 b-2. |
+  (vol 74) o5 b-4 a8 b-8 g4 |
+  @gag4
+  (vol 92) o5 b-4 a8 b-8 g4 |
+  (vol 92) o5 b-4 a8 b-8 g4 |
+  (vol 92) o5 b-4 a8 b-8 g4 |
+  @gag6
+  (vol 34) o5 b-4 a8 b-8 g4 |
+  (vol 40) o5 b-4 a8 b-8 g4 |
+  (vol 48) o5 b-4 a8 b-8 g4 |
+  (vol 56) o5 b-4 a8 b-8 g4 |
+  (vol 66) o5 b-4 a8 b-8 g4 |
+  (vol 76) o5 b-4 a8 b-8 g4 |
+  (vol 86) o5 b-4 a8 b-8 g4 |
+  (vol 94) o5 b-4 a8 b-8 g4 |
+
+midi-acoustic-bass "bass":
+  @gag1
+  (vol 70) o2 g4 g4 g4 |
+  (vol 70) o2 f4 f4 f4 |
+  (vol 70) o2 e-4 e-4 e-4 |
+  (vol 70) o2 d4 d4 d4 |
+  (vol 70) o2 g4 g4 g4 |
+  @gag4
+  (vol 90) o2 g4 g4 g4 |
+  (vol 90) o2 e-4 e-4 e-4 |
+  (vol 90) o2 d4 d4 d4 |
+  @meadow
+  (vol 68) o3 b-4 a8 b-8 g4 |
+  (vol 68) o3 b-4 a8 b-8 g4 |
+  (vol 68) o3 b-4 a8 b-8 g4 |
+  @gag7
+  (vol 74) o3 b-4 a8 b-8 g4 |
+  (vol 74) o3 b-4 a8 b-8 g4 |
+  (vol 74) o3 b-4 a8 b-8 g4 |
+  (vol 74) o3 b-4 a8 b-8 g4 |
+  (vol 74) o3 b-4 a8 b-8 g4 |
+
+midi-percussion "bones":
+  @gag1
+  (vol 60) c4 c4 c4 |
+  (vol 60) c4 c4 c4 |
+  (vol 60) c4 c4 c4 |
+  (vol 60) c4 c4 c4 |
+  (vol 60) c4 c4 c4 |
+  @gag4
+  (vol 80) c8 c8 c8 c8 c8 c8 |
+  (vol 80) c8 c8 c8 c8 c8 c8 |
+  (vol 80) c8 c8 c8 c8 c8 c8 |
+  @gag7
+  (vol 54) c4 c4 c4 |
+  (vol 54) c4 c4 c4 |
+  (vol 54) c4 c4 c4 |
+  (vol 54) c4 c4 c4 |
+  (vol 54) c4 c4 c4 |
+  @gag9
+  (vol 78) (vol 90) d4 (vol 62) c8 c8 (vol 78) c4 |
+  (vol 78) (vol 90) d4 (vol 62) c8 c8 (vol 78) c4 |
+  (vol 78) (vol 90) d4 (vol 62) c8 c8 (vol 78) c4 |
+  (vol 78) (vol 90) d4 (vol 62) c8 c8 (vol 78) c4 |
+  (vol 78) (vol 90) d4 (vol 62) c8 c8 (vol 78) c4 |
+  (vol 78) (vol 90) d4 (vol 62) c8 c8 (vol 78) c4 |
+  (vol 78) (vol 90) d4 (vol 62) c8 c8 (vol 78) c4 |
