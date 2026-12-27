@@ -100,6 +100,35 @@ pub struct Environment {
     pub haze: f32 = 0.0002
 }
 
+/// How many closed spaces reach the shaders: those nearest to the camera.
+const ROOM_MAX: u64 = 8
+
+/// A closed space, such as a room of a house. In the open, sky and ground light every surface; what stands in this box gets
+/// only the share that comes in through its windows, from all sides nearly alike. Without it a room is as bright as the street
+/// and its ceiling has the color of the ground outside. Let the box end in the middle of the walls.
+@derive(Copy)
+pub struct Room {
+    pub low: Vec3
+    pub high: Vec3
+    /// What is left of the sky light, by color: about 0.1 without a window, 0.5 with a wall of them.
+    pub light: Vec3 = Vec3 { x: 0.3, y: 0.3, z: 0.3 }
+}
+
+fn Room.distance(r: Room, p: Vec3) -> f32 {
+    vec3((r.low.x - p.x).max(p.x - r.high.x).max(0.0), (r.low.y - p.y).max(p.y - r.high.y).max(0.0), (r.low.z - p.z).max(p.z - r.high.z).max(0.0)).length()
+}
+
+fn Room.volume(r: Room) -> f32 { (r.high.x - r.low.x) * (r.high.y - r.low.y) * (r.high.z - r.low.z) }
+
+/// The rooms the shaders get: the nearest to `eye`, and of two that overlap the smaller first, because the first counts.
+fn near_rooms(rooms: [Room], eye: Vec3) -> Vec<Room> {
+    let near: Vec<Room> = [rooms[i] for i in 0..rooms.len()]
+    near.sort_by(|a, b| if a.distance(eye) < b.distance(eye) { std.Ordering.Less } else if a.distance(eye) > b.distance(eye) { std.Ordering.Greater } else { std.Ordering.Equal })
+    near.truncate(ROOM_MAX)
+    near.sort_by(|a, b| if a.volume() < b.volume() { std.Ordering.Less } else if a.volume() > b.volume() { std.Ordering.Greater } else { std.Ordering.Equal })
+    near
+}
+
 // Atmosphere constants shared with GLSL_ATMOSPHERE, in kilometres.
 const GROUND_KM: f64 = 6360.0
 const TOP_KM: f64 = 6460.0
@@ -235,6 +264,7 @@ struct FrameData {
     light_count: u32
     local_resolution: u32
     cluster_far: f32
+    rooms: Vec<Room>
 }
 
 fn FrameData.pack(f: FrameData, s: Settings, e: Environment, sun: Vec3, sun_light: Vec3) -> Vec<f32> {
@@ -271,6 +301,13 @@ fn FrameData.pack(f: FrameData, s: Settings, e: Environment, sun: Vec3, sun_ligh
     w.vec4(s.ambient_occlusion, s.bounce, if s.reflections { 1.0 } else { 0.0 }, if s.contact_shadows { 1.0 } else { 0.0 })
     w.vec3(e.ground, e.night)
     w.vec4(s.min_ev, s.max_ev, s.adaptation_speed, s.manual_exposure)
+    w.vec4(f.rooms.len().to_f32(), 0.0, 0.0, 0.0)
+    for part in 0..3 {
+        for i in 0..ROOM_MAX {
+            let v = if i >= f.rooms.len() { ZERO3 } else if part == 0 { f.rooms[i].low } else if part == 1 { f.rooms[i].high } else { f.rooms[i].light }
+            w.vec3(v, 0.0)
+        }
+    }
     w.data
 }
 
@@ -317,7 +354,7 @@ test "the frame block matches its GLSL declaration" {
     let f = FrameData {
         view: cam.view, proj: p, proj_steady: p, before: p, camera: cam, jitter: vec2(0.0, 0.0), jitter_before: vec2(0.0, 0.0),
         cascades: fit_cascades(cam, 1.5, UP, 100.0, 1024), render_size: vec2(64.0, 64.0), output_size: vec2(64.0, 64.0),
-        time: 0.0, dt: 0.0, index: 0, light_count: 0, local_resolution: 512, cluster_far: 200.0,
+        time: 0.0, dt: 0.0, index: 0, light_count: 0, local_resolution: 512, cluster_far: 200.0, rooms: [],
     }
     let floats = f.pack(Settings {}, Environment {}, UP, ONE3)
     // Count the members between "uniform Frame {" and "} F;".
@@ -331,8 +368,18 @@ test "the frame block matches its GLSL declaration" {
         } else if line.trim().starts_with("mat4 ") {
             expected += 16
         } else if line.trim().starts_with("vec4 ") {
-            expected += 4
+            expected += if line.contains("[8]") { 32 } else { 4 }
         }
     }
     assert floats.len() == expected
+}
+
+test "of many rooms the nearest reach the shaders, and the smaller of two that overlap comes first" {
+    let rooms: Vec<Room> = []
+    for i in 0..12 { rooms.push(Room { low: vec3(i.to_f32() * 10.0, 0.0, 0.0), high: vec3(i.to_f32() * 10.0 + 4.0, 3.0, 4.0) }) }
+    rooms.push(Room { low: vec3(110.0, 0.0, 0.0), high: vec3(112.0, 3.0, 2.0) })
+    let near = near_rooms(rooms, vec3(111.0, 1.0, 1.0))
+    assert near.len() == ROOM_MAX
+    assert near[0].high.x == 112.0
+    for r in near { assert r.low.x >= 50.0 }
 }

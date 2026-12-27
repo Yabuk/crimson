@@ -84,6 +84,7 @@ fn Renderer.open_frame(mut r: Renderer, camera: Camera, dt: f32) -> View needs {
         output_size: vec2(r.config.width.to_f32(), r.config.height.to_f32()),
         time: r.time, dt, index: r.index, light_count: r.lights.len().to_u32(),
         local_resolution: r.config.local_shadow_resolution, cluster_far: 300.0,
+        rooms: near_rooms(r.rooms, camera.position),
     }
     let block = frame.pack(r.settings, env, sun, sun_light)
     let pixels = steady.m[5] * 0.5 * h.to_f32() / r.settings.lod_error.max(0.05)

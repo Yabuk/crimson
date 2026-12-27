@@ -56,6 +56,8 @@ priv struct SkinnedEntity {
 pub struct Renderer {
     pub settings: Settings
     pub environment: Environment
+    /// Closed spaces, which the open sky does not reach. Any number; the eight nearest to the camera count.
+    pub rooms: Vec<Room>
     pub overlay: Overlay
     pub timer: GpuTimer
     pub stats: Stats
@@ -245,6 +247,7 @@ pub fn Renderer.new(config: Config) -> Renderer needs { Gl } fails { GpuError } 
     let r = Renderer {
         settings: Settings {},
         environment: Environment {},
+        rooms: [],
         overlay: Overlay.new(),
         timer: GpuTimer.new(),
         stats: Stats {},

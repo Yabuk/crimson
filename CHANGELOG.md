@@ -18,6 +18,8 @@ All notable changes to this project are documented in this file. The format is b
 - `Model.Cloth`: the sheen of wool, felt and velvet, whose fibers catch the light where a surface turns away.
 - `Material.fibers`: strands that stand off a surface. A mesh drawn once more with such a material gets the fuzz of a
   sweater along its outline; a dozen of growing layers are fur. `--scene wool` of the demo shows all of it.
+- `Renderer.rooms`: boxes that the open sky does not reach. Until now the inside of a house was lit like the street before it, and
+  its ceiling had the color of the ground outside. In a `Room` only the share you give comes in, from all sides nearly alike.
 
 ### Fixed
 

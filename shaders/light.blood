@@ -252,30 +252,48 @@ vec3 shade_local(Shade s, vec2 uv, float z, vec2 pixel) {
     }
     return sum;
 }
+// What a closed space leaves of the sky light at a point, by color, and 1 where there is one. `n` points into the air, so
+// the two sides of one wall belong to two places.
+vec4 room_at(vec3 p, vec3 n) {
+    p += n * 0.05;
+    for (int i = 0; i < int(F.rooms.x); i++) {
+        if (all(greaterThan(p, F.room_low[i].xyz)) && all(lessThan(p, F.room_high[i].xyz))) return vec4(F.room_light[i].rgb, 1.0);
+    }
+    return vec4(1.0, 1.0, 1.0, 0.0);
+}
+// Sky light on a surface. Through windows it arrives off the walls, from all sides nearly alike and without the color of the
+// ground outside.
+vec3 open_light(vec3 n, vec4 room) {
+    if (room.w < 0.5) return sky_irradiance(n);
+    return room.rgb * dot(sky_irradiance(vec3(0.0, 1.0, 0.0)), vec3(0.2126, 0.7152, 0.0722)) * (0.92 + 0.08 * n.y);
+}
 // Sky light. `ao` scales diffuse, `bounce` adds indirect light, `reflection` (rgb, confidence)
 // replaces the sky where the screen knows better.
 vec3 shade_ambient(Shade s, float ao, vec3 bounce, vec4 reflection) {
     vec3 r = reflect(-s.v, s.n);
     r = mix(r, s.n, s.roughness * s.roughness * 0.6);
     float levels = float(textureQueryLevels(t_env) - 1);
-    vec3 env = textureLod(t_env, r, s.roughness * levels).rgb;
+    vec4 room = room_at(s.world, s.n);
+    // Shiny things keep something to mirror even where little light gets in.
+    vec3 seen = mix(vec3(1.0), max(room.rgb, vec3(0.3)), room.w);
+    vec3 env = textureLod(t_env, r, s.roughness * levels).rgb * seen;
     // Lagarde's specular occlusion, and the horizon check for normal-mapped reflections.
     float so = saturate(pow(s.nv + ao, exp2(-16.0 * s.roughness - 1.0)) - 1.0 + ao);
     env = mix(env * so, reflection.rgb, reflection.a);
     vec3 fss = s.f0 * s.dfg.x + s.dfg.y;
     vec3 spec = env * fss * s.energy;
-    vec3 diff = (sky_irradiance(s.n) * ao + bounce) * s.diffuse * (1.0 - fss);
+    vec3 diff = (open_light(s.n, room) * ao + bounce) * s.diffuse * (1.0 - fss);
     if (s.model == MODEL_CLEARCOAT) {
         float fc = (0.04 + 0.96 * pow(1.0 - s.nv, 5.0)) * s.ext;
-        vec3 coat = textureLod(t_env, reflect(-s.v, s.n), 0.1 * levels).rgb * so;
+        vec3 coat = textureLod(t_env, reflect(-s.v, s.n), 0.1 * levels).rgb * seen * so;
         coat = mix(coat, reflection.rgb, reflection.a);
         return (diff + spec) * (1.0 - fc) + coat * fc;
     }
     if (s.model == MODEL_CLOTH) {
         vec3 c = sheen_color(s) * sheen_all(s.nv);
-        return (diff + spec) * (1.0 - max(c.r, max(c.g, c.b))) + (sky_irradiance(normalize(s.n + r * 0.5)) * ao + bounce) * c;
+        return (diff + spec) * (1.0 - max(c.r, max(c.g, c.b))) + (open_light(normalize(s.n + r * 0.5), room) * ao + bounce) * c;
     }
-    if (s.model == MODEL_FOLIAGE) diff += sky_irradiance(-s.n) * ao * s.diffuse * s.ext * 0.5;
+    if (s.model == MODEL_FOLIAGE) diff += open_light(-s.n, room) * ao * s.diffuse * s.ext * 0.5;
     return diff + spec;
 }
 "#

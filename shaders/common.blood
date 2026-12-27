@@ -31,6 +31,10 @@ layout(std140, binding = 0) uniform Frame {
     vec4 quality;          // ao, indirect bounce, reflections, contact shadows
     vec4 sky;              // ground albedo, night sky brightness
     vec4 exposure_range;   // min EV, max EV, adaptation speed, fixed exposure (0 = automatic)
+    vec4 rooms;            // how many of the following are used
+    vec4 room_low[8];      // least corner of a closed space
+    vec4 room_high[8];     // greatest corner
+    vec4 room_light[8];    // what is left of the sky light in it, by color
 } F;
 
 const float PI = 3.14159265359;
