@@ -6,6 +6,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-27
+
 ### Fixed
 
 - A surface that lay just where a `Room` ends flickered, each pixel picking the light of the room or that of the sky by rounding.
