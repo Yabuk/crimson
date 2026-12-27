@@ -97,15 +97,15 @@ else
     fail "blood check"
     printf '%s\n' "$output" | tail -n 20 >&2
 fi
-# The GPU tests need a graphics card; run every other test in the package.
+# The GPU tests need a graphics card; run every other test in the package. Those that draw all live in gpu_tests.blood.
+DRAWS="$(sed -n 's/^test "\(.*\)" {$/\1/p' gpu_tests.blood)"
 TEST_ARGS=()
 while IFS= read -r line; do
     name="${line%% (depth *}"
+    grep -Fxq -- "$name" <<< "$DRAWS" && continue
     case "$name" in
         "a puppet follows its bones, wears its palette and comes undone along the thread") ;;
         "a soft vertex goes half way between the bones it is half way between") ;;
-        "surface colors reach the G-buffer encoded as sRGB, so lighting reads back what the material says") ;;
-        "the GPU draws, culls and survives scene changes") ;;
         *) TEST_ARGS+=(-k "$name") ;;
     esac
 done < <("$BLOOD" test . --list 2>/dev/null | sed -n 's/^crimson\.//p')
