@@ -6,6 +6,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-27
+
 ### Added
 
 - `Splash`: a full-screen fragment shader drawn every refresh by a thread of its own while the program loads.
@@ -21,6 +23,10 @@ All notable changes to this project are documented in this file. The format is b
 - `Renderer.rooms`: boxes that the open sky does not reach. Until now the inside of a house was lit like the street before it, and
   its ceiling had the color of the ground outside. In a `Room` only the share you give comes in, from all sides nearly alike.
   `--scene room` of the demo shows it, `--off rooms` what it was like before.
+
+### Changed
+
+- Built and tested with Blood 0.0.23.
 
 ### Fixed
 

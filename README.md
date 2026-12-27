@@ -17,13 +17,13 @@ dependencies. The only package it uses is Blood's own `image`, for PNG and JPEG.
 Add the package to a Blood project with:
 
 ```sh
-blood pkg add github:Yabuk/crimson@v0.1.0 --caps .Fs --allow-ffi
+blood pkg add github:Yabuk/crimson@v0.2.0 --caps .Fs --allow-ffi
 ```
 
 Or add it directly in `package.blood`:
 
 ```blood
-Dep { name: "crimson", source: .Git { url: "https://github.com/Yabuk/crimson.git", tag: "v0.1.0" }, caps: [.Fs], allow_ffi: true }
+Dep { name: "crimson", source: .Git { url: "https://github.com/Yabuk/crimson.git", tag: "v0.2.0" }, caps: [.Fs], allow_ffi: true }
 ```
 
 `blood pkg lock` pins the dependency. A program that uses the renderer provides the drivers in its
@@ -36,7 +36,7 @@ changelog. A patch release only mends.
 
 ## Try it
 
-You need Blood 0.0.19, Clang, and Linux with EGL, X11 and an OpenGL 4.6 driver. Windows works too, see [below](#windows). From this folder:
+You need Blood 0.0.23, Clang, and Linux with EGL, X11 and an OpenGL 4.6 driver. Windows works too, see [below](#windows). From this folder:
 
 ```sh
 blood run crimson.demo.main --release -- --window
