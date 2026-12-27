@@ -531,32 +531,24 @@ priv fn Renderer.draw_cascades(r: Renderer, cascades: [Cascade], parity: u64) ne
     Gl.bind_sampler(29, r.raw_sampler)
 }
 
-/// Refresh out-of-date local shadow faces, a bounded number per frame, round-robin over lights.
+/// Refresh out-of-date local shadow faces, a bounded number per frame.
 priv fn Renderer.draw_local_shadows(mut r: Renderer, camera: Camera, parity: u64) needs { Gl } {
-    let n = r.lights.len().to_u32()
     r.stats.shadow_faces = 0
     r.local_map.bind(16)
     r.cascade_map.bind(15)
     r.cascade_map.bind(29)
     Gl.bind_sampler(29, r.raw_sampler)
-    if n == 0 || r.local_space.end == 0 { return }
+    if r.lights.is_empty() || r.local_space.end == 0 { return }
     let layers: Vec<u32> = []
     let matrices: Vec<Mat4> = []
-    let start = r.shadow_cursor % n
-    for k in 0..n {
-        let i = ((start + k) % n).to_u64()
-        for face in 0..r.lights[i].shadow_faces {
-            if r.lights[i].stale >> face & 1 == 0 { continue }
-            if layers.len().to_u32() >= r.config.shadow_faces_per_frame { break }
-            let l = r.lights[i].light
-            let dir = if l.shape is .Spot { direction, .. } { direction.normalize() } else { UP }
-            let cos_outer: f32 = if l.shape is .Spot { outer, .. } { radians(outer).cos() } else { -2.0 }
-            let vp = local_shadow_view(l.position, dir, cos_outer, l.range, face.to_u64())
-            layers.push(r.lights[i].shadow_first + face)
-            matrices.push(vp)
-            r.lights[i].stale &= ~(1 << face)
-            r.shadow_cursor = i.to_u32()
-        }
+    for due in faces_due(r.lights, camera.position, r.index, r.config.shadow_faces_per_frame) {
+        let (i, face) = (due.0.to_u64(), due.1)
+        let l = r.lights[i].light
+        let dir = if l.shape is .Spot { direction, .. } { direction.normalize() } else { UP }
+        let cos_outer: f32 = if l.shape is .Spot { outer, .. } { radians(outer).cos() } else { -2.0 }
+        layers.push(r.lights[i].shadow_first + face)
+        matrices.push(local_shadow_view(l.position, dir, cos_outer, l.range, face.to_u64()))
+        r.lights[i].stale &= ~(1 << face)
     }
     for k in 0..layers.len() {
         r.local_matrices.write_f32(layers[k].to_u64() * 64, matrices[k].m)

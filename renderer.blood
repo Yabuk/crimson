@@ -127,7 +127,6 @@ pub struct Renderer {
     priv local_fbo: Vec<u32>
     priv local_matrices: Buffer
     priv local_space: RangeAllocator
-    priv shadow_cursor: u32
     priv raw_sampler: u32
     // Particles
     priv emitters: Vec<EmitterRecord>
@@ -298,7 +297,6 @@ pub fn Renderer.new(config: Config) -> Renderer needs { Gl } fails { GpuError } 
         local_map, local_fbo,
         local_matrices: Buffer.new(64 * layers.to_u64()),
         local_space: RangeAllocator.new(),
-        shadow_cursor: 0,
         raw_sampler: samplers[0],
         transmittance: Texture.new_2d(GL_RGBA16F, 256, 64, 1),
         multiscatter: Texture.new_2d(GL_RGBA16F, 32, 32, 1),
@@ -701,6 +699,8 @@ pub fn Renderer.despawn(mut r: Renderer, e: EntityId) {
 /// Move an entity. Its previous transform is kept for motion vectors.
 pub fn Renderer.set_transform(mut r: Renderer, e: EntityId, xf: Mat4) {
     if !r.is_alive(e) { return }
+    // A step longer than the slack leaves its shadow behind, unless the place it goes from is told too.
+    if xf.point(ZERO3).sub(r.transform(e).point(ZERO3)).length() > SHADOW_SLACK * 0.5 { r.stale_shadows_near(e.index) }
     r.instances.set(e.index, 0, row_words(xf))
 }
 
@@ -708,6 +708,7 @@ pub fn Renderer.set_transform(mut r: Renderer, e: EntityId, xf: Mat4) {
 pub fn Renderer.teleport(mut r: Renderer, e: EntityId, xf: Mat4) {
     if !r.is_alive(e) { return }
     let rows = row_words(xf)
+    r.stale_shadows_near(e.index)
     r.instances.set(e.index, 0, rows)
     r.instances.set(e.index, 12, rows)
 }
@@ -842,7 +843,7 @@ pub fn Renderer.add_light(mut r: Renderer, light: Light) -> LightId {
         index = r.light_free.pop() ?? 0
     } else {
         index = r.light_table.grow()
-        r.lights.push(LightRecord { light, generation: 0, alive: false, shadow_first: NO_SHADOW, shadow_faces: 0, stale: 0 })
+        r.lights.push(LightRecord { light, generation: 0, alive: false, shadow_first: NO_SHADOW, shadow_faces: 0, stale: 0, since: [0; 6] })
     }
     let i = index.to_u64()
     r.lights[i].light = light
@@ -872,7 +873,8 @@ priv fn Renderer.fit_shadow_slots(mut r: Renderer, index: u32) {
             }
         }
     }
-    r.lights[i].stale = (1 << r.lights[i].shadow_faces) - 1
+    r.lights[i].stale = 0
+    outdate(mut r.lights[i], (1 << r.lights[i].shadow_faces) - 1, r.index)
 }
 
 pub fn Renderer.set_light(mut r: Renderer, id: LightId, light: Light) {
@@ -898,15 +900,13 @@ pub fn Renderer.remove_light(mut r: Renderer, id: LightId) {
     r.stats.lights -= 1
 }
 
-/// Mark the local shadow maps that contain an entity as out of date.
+/// Mark the faces of the local shadow maps that see an entity as out of date.
 fn Renderer.stale_shadows_near(mut r: Renderer, entity: u32) {
     if r.local_space.end == 0 { return }
     let b = r.world_bounds(entity)
     for l in mut r.lights {
         if l.shadow_faces == 0 { continue }
-        let reach = l.light.range + b.radius
-        let d = b.center.sub(l.light.position)
-        if d.dot(d) < reach * reach { l.stale = (1 << l.shadow_faces) - 1 }
+        outdate(mut l, faces_touched(b.center.sub(l.light.position), b.radius, l.light.range, l.shadow_faces), r.index)
     }
 }
 

@@ -304,8 +304,89 @@ priv struct LightRecord {
     alive: bool
     shadow_first: u32
     shadow_faces: u32
-    // Bit per face whose map is out of date.
+    // Bit per face whose map is out of date, and the frame since which it has been.
     stale: u32
+    since: [u64; 6]
+}
+
+/// How far around something that moves a shadow counts as touched by it, in meters: more than it moves in a frame, so the face it leaves
+/// is drawn once more without it.
+const SHADOW_SLACK: f32 = 0.35
+
+/// The faces of a light's shadow map, a bit each, that a sphere can be seen in. `d` is where it is from the light.
+fn faces_touched(d: Vec3, radius: f32, range: f32, faces: u32) -> u32 {
+    let r = radius + SHADOW_SLACK
+    if d.dot(d) >= (range + r) * (range + r) { return 0 }
+    if faces != 6 { return (1 << faces) - 1 }
+    // A face sees what is further along its axis than aside; the planes between two faces lean by 45 degrees.
+    let wide = r * 1.4142136
+    let along: [f32; 6] = [d.x, -d.x, d.y, -d.y, d.z, -d.z]
+    let out: u32 = 0
+    for i in 0..6 {
+        let aside = along[(i + 2) % 6].abs().max(along[(i + 4) % 6].abs())
+        if along[i] + wide >= aside { out |= 1 << i.to_u32() }
+    }
+    out
+}
+
+fn outdate(mut l: LightRecord, faces: u32, now: u64) {
+    for f in 0..6 { if (faces & ~l.stale) >> f.to_u32() & 1 != 0 { l.since[f] = now } }
+    l.stale |= faces
+}
+
+/// Which faces to draw in this frame, at most `room`: those near the camera first, but the longer one has waited the more it counts, so
+/// that none waits for ever while something else keeps moving.
+fn faces_due(lights: [LightRecord], eye: Vec3, now: u64, room: u32) -> Vec<(u32, u32)> {
+    let due: Vec<(f32, u32, u32)> = []
+    for i in 0..lights.len() {
+        let l = lights[i]
+        if l.stale == 0 { continue }
+        let away = (l.light.position.sub(eye).length() - l.light.range * 0.5).max(0.0)
+        for f in 0..l.shadow_faces {
+            if l.stale >> f & 1 == 0 { continue }
+            let waited = (now - std.num.min(l.since[f.to_u64()], now) + 1).to_f32()
+            due.push((-waited / (1.0 + away * 0.25), i.to_u32(), f))
+        }
+    }
+    let out: Vec<(u32, u32)> = []
+    while out.len().to_u32() < room && !due.is_empty() {
+        let best: u64 = 0
+        for k in 1..due.len() { if due[k].0 < due[best].0 { best = k } }
+        out.push((due[best].1, due[best].2))
+        due[best] = due[due.len() - 1]
+        due.truncate(due.len() - 1)
+    }
+    out
+}
+
+test "a doll beside a lamp puts only the faces that see it out of date" {
+    assert faces_touched(vec3(3.0, 0.0, 0.0), 0.4, 8.0, 6) == 1
+    assert faces_touched(vec3(0.0, -3.0, 0.0), 0.4, 8.0, 6) == 8
+    // On the edge between two of them both, around the lamp all, out of reach none; a spot has a single one.
+    assert faces_touched(vec3(3.0, 0.0, 3.0), 0.4, 8.0, 6) == 0b010001
+    assert faces_touched(vec3(0.1, 0.0, 0.0), 0.4, 8.0, 6) == 63
+    assert faces_touched(vec3(9.0, 0.0, 0.0), 0.4, 8.0, 6) == 0
+    assert faces_touched(vec3(3.0, 0.0, 0.0), 0.4, 8.0, 1) == 1
+}
+
+priv fn lamp_at(x: f32) -> LightRecord {
+    LightRecord { light: Light { position: vec3(x, 2.0, 0.0), range: 8.0 }, generation: 0, alive: true, shadow_first: 0, shadow_faces: 6, stale: 0, since: [0; 6] }
+}
+
+test "no face of a lamp waits for ever while somebody walks around another" {
+    let lights = [lamp_at(0.0), lamp_at(12.0)]
+    outdate(mut lights[1], 63, 1)
+    let drawn: [u32; 2] = [0, 0]
+    for now in 1..40 {
+        // Everything around the near lamp moves in every frame.
+        outdate(mut lights[0], 63, now)
+        for due in faces_due(lights, ZERO3, now, 2) {
+            lights[due.0.to_u64()].stale &= ~(1 << due.1)
+            drawn[due.0.to_u64()] |= 1 << due.1
+        }
+    }
+    assert drawn[0] == 63
+    assert drawn[1] == 63
 }
 
 const NO_SHADOW: u32 = 0xFFFF_FFFF
