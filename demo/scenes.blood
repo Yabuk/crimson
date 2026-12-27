@@ -416,7 +416,7 @@ pub fn temple(o: Options, mut r: crimson.Renderer) -> Scene needs { crimson.Gl }
 }
 
 /// Hills that flatten towards the temple.
-priv fn ground_height(x: f32, z: f32) -> f32 {
+fn ground_height(x: f32, z: f32) -> f32 {
     let dx = (x.abs() - 9.5).max(0.0)
     let dz = ((z + 6.0).abs() - 23.0).max(0.0)
     let away = ((dx * dx + dz * dz).sqrt() / 60.0).min(1.0)

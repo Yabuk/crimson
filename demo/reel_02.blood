@@ -1,0 +1,1216 @@
+namespace crimson.demo
+
+// The film about version 0.2: patch notes, nine gags, the stage and the people of the first film.
+// Every gag is a few shots of `SHOT` seconds. A shot builds its own picture and `direct_02` poses it.
+
+const GAGS: u32 = 9
+/// Seconds of one shot.
+const SHOT: f32 = 3.0
+/// Seconds that fires, smoke, the exposure and the temporal antialiasing get before a still.
+const SETTLE: u32 = 70
+
+/// Solid things put up together, each with the place it was put at.
+struct Bits { items: Vec<(crimson.EntityId, crimson.Mat4)> = [] }
+
+/// What a shot has on stage.
+struct Stage {
+    clerk: Clerk = Clerk {}
+    /// Where the clerk stands, how he is turned and how big he is.
+    mark: crimson.Mat4 = crimson.IDENTITY
+    puff: Option<crimson.EmitterId> = .None
+    /// Cold triangles that only the crowd and the meadow have to say how many.
+    note: str = ""
+}
+
+fn shots_02(gag: u32) -> u32 {
+    match gag {
+        2 | 3 | 4 | 7 | 8 => 2,
+        _ => 3,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shared properties
+
+/// Turned `yaw` about the upright, facing +Z at zero.
+priv fn yawed(yaw: f32) -> crimson.Quat { crimson.Quat.axis_angle(crimson.UP, yaw) }
+
+/// Tipped `a` about the X axis: a positive angle brings the top forward.
+priv fn nod(a: f32) -> crimson.Quat { crimson.Quat.axis_angle(v(1.0, 0.0, 0.0), a) }
+
+priv fn roll_of(a: f32) -> crimson.Quat { crimson.Quat.axis_angle(v(0.0, 0.0, 1.0), a) }
+
+priv fn upright(p: crimson.Vec3, yaw: f32, s: f32) -> crimson.Mat4 { crimson.Mat4.trs(p, yawed(yaw), crimson.Vec3.splat(s)) }
+
+priv fn put(mut r: crimson.Renderer, mesh: crimson.MeshId, m: crimson.MaterialId, p: crimson.Vec3, q: crimson.Quat, s: crimson.Vec3) -> crimson.EntityId {
+    r.spawn(mesh, m, crimson.Mat4.trs(p, q, s))
+}
+
+/// The matrix of a unit cube stretched into a stick from `a` to `b`.
+priv fn stick(a: crimson.Vec3, b: crimson.Vec3, thick: f32) -> crimson.Mat4 {
+    let way = b.sub(a)
+    let along = way.normalize()
+    let side = along.any_perpendicular().normalize()
+    let q = crimson.Quat.from_axes(along, side, along.cross(side))
+    crimson.Mat4.trs(a.lerp(b, 0.5), q, v(way.length(), thick, thick))
+}
+
+priv fn font_02() -> crimson.Font needs { std.sys.Fs } fails { crimson.FontError, std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_into(if std.sys.Fs.exists(FONT)? { FONT } else { "crimson/$FONT" }, mut data)?
+    crimson.Font.parse(data.into_vec())?
+}
+
+/// Standing letters with their feet at `at`, facing `yaw`.
+priv fn say(mut r: crimson.Renderer, font: crimson.Font, text: str, size: f32, at: crimson.Vec3, yaw: f32, m: crimson.MaterialId) -> Bits needs { crimson.Gl } {
+    let out = Bits {}
+    let turn = yawed(yaw)
+    let x = font.width(text, size) * -0.5
+    let lift = if text.contains("g") || text.contains("p") || text.contains("y") || text.contains(",") { size * 0.21 } else { 0.0 }
+    for i in 0..text.len() {
+        let one = text[i..i + 1]
+        let w = font.width(one, size)
+        if one != " " {
+            let p = at.add(turn.rotate(v(x + w * 0.5, lift, 0.0)))
+            let mesh = r.add_mesh(font.solid(one, size, size * 0.2, size * 0.018))
+            let xf = crimson.Mat4.trs(p, turn, crimson.Vec3.splat(1.0))
+            out.items.push((r.spawn(mesh, m, xf), xf))
+        }
+        x += w
+    }
+    out
+}
+
+/// The two colors of the first film's letters.
+priv fn bone_of(mut r: crimson.Renderer) -> crimson.MaterialId {
+    r.add_material(crimson.Material { color: v(0.86, 0.8, 0.72), emissive: v(0.22, 0.2, 0.17), roughness: 0.38, model: .Clearcoat(0.4) })
+}
+
+priv fn blood_of(mut r: crimson.Renderer) -> crimson.MaterialId {
+    r.add_material(crimson.Material { color: v(0.6, 0.006, 0.018), metallic: 0.35, roughness: 0.24, model: .Clearcoat(1.0) })
+}
+
+/// A spot light from `from` at `target`, `lux` bright when it gets there.
+priv fn spot(mut r: crimson.Renderer, from: crimson.Vec3, target: crimson.Vec3, lux: f32, cone: f32) {
+    let way = target.sub(from)
+    let d = way.length()
+    let _ = r.add_light(crimson.Light {
+        position: from, color: v(1.0, 0.84, 0.66), intensity: lux * d * d, range: d * 1.9, radius: d * 0.02,
+        shape: .Spot { direction: way.normalize(), inner: cone * 0.6, outer: cone }, shadows: true,
+    })
+}
+
+/// Hide an entity far below the stage.
+priv fn away(mut r: crimson.Renderer, e: crimson.EntityId) { r.teleport(e, crimson.Mat4.translation(v(0.0, -60.0, 0.0))) }
+
+priv fn Clerk.hide_part(c: Clerk, mut r: crimson.Renderer, i: u64) { away(mut r, c.body[i].0) }
+
+/// Put arm `side` (0 his right, 1 his left, as the picture sees them) between shoulder and `hand`, given in his own measure.
+priv fn Clerk.reach(c: Clerk, mut r: crimson.Renderer, mark: crimson.Mat4, side: u64, hand: crimson.Vec3) {
+    let x = if side == 0 { -0.082f32 } else { 0.082 }
+    let shoulder = mark.point(v(x, 0.082, 0.0))
+    let k = mark.max_scale()
+    r.set_transform(c.body[1 + side].0, stick(shoulder, mark.point(hand), 0.03 * k))
+}
+
+/// Hire the clerk and stand him: `size` times as big as life.
+priv fn stand_in(mut r: crimson.Renderer, font: crimson.Font, mut s: Stage, p: crimson.Vec3, turn: crimson.Quat, size: f32) needs { crimson.Gl } {
+    s.clerk = hire(mut r, font, .Flat)
+    s.mark = crimson.Mat4.trs(p, turn, crimson.Vec3.splat(size))
+    s.clerk.stand(mut r, p, turn, size, 1.0)
+}
+
+/// A tube along `path` that is `radii` thick at its points, closed at both ends. `along` is how many repeats of the texture
+/// a unit of its length takes.
+priv fn tube(path: [crimson.Vec3], radii: [f32], sides: u32, along: f32) -> crimson.MeshData {
+    let m = crimson.MeshData.empty()
+    let row = sides + 1
+    let walked: f32 = 0.0
+    for i in 0..path.len() {
+        let before = path[if i == 0 { 0 } else { i - 1 }]
+        let after = path[std.num.min(i + 1, path.len() - 1)]
+        let way = after.sub(before).normalize()
+        let a = way.cross(v(0.0, 0.0, 1.0)).normalize()
+        let b = way.cross(a)
+        if i > 0 { walked += path[i].sub(path[i - 1]).length() }
+        for k in 0..row {
+            let u = k.to_f32() / sides.to_f32()
+            let (sn, cs) = (u * std.f32.TAU).sin_cos()
+            let n = a.scale(cs).add(b.scale(sn))
+            m.positions.push(path[i].add(n.scale(radii[i])))
+            m.normals.push(n)
+            m.uvs.push(crimson.vec2(u * 3.0, walked * along))
+        }
+    }
+    for i in 0..path.len().to_u32() - 1 {
+        for k in 0..sides {
+            let a = i * row + k
+            for x in [a, a + 1, a + row, a + 1, a + row + 1, a + row] { m.indices.push(x) }
+        }
+    }
+    m
+}
+
+/// Draw `mesh` once more in `layers` growing shells: fur. `rise` is in the mesh's own measure and `droop` lets the tips hang.
+priv fn pelt(mut r: crimson.Renderer, mesh: crimson.MeshId, xf: crimson.Mat4, coats: [crimson.MaterialId], droop: f32) {
+    for k in 0..coats.len() {
+        let up = (k + 1).to_f32() / coats.len().to_f32()
+        let e = r.spawn(mesh, coats[k], crimson.Mat4.translation(v(0.0, -droop * up * up, 0.0)).mul(xf))
+        r.set_casts_shadow(e, false)
+    }
+}
+
+/// The materials of one pelt, the skin first: dark at the root and `tip` at the end of a hair.
+priv fn coats_of(mut r: crimson.Renderer, tip: crimson.Vec3, layers: u32, rise: f32, density: f32) -> Vec<crimson.MaterialId> {
+    let out: Vec<crimson.MaterialId> = []
+    for k in 0..layers {
+        let up = (k + 1).to_f32() / layers.to_f32()
+        out.push(r.add_material(crimson.Material {
+            color: tip.scale(0.22 + 0.95 * up), roughness: 0.82, model: .Cloth(0.55),
+            fibers: .Some(crimson.Fibers { rise: rise * up, density, cover: 0.66 * (1.0 - up * up) + 0.05, rim: 0.0 }),
+        }))
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Grass
+
+/// One patch of turf, `side` meters square. A blade is three triangles; farther away there are fewer and wider ones.
+priv fn turf(seed: u32, side: f32, blades: u32, tall: f32, wide: f32) -> crimson.ReadyMesh {
+    let dice = Dice { state: seed }
+    let m = crimson.MeshData.empty()
+    let coarser: Vec<crimson.Lod> = []
+    let levels: [(u32, f32, f32); 3] = [(1, 1.0, 0.0), (4, 2.6, 0.012), (14, 6.0, 0.045)]
+    for (every, spread, error) in levels {
+        let indices: Vec<u32> = []
+        for _ in 0..blades / every {
+            let root = v(dice.between(-0.5, 0.5) * side, 0.0, dice.between(-0.5, 0.5) * side)
+            let high = tall * dice.between(0.55, 1.15)
+            let (sn, cs) = (dice.roll() * std.f32.TAU).sin_cos()
+            let across = v(cs, 0.0, sn).scale(wide * spread * 0.5)
+            let lean = v(-sn, 0.0, cs).scale(high * dice.between(0.05, 0.5))
+            let normal = v(-sn, 1.6, cs).normalize()
+            let base = m.positions.len().to_u32()
+            let mid = root.add(v(0.0, high * 0.6, 0.0)).add(lean.scale(0.3))
+            let points: [crimson.Vec3; 5] = [root.sub(across), root.add(across), mid.sub(across.scale(0.75)), mid.add(across.scale(0.75)), root.add(v(0.0, high, 0.0)).add(lean)]
+            for k in 0u64..5 {
+                m.positions.push(points[k])
+                m.normals.push(normal)
+                m.uvs.push(crimson.vec2(0.5, if k < 2 { 0.0 } else if k < 4 { 0.6 } else { 1.0 }))
+            }
+            for i in [0u32, 1, 2, 1, 3, 2, 2, 3, 4] { indices.push(base + i) }
+        }
+        if every == 1 { m.indices = indices } else { coarser.push(crimson.Lod { indices, error }) }
+    }
+    m.ready_levels(coarser)
+}
+
+/// The greens and the straws of a meadow.
+priv fn greens(mut r: crimson.Renderer) -> Vec<crimson.MaterialId> {
+    let out: Vec<crimson.MaterialId> = []
+    for c in [v(0.1, 0.22, 0.025), v(0.17, 0.3, 0.03), v(0.27, 0.33, 0.045), v(0.14, 0.25, 0.03)] {
+        out.push(r.add_material(crimson.Material { color: c, roughness: 0.62, double_sided: true, model: .Foliage(0.65) }))
+    }
+    out
+}
+
+/// The ground under the grass, grained by a detail picture.
+priv fn sward(mut r: crimson.Renderer, color: crimson.Vec3, size: f32) -> crimson.MaterialId needs { crimson.Gl } fails { image.Error } {
+    let grain = r.add_texture(crimson.TextureData.generate(512, |u, w| {
+        let n = fbm(u, w, 48, 4, 611) * 1.5 - 0.25
+        let g = n.max(0.0).min(1.0)
+        [g, g, g * 0.8, 1.0]
+    }), .Data)?
+    r.add_material(crimson.Material { color, roughness: 0.95, detail_map: grain, detail_size: size, detail_reach: 90.0 })
+}
+
+/// Grass in patches of two meters over `x0..x1` by `z0..z1`, `grows` times as high as usual where it says, none at 0.
+priv fn meadow(mut r: crimson.Renderer, x0: f32, x1: f32, z0: f32, z1: f32, flat: bool, grows: (f32, f32) -> f32) needs { crimson.Gl } {
+    let patches: Vec<crimson.MeshId> = []
+    for k in 0u32..4 { patches.push(r.add_ready_mesh(turf(300 + k, 2.15, 760, 0.55, 0.034))) }
+    let paint = greens(mut r)
+    let dice = Dice { state: 41 }
+    let z = z0 + 1.0
+    while z < z1 {
+        let x = x0 + 1.0
+        while x < x1 {
+            let k = grows(x, z)
+            if k > 0.0 {
+                let y = if flat || x.abs() < 8.2 && z > -27.2 && z < 15.2 { 0.0 } else { ground_height(x, z).max(-0.15) }
+                let turn = yawed((dice.roll() * 3.999).floor() * std.f32.HALF_PI)
+                let tall = k * dice.between(0.85, 1.15)
+                let patch = patches[(dice.roll() * 3.999).to_u64()]
+                let _ = r.spawn(patch, paint[(dice.roll() * 3.999).to_u64()], crimson.Mat4.trs(v(x, y, z), turn, v(1.0, tall, 1.0)))
+            }
+            x += 2.0
+        }
+        z += 2.0
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 1. Something to look at while nothing happens
+
+/// What the splash draws. A fragment shader of its own, as `crimson.Splash` wants one.
+const SPLASH_GLSL: str = r#"
+layout(location = 0) out vec4 o_color;
+float sp_hash(vec2 p) { return fract(sin(dot(p, vec2(41.3, 289.1))) * 43758.5453); }
+float sp_box(vec2 p, vec2 h, float round) { vec2 q = abs(p) - h + round; return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - round; }
+void main() {
+    vec2 uv = gl_FragCoord.xy / splash.xy;
+    vec2 p = (uv - 0.5) * vec2(16.0 / 9.0, 1.0);
+    float t = splash.z, share = splash.w;
+    vec2 c = p - vec2(0.0, 0.12);
+    float d = length(c), a = atan(c.y, c.x);
+    vec3 col = mix(vec3(0.20, 0.012, 0.02), vec3(0.012, 0.002, 0.008), smoothstep(0.0, 0.9, d));
+    // Rays from on high, two combs of them.
+    float rays = pow(0.5 + 0.5 * sin(a * 22.0 + t * 0.4), 6.0) * 0.6 + pow(0.5 + 0.5 * sin(a * 9.0 - t * 0.23), 14.0);
+    col += vec3(1.0, 0.62, 0.2) * rays * smoothstep(0.08, 0.35, d) * exp(-d * 1.5) * 1.3;
+    col += vec3(1.0, 0.72, 0.34) * exp(-d * d * 22.0) * 1.1;
+    // Halos.
+    for (int i = 0; i < 3; i++) {
+        float rr = 0.2 + 0.055 * float(i);
+        col += vec3(1.0, 0.76, 0.32) * exp(-pow((d - rr) * 260.0, 2.0)) * (0.9 - 0.22 * float(i));
+        float bead = smoothstep(0.93, 1.0, cos(a * (24.0 + 12.0 * float(i)) + t * (i == 1 ? -0.7 : 0.5)));
+        col += vec3(1.0, 0.93, 0.7) * bead * exp(-pow((d - rr) * 110.0, 2.0)) * 1.6;
+    }
+    // Two rows of golden columns, as on the way into a temple.
+    for (int side = -1; side <= 1; side += 2) {
+        for (int i = 0; i < 4; i++) {
+            float k = float(i);
+            vec2 q = p - vec2(float(side) * (0.80 - 0.105 * k), -0.04);
+            float w = 0.034 - 0.005 * k, h = 0.34 - 0.055 * k;
+            float shaft = sp_box(q, vec2(w, h), 0.004);
+            float cap = min(sp_box(q - vec2(0.0, h + 0.012), vec2(w * 1.6, 0.012), 0.004), sp_box(q + vec2(0.0, h + 0.012), vec2(w * 1.7, 0.012), 0.004));
+            float flute = 0.55 + 0.45 * pow(abs(cos(q.x / w * 6.0)), 0.5);
+            vec3 gold = vec3(0.95, 0.58, 0.18) * (0.34 + 0.66 * smoothstep(-float(side) * w, float(side) * w, -q.x)) * (0.45 + 0.55 * flute) * (1.0 - 0.17 * k);
+            col = mix(col, gold, smoothstep(0.003, 0.0, min(shaft, cap)));
+        }
+    }
+    // Stars of the sort that signs a very important moment.
+    for (int i = 0; i < 46; i++) {
+        float k = float(i);
+        vec2 at = vec2(sp_hash(vec2(k, 1.0)) - 0.5, sp_hash(vec2(k, 2.0)) - 0.5) * vec2(1.7, 0.95);
+        vec2 q = p - at;
+        float size = 0.35 + sp_hash(vec2(k, 3.0));
+        float cross = exp(-abs(q.x) * 700.0 / size) * exp(-abs(q.y) * 60.0 / size) + exp(-abs(q.y) * 700.0 / size) * exp(-abs(q.x) * 60.0 / size);
+        col += vec3(1.0, 0.9, 0.68) * (cross + exp(-dot(q, q) * 30000.0 / size)) * (0.35 + 0.65 * sp_hash(vec2(k, floor(t * 3.0))));
+    }
+    // The bar itself, framed like a relic.
+    vec2 b = p - vec2(0.0, -0.3);
+    float frame = sp_box(b, vec2(0.47, 0.052), 0.052);
+    float groove = sp_box(b, vec2(0.45, 0.032), 0.032);
+    col += vec3(1.0, 0.62, 0.2) * exp(-max(frame, 0.0) * 22.0) * 0.35;
+    col = mix(col, mix(vec3(0.42, 0.22, 0.05), vec3(1.0, 0.82, 0.42), smoothstep(-0.05, 0.05, b.y)), smoothstep(0.003, 0.0, frame));
+    col = mix(col, vec3(0.012, 0.004, 0.004), smoothstep(0.003, 0.0, groove));
+    float full = -0.443 + 0.886 * share;
+    float fill = max(sp_box(b, vec2(0.443, 0.025), 0.025), b.x - full);
+    vec3 glow = mix(vec3(0.75, 0.02, 0.03), vec3(1.0, 0.45, 0.12), smoothstep(-0.02, 0.025, b.y));
+    glow += vec3(1.0, 0.8, 0.5) * pow(0.5 + 0.5 * sin(b.x * 90.0 + b.y * 90.0 - t * 8.0), 8.0) * 0.45;
+    col = mix(col, glow, smoothstep(0.003, 0.0, fill));
+    col += vec3(1.0, 0.85, 0.55) * exp(-length((b - vec2(full, 0.0)) * vec2(16.0, 34.0))) * 1.6;
+    for (int side = -1; side <= 1; side += 2) {
+        vec2 q = b - vec2(float(side) * 0.5, 0.0);
+        float gem = abs(q.x) + abs(q.y) - 0.062;
+        col = mix(col, vec3(1.0, 0.78, 0.36), smoothstep(0.003, 0.0, gem));
+        col = mix(col, vec3(0.6, 0.0, 0.03) + 0.9 * exp(-length(q - vec2(-0.008, 0.01)) * 90.0), smoothstep(0.003, 0.0, gem + 0.024));
+    }
+    col *= 1.0 - 0.45 * dot(p, p);
+    o_color = vec4(pow(col / (1.0 + col * 0.35), vec3(0.8)), 1.0);
+}
+"#
+
+const SPLASH_VERTEX: str = r#"
+out gl_PerVertex { vec4 gl_Position; };
+void main() { gl_Position = vec4(vec2((gl_VertexID << 1) & 2, gl_VertexID & 2) * 2.0 - 1.0, 0.0, 1.0); }
+"#
+
+/// One picture of the splash, drawn here without a window: the same shader, with `share` of the bar full.
+priv fn splash_picture(width: u32, height: u32, t: f32, share: f32) -> crimson.TextureData needs { crimson.Gl } fails { crimson.GpuError } {
+    let program = crimson.raster_program("splash", "#define splash pc[0]\n", [SPLASH_VERTEX], [SPLASH_GLSL])?
+    let target = crimson.Texture.new_2d(crimson.GL_RGBA8, width, height, 1)
+    let frame = crimson.make_framebuffer([target], .None)?
+    let empty: [u32; 1] = [0]
+    crimson.Gl.create_vertex_arrays(1, mut empty)
+    crimson.Gl.disable(crimson.GL_DEPTH_TEST)
+    crimson.Gl.disable(crimson.GL_BLEND)
+    crimson.Gl.disable(crimson.GL_CULL_FACE)
+    crimson.Gl.bind_framebuffer(crimson.GL_FRAMEBUFFER, frame)
+    crimson.Gl.viewport(0, 0, width.to_i32(), height.to_i32())
+    crimson.Gl.bind_vertex_array(empty[0])
+    crimson.Gl.use_program(program)
+    let values: [f32; 4] = [width.to_f32(), height.to_f32(), t, share]
+    crimson.set_params(program, values)
+    crimson.Gl.draw_arrays(crimson.GL_TRIANGLES, 0, 3)
+    let row = width.to_u64() * 4
+    let h = height.to_u64()
+    let raw: Vec<u8> = [0 for _ in 0..row * h]
+    crimson.Gl.finish()
+    crimson.Gl.get_texture_u8(target.id, 0, crimson.GL_RGBA, crimson.GL_UNSIGNED_BYTE, raw.len().to_i32(), mut raw)
+    let pixels: Vec<u8> = [0 for _ in 0..raw.len()]
+    for y in 0..h { pixels.copy_from_slice(y * row, raw, (h - 1 - y) * row, row) }
+    crimson.free_framebuffer(frame)
+    target.free()
+    crimson.Gl.delete_vertex_arrays(1, empty)
+    crimson.TextureData { width, height, pixels }
+}
+
+/// The splash as a screen the size of a house, with somebody waiting in front of it.
+priv fn gag1(shot: u32, mut r: crimson.Renderer, font: crimson.Font, mut s: Stage) needs { crimson.Gl } fails { image.Error, crimson.GpuError } {
+    let picture = r.add_texture(splash_picture(2048, 2048, 2.0, if shot == 1 { 0.34 } else { 0.93 })?, .Color)?
+    let screen = r.add_material(crimson.Material { color: crimson.ZERO3, emissive: v(1.25, 1.25, 1.25), emissive_map: picture, roughness: 1.0 })
+    let floor = r.add_material(crimson.Material { color: v(0.02, 0.012, 0.012), roughness: 0.42 })
+    let _ = r.spawn(r.add_mesh(crimson.plane(60.0, 40.0, 4, 1.0)), floor, crimson.IDENTITY)
+    let wall = r.add_mesh(crimson.cuboid(v(1.0, 1.0, 0.1), 1.0))
+    // The face of the cuboid that looks at us carries the picture once over.
+    let face = crimson.MeshData.empty()
+    face.positions = [v(-6.0, 0.0, 0.0), v(6.0, 0.0, 0.0), v(6.0, 6.75, 0.0), v(-6.0, 6.75, 0.0)]
+    face.normals = [v(0.0, 0.0, 1.0) for _ in 0..4]
+    face.uvs = [crimson.vec2(0.0, 1.0), crimson.vec2(1.0, 1.0), crimson.vec2(1.0, 0.0), crimson.vec2(0.0, 0.0)]
+    face.indices = [0, 1, 2, 0, 2, 3]
+    let _ = r.spawn(r.add_mesh(face), screen, crimson.Mat4.translation(v(0.0, 1.65, -6.0)))
+    let gold = r.add_material(crimson.Material { color: v(1.0, 0.72, 0.3), metallic: 1.0, roughness: 0.25 })
+    for x in [-6.2f32, 6.2] { let _ = put(mut r, wall, gold, v(x, 4.2, -6.0), yawed(0.0), v(0.4, 8.4, 3.0)) }
+    let _ = put(mut r, wall, gold, v(0.0, 1.5, -6.0), yawed(0.0), v(12.8, 0.3, 0.6))
+    r.environment.sun_illuminance = 0.02
+    r.environment.fog_density = 0.0
+    let bone = bone_of(mut r)
+    let lines = if shot == 1 { ["Added: something to look at", "while nothing happens."] } else { ["loading took 1.6 seconds.", "sorry."] }
+    let _ = say(mut r, font, lines[0], 0.25, v(0.0, 1.27, 1.0), 0.0, bone)
+    let _ = say(mut r, font, lines[1], 0.25, v(0.0, 0.92, 1.0), 0.0, bone)
+    stand_in(mut r, font, mut s, v(0.0, 0.0, 1.9), yawed(0.0), 3.5)
+    spot(mut r, v(-2.5, 3.5, 6.5), v(0.0, 0.5, 2.3), 4.0, 22.0)
+    spot(mut r, v(3.0, 2.0, -1.0), v(0.0, 0.7, 2.3), 3.0, 30.0)
+}
+
+priv fn direct1(shot: u32, t: f32, mut r: crimson.Renderer, s: Stage) -> crimson.Camera {
+    r.settings.manual_exposure = 0.75
+    r.settings.tone_mapper = .Neutral
+    r.settings.saturation = 1.05
+    let push = t * 0.08
+    let eye = v(0.0, 1.55, 7.4 - push)
+    film(mut r, 0.0, eye, v(0.0, 2.1, -6.0), 39.0, v(0.0, 0.8, 1.6), 0.012)
+}
+
+// ---------------------------------------------------------------------------------------------
+// 2. The morning after
+
+priv fn gag2(shot: u32, mut r: crimson.Renderer, scene: Scene, font: crimson.Font, mut s: Stage) needs { crimson.Gl } {
+    let bone = bone_of(mut r)
+    let red = blood_of(mut r)
+    let wood = r.add_material(crimson.Material { color: v(0.2, 0.1, 0.04), roughness: 0.8 })
+    let straw = r.add_material(crimson.Material { color: v(0.72, 0.46, 0.1), roughness: 0.9 })
+    let box = r.add_mesh(crimson.cuboid(v(1.0, 1.0, 1.0), 1.0))
+    // What rained last night, most of it where it fell. Somebody has cleared a path through it.
+    let fallen = rain(mut r, font, [bone, bone, bone, red], 700, 4.6)
+    for f in fallen {
+        if f.rest.x > -3.4 && f.rest.x < 3.4 && f.rest.z > 1.2 { away(mut r, f.entity) } else { f.pose_at(mut r, 30.0) }
+    }
+    // The last and biggest one, flat on its back.
+    let big = r.add_mesh(font.solid("C", 5.0, 1.0, 0.09))
+    let _ = put(mut r, big, red, v(2.1, 0.55, -1.0), yawed(0.35).mul(nod(-1.45)), crimson.Vec3.splat(1.0))
+    let _ = say(mut r, font, "0.2", 1.05, v(2.05, 0.02, 5.1), -0.08, bone)
+    // Him, sweeping, with a heap in front of the broom.
+    let at = v(-1.15, 0.0, 5.4)
+    stand_in(mut r, font, mut s, at, yawed(0.75).mul(nod(0.16)), 6.2)
+    let mark = s.mark
+    let grip_high = mark.point(v(0.02, 0.135, 0.1))
+    let head = mark.point(v(0.2, 0.008, 0.25))
+    let _ = r.spawn(box, wood, stick(grip_high, head, 0.06))
+    s.clerk.reach(mut r, mark, 0, v(0.02, 0.12, 0.11))
+    s.clerk.reach(mut r, mark, 1, v(0.1, 0.075, 0.13))
+    let across = yawed(0.75)
+    let _ = put(mut r, box, straw, v(head.x, 0.16, head.z), across, v(0.62, 0.14, 0.18))
+    let dice = Dice { state: 5 }
+    let small = r.add_mesh(font.solid("C", 0.42, 0.1, 0.008))
+    for i in 0u32..34 {
+        let p = head.add(across.rotate(v(dice.between(-0.42, 0.42), 0.0, dice.between(0.14, 0.75))))
+        let lie = yawed(dice.between(0.0, 6.28)).mul(nod(-1.45 + dice.between(-0.4, 0.4)))
+        let _ = put(mut r, small, if i % 5 == 0 { red } else { bone }, v(p.x, 0.07 + dice.between(0.0, 0.14), p.z), lie, crimson.Vec3.splat(1.0))
+    }
+    // Dust from the broom.
+    s.puff = .Some(r.add_emitter(crimson.Emitter {
+        position: v(head.x + 0.3, 0.12, head.z + 0.3), radius: 0.25, direction: v(0.7, 0.4, 0.6), spread: 0.8, rate: 26.0, lifetime: crimson.vec2(0.8, 1.6), speed: crimson.vec2(0.2, 0.7),
+        drag: 1.2, turbulence: 0.5, size: crimson.vec2(0.05, 0.28), color: v(0.9, 0.82, 0.7), color_end: v(0.8, 0.74, 0.66), alpha: crimson.vec2(0.3, 0.0), softness: 0.3,
+    }, 0))
+}
+
+priv fn direct2(shot: u32, t: f32, mut r: crimson.Renderer, scene: Scene, s: Stage) -> crimson.Camera {
+    set_time(mut r, 7.3)
+    // The party is over: every bulb and candle is out, two of the fires still smoke.
+    scene.power(mut r, 20.0 + t, |p| if p.z > 3.0 && p.z < 5.0 { 0.25 } else { 0.0 })
+    if shot == 0 {
+        film(mut r, 0.0, v(0.5, 1.9, 13.2), v(0.0, 1.25, 3.0), 36.0, v(-0.4, 0.8, 5.0), 0.02)
+    } else {
+        film(mut r, 0.0, v(0.9, 1.35, 11.0), v(0.35, 0.85, 5.0), 32.0, v(-1.0, 0.8, 5.5), 0.035)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 3. Blur
+
+priv fn gag3(shot: u32, mut r: crimson.Renderer, font: crimson.Font, mut s: Stage) needs { crimson.Gl } {
+    let bone = bone_of(mut r)
+    let gold = r.add_material(crimson.Material { color: v(1.0, 0.72, 0.3), metallic: 1.0, roughness: 0.22 })
+    let white = r.add_material(crimson.Material { color: v(0.9, 0.9, 0.86), emissive: v(0.25, 0.25, 0.23), roughness: 0.3 })
+    let ink = r.add_material(crimson.Material { color: v(0.008, 0.007, 0.008), roughness: 0.4 })
+    let box = r.add_mesh(crimson.cuboid(v(1.0, 1.0, 1.0), 1.0))
+    let at = v(0.0, 0.0, 3.0)
+    let turn = yawed(if shot == 0 { -0.3 } else { 0.0 }).mul(nod(if shot == 0 { 0.12 } else { 0.0 }))
+    stand_in(mut r, font, mut s, at, turn, 6.4)
+    let mark = s.mark
+    // The wrist held up under the eyes, and a watch on it big enough to matter.
+    let wrist = v(-0.092, 0.068, 0.12)
+    s.clerk.reach(mut r, mark, 0, wrist)
+    let dial = mark.point(wrist.add(v(0.0, 0.022, 0.01)))
+    let faces = turn.mul(nod(1.15))
+    let rim = r.add_mesh(crimson.cylinder(0.2, 0.2, 0.06, 48))
+    let _ = put(mut r, rim, gold, dial, faces, crimson.Vec3.splat(1.0))
+    let inner = r.add_mesh(crimson.cylinder(0.165, 0.165, 0.02, 48))
+    let _ = put(mut r, inner, white, dial.add(faces.rotate(v(0.0, 0.035, 0.0))), faces, crimson.Vec3.splat(1.0))
+    let hub = dial.add(faces.rotate(v(0.0, 0.052, 0.0)))
+    for (a, len) in [(0.7f32, 0.13f32), (-1.9, 0.09)] {
+        let _ = r.spawn(box, ink, stick(hub, hub.add(faces.rotate(v(a.sin() * len, 0.0, a.cos() * len))), 0.022))
+    }
+    if shot == 1 { beard(mut r, s.clerk, mark) }
+    if shot == 0 {
+        let _ = say(mut r, font, "Fixed: blur.", 0.42, v(0.0, 2.02, 2.4), 0.0, bone)
+        let _ = say(mut r, font, "it was 175 ms", 0.3, v(0.0, 0.02, 4.4), 0.0, bone)
+    } else {
+        let _ = say(mut r, font, "Fixed: blur.", 0.42, v(0.0, 2.02, 2.4), 0.0, bone)
+        let _ = say(mut r, font, "5.4", 0.46, v(1.15, 0.02, 3.8), -0.12, bone)
+    }
+    spot(mut r, v(-3.0, 4.0, 8.0), v(0.0, 0.8, 3.0), 3.0, 30.0)
+}
+
+/// What waiting does to a face: a beard to the floor, a moustache and white brows.
+priv fn beard(mut r: crimson.Renderer, c: Clerk, mark: crimson.Mat4) needs { crimson.Gl } {
+    let white = v(0.86, 0.85, 0.82)
+    let skin = r.add_material(crimson.Material { color: white, roughness: 0.85, model: .Cloth(0.6) })
+    let hair: Vec<crimson.MaterialId> = []
+    for k in 0u32..12 {
+        let up = (k + 1).to_f32() / 12.0
+        hair.push(r.add_material(crimson.Material {
+            color: white.scale(0.55 + 0.5 * up), roughness: 0.8, model: .Cloth(0.6),
+            fibers: .Some(crimson.Fibers { rise: 0.012 * up, density: 34.0, cover: 0.62 * (1.0 - up * up) + 0.05, rim: 0.0 }),
+        }))
+    }
+    // Down from under the nose to the floor, and on along it: in the clerk's own measure.
+    let fall = tube(
+        [v(0.0, 0.068, 0.05), v(0.0, 0.054, 0.066), v(0.0, 0.032, 0.076), v(0.006, 0.014, 0.086), v(0.022, 0.008, 0.106), v(0.056, 0.006, 0.122), v(0.094, 0.005, 0.118), v(0.122, 0.004, 0.096)],
+        [0.012, 0.034, 0.029, 0.019, 0.011, 0.008, 0.006, 0.002], 32, 14.0,
+    )
+    let whiskers: Vec<crimson.MeshId> = [r.add_mesh(fall)]
+    for side in [-1.0f32, 1.0] {
+        whiskers.push(r.add_mesh(tube(
+            [v(side * 0.002, 0.074, 0.058), v(side * 0.028, 0.072, 0.063), v(side * 0.052, 0.058, 0.062), v(side * 0.062, 0.038, 0.06)],
+            [0.008, 0.009, 0.005, 0.001], 16, 14.0,
+        )))
+        whiskers.push(r.add_mesh(tube([v(side * 0.022, 0.134, 0.056), v(side * 0.047, 0.141, 0.059), v(side * 0.072, 0.128, 0.056)], [0.002, 0.008, 0.002], 12, 14.0)))
+    }
+    for w in whiskers {
+        let _ = r.spawn(w, skin, mark)
+        pelt(mut r, w, mark, hair, 0.0)
+    }
+}
+
+priv fn direct3(shot: u32, t: f32, mut r: crimson.Renderer, s: Stage) -> crimson.Camera {
+    set_time(mut r, 17.3)
+    let eye = v(0.0, 1.35, 9.6)
+    let cam = film(mut r, 0.0, eye, v(0.0, 1.2, 3.0), 30.0, v(0.0, 0.8, 3.1), 0.03)
+    if shot == 0 {
+        // Everything is out of focus, the one who waits for it too.
+        r.settings.aperture = 0.14
+        r.settings.focus = 1.6
+    }
+    cam
+}
+
+// ---------------------------------------------------------------------------------------------
+// 4. Grass
+
+/// Where the one blade is shown to the public.
+const PODIUM: crimson.Vec3 = crimson.Vec3 { x: 0.0, y: 0.0, z: 20.0 }
+
+priv fn gag4(shot: u32, mut r: crimson.Renderer, scene: Scene, font: crimson.Font, mut s: Stage) needs { crimson.Gl } fails { image.Error } {
+    let bone = bone_of(mut r)
+    let red = blood_of(mut r)
+    if shot == 0 {
+        let marble = r.add_material(crimson.Material { color: v(0.7, 0.66, 0.6), roughness: 0.16, model: .Clearcoat(0.6) })
+        let _ = r.spawn(r.add_mesh(crimson.cylinder(1.5, 1.35, 0.9, 96)), marble, crimson.Mat4.translation(v(0.0, 0.45, PODIUM.z)))
+        let _ = r.spawn(r.add_mesh(crimson.torus(1.5, 0.05, 128, 16)), red, crimson.Mat4.translation(v(0.0, 0.9, PODIUM.z)))
+        // One blade, as tall as its importance.
+        let green = r.add_material(crimson.Material { color: v(0.2, 0.6, 0.05), emissive: v(0.02, 0.09, 0.004), roughness: 0.4, double_sided: true, model: .Foliage(0.8) })
+        let blade = crimson.MeshData.empty()
+        for i in 0u32..13 {
+            let h = i.to_f32() / 12.0
+            let half = 0.075 * (1.0 - h * h * h)
+            let bend = 0.38 * h * h
+            for side in [-1.0f32, 1.0] {
+                blade.positions.push(v(bend + side * half, h * 1.05 - 0.1 * h * h * h, if side < 0.0 { 0.0 } else { 0.012 }))
+                blade.normals.push(v(-0.1 * side, 0.25, 1.0).normalize())
+                blade.uvs.push(crimson.vec2(side, h))
+            }
+        }
+        for i in 0u32..12 {
+            for k in [0u32, 1, 2, 1, 3, 2] { blade.indices.push(i * 2 + k) }
+        }
+        let _ = r.spawn(r.add_mesh(blade), green, crimson.Mat4.translation(v(-0.15, 0.9, PODIUM.z + 0.25)))
+        stand_in(mut r, font, mut s, v(0.82, 0.9, PODIUM.z + 0.1), yawed(-0.22), 3.3)
+        let _ = say(mut r, font, "Added: grass.", 0.36, v(0.0, 2.45, PODIUM.z), 0.0, bone)
+        let _ = say(mut r, font, "one blade", 0.36, v(0.0, 0.3, PODIUM.z + 1.75), 0.0, bone)
+        spot(mut r, v(0.6, 6.5, PODIUM.z + 3.5), v(0.0, 1.1, PODIUM.z), 14.0, 14.0)
+        spot(mut r, v(-3.0, 2.6, PODIUM.z - 3.0), v(0.0, 1.5, PODIUM.z), 7.0, 18.0)
+        spot(mut r, v(0.0, 2.0, PODIUM.z + 6.0), v(0.0, 0.4, PODIUM.z + 1.7), 1.5, 22.0)
+    } else {
+        let ground = sward(mut r, v(0.06, 0.11, 0.015), 3.0)?
+        let _ = r.spawn(r.add_mesh(crimson.plane(16.4, 42.4, 4, 0.25)), ground, crimson.Mat4.translation(v(0.0, 0.03, -6.0)))
+        meadow(mut r, -70.0, 70.0, -90.0, 30.0, false, |x, z| if z > 14.0 { 1.25 } else { 1.7 })
+        let big = r.add_mesh(font.solid("C", 1.5, 0.3, 0.027))
+        // Only their tips.
+        let tips: [(f32, f32, f32, f32); 7] = [(-2.6, 9.0, 0.2, 0.55), (3.1, 8.6, -0.45, 0.45), (-1.1, 5.0, 0.6, 0.2), (3.9, 3.5, 0.1, 0.3), (-4.0, 4.0, -0.3, 0.35), (0.6, 2.2, 0.35, 0.15), (-2.3, 12.2, -0.3, 0.12)]
+        for i in 0..tips.len() {
+            let (x, z, lean, lift) = tips[i]
+            let _ = put(mut r, big, if i % 3 == 1 { bone } else { red }, v(x, lift, z), yawed(lean * 0.6).mul(roll_of(lean)), crimson.Vec3.splat(1.0))
+        }
+        stand_in(mut r, font, mut s, v(1.35, 0.27, 8.4), yawed(-0.15), 5.6)
+        let _ = say(mut r, font, "we got carried away", 0.42, v(0.0, 1.05, 11.2), 0.0, bone)
+    }
+}
+
+priv fn direct4(shot: u32, t: f32, mut r: crimson.Renderer, scene: Scene, s: Stage) -> crimson.Camera {
+    if shot == 0 {
+        set_time(mut r, 17.6)
+        r.environment.sun_illuminance = 1.4
+        scene.dance(mut r, t, 0.4, 1.1)
+        // All but those who would stand in the way.
+        for (e, p, _, _) in scene.herd {
+            let dx = p.x - PODIUM.x
+            let dz = p.z - PODIUM.z
+            if dx * dx + dz * dz < 24.0 || (dz > 0.0 && dx.abs() < 5.0) { away(mut r, e) }
+        }
+        r.settings.exposure = -0.3
+        film(mut r, 0.0, v(0.0, 4.3, 29.0), v(0.0, 1.35, PODIUM.z), 28.0, v(0.0, 1.4, PODIUM.z + 0.3), 0.05)
+    } else {
+        set_time(mut r, 17.1)
+        film(mut r, 0.0, v(-0.3, 3.3, 18.0), v(0.0, 1.9, 0.0), 40.0, v(0.0, 2.0, 7.0), 0.02)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 5. Detail
+
+/// A pebble with two coarser shapes of itself for when it is far and farther.
+priv fn pebble(seed: u32) -> crimson.ReadyMesh {
+    let m = boulder(seed, 28)
+    let coarser: Vec<crimson.Lod> = []
+    for (segments, error) in [(12u32, 0.04f32), (6, 0.16)] {
+        let c = boulder(seed, segments)
+        let base = m.positions.len().to_u32()
+        for p in c.positions { m.positions.push(p) }
+        for n in c.normals { m.normals.push(n) }
+        for u in c.uvs { m.uvs.push(u) }
+        let indices: Vec<u32> = []
+        for i in c.indices { indices.push(base + i) }
+        coarser.push(crimson.Lod { indices, error })
+    }
+    m.ready_levels(coarser)
+}
+
+/// The hero of the closest look.
+const STONE: crimson.Vec3 = crimson.Vec3 { x: 0.0, y: 0.02, z: 4.0 }
+
+priv fn gag5(shot: u32, mut r: crimson.Renderer, font: crimson.Font, mut s: Stage) needs { crimson.Gl } fails { image.Error } {
+    let bone = bone_of(mut r)
+    let grain = r.add_texture(crimson.TextureData.generate(512, |u, w| {
+        let speck = fbm(u, w, 64, 4, 812) - 0.5
+        let fleck = if fbm(u, w, 90, 2, 813) > 0.66 { 0.22 } else { 0.0 }
+        let g = (0.5 + speck * 1.3 + fleck).max(0.0).min(1.0)
+        [g, g, g, 1.0]
+    }), .Data)?
+    let stones: Vec<crimson.MaterialId> = []
+    for c in [v(0.42, 0.36, 0.28), v(0.2, 0.18, 0.16), v(0.55, 0.45, 0.32), v(0.33, 0.2, 0.12), v(0.62, 0.58, 0.5), v(0.12, 0.11, 0.11)] {
+        stones.push(r.add_material(crimson.Material { color: c, roughness: 0.6, detail_map: grain, detail_size: 0.07, detail_reach: 12.0 }))
+    }
+    let shapes: Vec<crimson.MeshId> = []
+    for k in 0u32..5 { shapes.push(r.add_ready_mesh(pebble(500 + k))) }
+    let dice = Dice { state: 33 }
+    for i in 0u32..5200 {
+        let (sn, cs) = (dice.roll() * std.f32.TAU).sin_cos()
+        let d = dice.roll().pow(0.55)
+        let x = sn * d * 1.75
+        let z = 4.0 + cs * d * 1.15
+        let size = 0.017 + dice.roll().pow(3.0) * 0.038
+        if x * x + (z - STONE.z) * (z - STONE.z) < 0.028 && size > 0.022 { continue }
+        let turn = yawed(dice.roll() * 6.28).mul(nod(dice.between(-0.35, 0.35)))
+        let _ = r.spawn(shapes[(i % 5).to_u64()], stones[(dice.roll() * 5.999).to_u64()], crimson.Mat4.trs(v(x, size * 0.45, z), turn, crimson.Vec3.splat(size)))
+    }
+    // A flat-topped pebble to stand things on.
+    let flat = boulder(77, 160)
+    for p in mut flat.positions { p.y = p.y.min(0.3 + (fbm(p.x * 0.5 + 0.5, p.z * 0.5 + 0.5, 9, 4, 814) - 0.5) * 0.07) }
+    flat.compute_normals()
+    let _ = put(mut r, r.add_mesh(flat), stones[0], STONE, yawed(0.4), v(0.17, 0.17, 0.12))
+    let top = STONE.y + 0.3 * 0.17
+    if shot < 2 {
+        stand_in(mut r, font, mut s, v(-0.35, 0.0, 2.45), yawed(0.18).mul(nod(0.42)), 5.8)
+        if shot == 0 {
+            let red = blood_of(mut r)
+            let _ = say(mut r, font, "Added: detail.", 0.4, v(0.0, 1.75, 2.4), 0.0, red)
+        }
+    } else {
+        // Him again, at the size of the thing he is sweeping.
+        stand_in(mut r, font, mut s, v(-0.068, top - 0.001, 4.028), yawed(0.6).mul(nod(0.14)), 0.2)
+        let mark = s.mark
+        let wood = r.add_material(crimson.Material { color: v(0.2, 0.1, 0.04), roughness: 0.8 })
+        let straw = r.add_material(crimson.Material { color: v(0.8, 0.52, 0.1), roughness: 0.9 })
+        let box = r.add_mesh(crimson.cuboid(v(1.0, 1.0, 1.0), 1.0))
+        let head = mark.point(v(0.2, 0.012, 0.22))
+        let _ = r.spawn(box, wood, stick(mark.point(v(0.02, 0.135, 0.09)), head, 0.0018))
+        let _ = put(mut r, box, straw, head.add(v(0.0, -0.0008, 0.0)), yawed(0.6), v(0.018, 0.004, 0.006))
+        s.clerk.reach(mut r, mark, 0, v(0.02, 0.12, 0.1))
+        s.clerk.reach(mut r, mark, 1, v(0.1, 0.075, 0.12))
+        let _ = say(mut r, font, "yes, there too", 0.019, v(0.036, top + 0.0004, 3.985), 0.0, bone)
+    }
+}
+
+priv fn direct5(shot: u32, t: f32, mut r: crimson.Renderer, s: Stage) -> crimson.Camera {
+    set_time(mut r, 16.6)
+    r.settings.occlusion_radius = if shot == 2 { 0.05 } else { 0.8 }
+    match shot {
+        0 => film(mut r, 0.0, v(0.3, 2.0, 9.0), v(0.0, 0.7, 3.4), 30.0, v(0.0, 0.3, 3.6), 0.025),
+        1 => film(mut r, 0.0, v(0.25, 1.05, 6.4), v(-0.1, 0.42, 3.4), 30.0, v(0.0, 0.05, 3.9), 0.035),
+        _ => film(mut r, 0.0, v(0.02, 0.2, 4.43), v(0.0, 0.082, 4.0), 27.0, v(0.0, 0.085, 4.0), 0.006),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 6. Fuzz: the middle of the film
+
+/// The sun's place in the last shot, seen from the camera there.
+const SUN_EYE: crimson.Vec3 = crimson.Vec3 { x: 6.2, y: 1.4, z: -1.7 }
+const SUN_WAY: crimson.Vec3 = crimson.Vec3 { x: -0.81, y: 0.59, z: -0.02 }
+
+/// A sun with a body, so that it can have fur.
+priv fn woolly_sun(mut r: crimson.Renderer, at: crimson.Vec3, radius: f32) needs { crimson.Gl } {
+    let core = r.add_material(crimson.Material { color: crimson.ZERO3, emissive: v(7.0, 3.0, 0.45), roughness: 1.0 })
+    let coats: Vec<crimson.MaterialId> = []
+    for k in 0u32..20 {
+        let up = (k + 1).to_f32() / 20.0
+        coats.push(r.add_material(crimson.Material {
+            color: crimson.ZERO3, emissive: v(7.0 - 3.0 * up, 3.0 - 2.3 * up, 0.45 - 0.4 * up), roughness: 1.0,
+            fibers: .Some(crimson.Fibers { rise: 0.6 * up, density: 46.0, cover: 0.5 * (1.0 - up * up) + 0.04, rim: 0.0 }),
+        }))
+    }
+    let ball = r.add_mesh(crimson.sphere(1.0, 96))
+    let xf = crimson.Mat4.trs(at, yawed(0.0), crimson.Vec3.splat(radius))
+    let e = r.spawn(ball, core, xf)
+    r.set_casts_shadow(e, false)
+    pelt(mut r, ball, xf, coats, 0.0)
+}
+
+priv fn gag6(shot: u32, mut r: crimson.Renderer, font: crimson.Font, mut s: Stage) needs { crimson.Gl } {
+    let bone = bone_of(mut r)
+    let ginger = coats_of(mut r, v(0.82, 0.46, 0.2), 44, 0.46, 96.0)
+    let under = r.add_material(crimson.Material { color: v(0.17, 0.07, 0.015), roughness: 0.9, model: .Cloth(0.5) })
+    // Not as straight as the stone under it: fur grows in tufts.
+    let lumpy = shaft(0.575, 5.0)
+    for p in mut lumpy.positions {
+        let around = p.x.atan2(p.z) / std.f32.TAU + 0.5
+        let k = 1.0 + (fbm(around, p.y / 5.0, 7, 3, 919) - 0.45) * 0.55
+        p = v(p.x * k, p.y, p.z * k)
+    }
+    lumpy.compute_normals()
+    let column = r.add_mesh(lumpy)
+    // Which of the columns of the left row, and then the right one, have caught it.
+    let caught: Vec<(u32, f32)> = match shot {
+        0 => [(2, -1.0)],
+        1 => [(0, -1.0), (1, -1.0), (2, -1.0), (3, -1.0)],
+        _ => [(1, -1.0), (2, -1.0), (3, -1.0), (4, -1.0), (5, -1.0), (6, -1.0)],
+    }
+    for (i, side) in caught {
+        let xf = upright(v(side * 5.0, 0.45, 10.0 - i.to_f32() * 4.0), i.to_f32(), 1.0)
+        let _ = r.spawn(column, under, xf)
+        pelt(mut r, column, xf, ginger, 0.27)
+    }
+    match shot {
+        0 => {
+            let _ = say(mut r, font, "Added: fuzz.", 0.44, v(-2.9, 0.02, 2.1), std.f32.HALF_PI, bone)
+            stand_in(mut r, font, mut s, v(-3.5, 0.0, 0.25), yawed(0.85).mul(nod(-0.38)), 6.0)
+        }
+        1 => {
+            furry_words(mut r, font, "it is spreading", 0.56, v(-0.95, 0.02, 4.4), 0.72)
+            stand_in(mut r, font, mut s, v(-3.4, 0.0, 5.8), yawed(2.3).mul(nod(-0.3)), 5.6)
+        }
+        _ => {
+            furry_words(mut r, font, "it is spreading", 0.68, v(-2.6, 0.02, -2.1), std.f32.HALF_PI)
+            stand_in(mut r, font, mut s, v(-1.6, 0.0, 1.5), yawed(2.3).mul(nod(-0.42)), 5.8)
+            woolly_sun(mut r, SUN_EYE.add(SUN_WAY.normalize().scale(150.0)), 9.5)
+        }
+    }
+    if shot == 2 { spot(mut r, v(7.0, 5.0, 2.0), v(-4.5, 2.0, -2.0), 10.0, 44.0) }
+}
+
+/// Letters with fur of their own.
+priv fn furry_words(mut r: crimson.Renderer, font: crimson.Font, text: str, size: f32, at: crimson.Vec3, yaw: f32) needs { crimson.Gl } {
+    let pale = v(1.0, 0.86, 0.6)
+    let under = r.add_material(crimson.Material { color: pale.scale(0.8), roughness: 0.9, model: .Cloth(0.6) })
+    let coats = coats_of(mut r, pale, 12, size * 0.11, 70.0)
+    let letters = say(mut r, font, text, size, at, yaw, under)
+    let x = font.width(text, size) * -0.5
+    let n: u64 = 0
+    for i in 0..text.len() {
+        let one = text[i..i + 1]
+        if one != " " {
+            let mesh = r.add_mesh(font.solid(one, size, size * 0.2, size * 0.018))
+            pelt(mut r, mesh, letters.items[n].1, coats, size * 0.04)
+            n += 1
+        }
+    }
+}
+
+priv fn direct6(shot: u32, t: f32, mut r: crimson.Renderer, s: Stage) -> crimson.Camera {
+    set_time(mut r, 17.3)
+    match shot {
+        0 => film(mut r, 0.0, v(3.4, 1.5, 2.3), v(-5.0, 2.3, 2.1), 44.0, v(-4.2, 2.0, 2.0), 0.035),
+        1 => film(mut r, 0.0, v(3.3, 1.6, 10.6), v(-4.0, 2.1, 1.0), 40.0, v(-3.0, 1.0, 3.5), 0.02),
+        _ => {
+            r.environment.sun = SUN_WAY.normalize()
+            r.environment.fog_density = 0.003
+            film(mut r, 0.0, SUN_EYE, v(-5.0, 4.9, -2.0), 52.0, v(-3.5, 1.5, -2.0), 0.006)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 7. Levels of detail
+
+/// A cube with two eyes, caught as it is: `q` is how it happens to lie.
+priv fn bare_cube(mut r: crimson.Renderer, parts: [crimson.MeshId], skin: crimson.MaterialId, ink: crimson.MaterialId, white: crimson.MaterialId, p: crimson.Vec3, q: crimson.Quat, size: f32) {
+    let m = crimson.Mat4.trs(p, q, crimson.Vec3.splat(size))
+    let _ = r.spawn(parts[0], skin, m)
+    for side in [-1.0f32, 1.0] {
+        let _ = r.spawn(parts[1], ink, m.mul(crimson.Mat4.trs(v(side * 0.17, 0.1, -0.505), yawed(0.0), v(0.11, 0.2, 0.02))))
+        let _ = r.spawn(parts[1], white, m.mul(crimson.Mat4.trs(v(side * 0.17 - 0.025, 0.16, -0.52), yawed(0.0), v(0.035, 0.045, 0.01))))
+    }
+}
+
+priv fn gag7(shot: u32, mut r: crimson.Renderer, font: crimson.Font, mut s: Stage) needs { crimson.Gl } {
+    let bone = bone_of(mut r)
+    if shot == 0 {
+        let _ = say(mut r, font, "Faster: levels of detail.", 0.55, v(0.0, 4.6, 48.0), 0.0, bone)
+        stand_in(mut r, font, mut s, v(1.6, 0.0, 52.0), yawed(0.0), 7.0)
+        return
+    }
+    let parts = [r.add_mesh(crimson.cuboid(v(1.0, 1.0, 1.0), 1.0)), r.add_mesh(crimson.cuboid(v(1.0, 1.0, 1.0), 1.0))]
+    let ink = r.add_material(crimson.Material { color: v(0.006, 0.005, 0.006), roughness: 0.15, model: .Clearcoat(1.0) })
+    let white = r.add_material(crimson.Material { color: v(0.9, 0.9, 0.9), emissive: v(0.6, 0.6, 0.6), roughness: 0.4 })
+    let skins: Vec<crimson.MaterialId> = []
+    for c in [v(0.7, 0.06, 0.05), v(0.05, 0.42, 0.12), v(0.06, 0.18, 0.7), v(0.75, 0.55, 0.03), v(0.45, 0.07, 0.6), v(0.03, 0.5, 0.55), v(0.8, 0.25, 0.45)] {
+        skins.push(r.add_material(crimson.Material { color: c, roughness: 0.5 }))
+    }
+    let quarter = std.f32.HALF_PI
+    // Where, how it lies, how big. Lying on a side, on its back, half way up, in the air.
+    let caught: [(crimson.Vec3, crimson.Quat, f32); 12] = [
+        (v(1.5, 0.4, 43.4), roll_of(quarter), 0.8),
+        (v(-1.55, 0.36, 43.0), nod(quarter), 0.72),
+        (v(2.55, 0.62, 45.0), roll_of(0.5).mul(yawed(0.2)), 0.85),
+        (v(-2.7, 0.85, 45.4), roll_of(-0.35), 0.8),
+        (v(0.85, 0.42, 46.4), roll_of(quarter * 2.0), 0.84),
+        (v(-0.9, 1.35, 45.2), roll_of(0.6).mul(nod(-0.2)), 0.7),
+        (v(-3.9, 0.45, 47.5), yawed(0.3), 0.9),
+        (v(3.9, 0.4, 47.0), roll_of(-quarter), 0.8),
+        (v(3.9, 1.18, 47.0), roll_of(0.25), 0.72),
+        (v(-2.0, 0.35, 48.6), roll_of(-quarter).mul(yawed(0.4)), 0.7),
+        (v(1.9, 0.75, 49.0), roll_of(0.8), 0.76),
+        (v(0.0, 0.4, 50.0), yawed(-0.2), 0.8),
+    ]
+    for i in 0..caught.len() {
+        let (p, q, size) = caught[i]
+        bare_cube(mut r, parts, skins[i % 7], ink, white, p, q, size)
+    }
+    // And him, without his hat, which is over there.
+    stand_in(mut r, font, mut s, v(0.0, 0.02, 43.4), yawed(std.f32.PI), 6.4)
+    let mark = s.mark
+    for e in s.clerk.legs { away(mut r, e.0) }
+    s.clerk.reach(mut r, mark, 0, v(0.062, 0.042, 0.066))
+    s.clerk.reach(mut r, mark, 1, v(-0.062, 0.052, 0.072))
+    // Brows as high as they go, and a mouth that is a small round "oh".
+    for i in [(5u64, -1.0f32), (8, 1.0)] {
+        r.set_transform(s.clerk.body[i.0].0, mark.mul(crimson.Mat4.trs(v(i.1 * 0.045, 0.146, 0.056), roll_of(i.1 * -0.16), v(0.036, 0.008, 0.009))))
+    }
+    s.clerk.hide_part(mut r, 9)
+    let _ = r.spawn(r.add_mesh(crimson.torus(0.011, 0.0045, 32, 12)), ink, mark.mul(crimson.Mat4.trs(v(0.0, 0.062, 0.056), nod(quarter), crimson.Vec3.splat(1.0))))
+    let hat = crimson.Mat4.trs(v(-1.02, -0.9, 42.55), roll_of(0.0), crimson.Vec3.splat(6.4))
+    for i in 10u64..13 {
+        let (e, m) = s.clerk.body[i]
+        r.set_transform(e, hat.mul(m))
+    }
+    let _ = say(mut r, font, "please knock first", 0.2, v(0.0, 0.02, 41.7), std.f32.PI, bone)
+}
+
+priv fn direct7(shot: u32, t: f32, mut r: crimson.Renderer, scene: Scene, s: Stage) -> crimson.Camera {
+    set_time(mut r, 17.2)
+    if shot == 0 {
+        film(mut r, 0.0, v(0.0, 4.6, 62.0), v(0.0, 2.7, 30.0), 34.0, v(0.0, 2.0, 48.0), 0.01)
+    } else {
+        // Turned round, with the light behind.
+        r.environment.sun = v(0.45, 0.42, -0.75)
+        film(mut r, 0.0, v(0.0, 2.1, 37.6), v(0.0, 0.62, 44.0), 38.0, v(0.0, 0.7, 43.4), 0.02)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 8. The grass does not move
+
+priv fn gag8(shot: u32, mut r: crimson.Renderer, font: crimson.Font, mut s: Stage) needs { crimson.Gl } fails { image.Error } {
+    let bone = bone_of(mut r)
+    let ground = sward(mut r, v(0.06, 0.11, 0.015), 3.0)?
+    let _ = r.spawn(r.add_mesh(crimson.plane(16.4, 42.4, 4, 0.25)), ground, crimson.Mat4.translation(v(0.0, 0.03, -6.0)))
+    meadow(mut r, -70.0, 70.0, -90.0, 44.0, false, |x, z| if z > 14.0 { 0.62 } else { 1.0 })
+    if shot == 0 {
+        let _ = say(mut r, font, "Known issues:", 0.62, v(0.0, 5.3, 20.0), 0.0, bone)
+        let _ = say(mut r, font, "the grass does not move.", 0.62, v(0.0, 4.3, 20.0), 0.0, bone)
+        stand_in(mut r, font, mut s, v(0.9, 0.0, 24.0), yawed(0.0), 5.6)
+        return
+    }
+    let stone = r.add_material(crimson.Material { color: v(0.45, 0.42, 0.36), roughness: 0.8 })
+    let _ = put(mut r, r.add_mesh(boulder(9, 48)), stone, v(-1.05, 0.12, 24.0), yawed(0.4), v(0.75, 0.6, 0.6))
+    stand_in(mut r, font, mut s, v(-1.05, 0.46, 24.0), yawed(1.15).mul(nod(0.12)), 5.8)
+    let mark = s.mark
+    // Cheeks full, mouth round.
+    let ink = r.add_material(crimson.Material { color: v(0.008, 0.007, 0.008), roughness: 0.2 })
+    let clay = r.add_material(crimson.Material { color: v(0.95, 0.32, 0.16), roughness: 0.55 })
+    let cheek = r.add_mesh(crimson.sphere(1.0, 40))
+    for side in [-1.0f32, 1.0] {
+        let _ = r.spawn(cheek, clay, mark.mul(crimson.Mat4.trs(v(side * 0.052, 0.064, 0.05), yawed(0.0), v(0.028, 0.025, 0.02))))
+    }
+    s.clerk.hide_part(mut r, 9)
+    let _ = r.spawn(r.add_mesh(crimson.torus(0.01, 0.005, 32, 12)), ink, mark.mul(crimson.Mat4.trs(v(0.0, 0.062, 0.062), nod(std.f32.HALF_PI), crimson.Vec3.splat(1.0))))
+    // Blades that stand exactly straight, exactly alike, right where he blows.
+    let proud = r.add_material(crimson.Material { color: v(0.24, 0.42, 0.04), roughness: 0.55, double_sided: true, model: .Foliage(0.7) })
+    let blade = crimson.MeshData.empty()
+    blade.positions = [v(-0.022, 0.0, 0.0), v(0.022, 0.0, 0.0), v(-0.018, 0.7, 0.0), v(0.018, 0.7, 0.0), v(0.0, 1.08, 0.0)]
+    blade.normals = [v(0.0, 0.2, 1.0).normalize() for _ in 0..5]
+    blade.uvs = [crimson.vec2(0.0, 0.0) for _ in 0..5]
+    blade.indices = [0, 1, 2, 1, 3, 2, 2, 3, 4]
+    let one = r.add_mesh(blade)
+    for i in 0u32..15 {
+        let _ = r.spawn(one, proud, crimson.Mat4.translation(v(0.05 + i.to_f32() * 0.105, 0.02, 24.42)))
+    }
+    let mouth = mark.point(v(0.0, 0.062, 0.075))
+    let ahead = mark.point(v(0.0, 0.062, 1.0)).sub(mouth).normalize()
+    s.puff = .Some(r.add_emitter(crimson.Emitter {
+        position: mouth, radius: 0.015, direction: v(ahead.x, -0.02, ahead.z), spread: 0.17, rate: 420.0, lifetime: crimson.vec2(0.45, 0.9), speed: crimson.vec2(1.3, 2.6),
+        drag: 0.7, turbulence: 0.35, size: crimson.vec2(0.008, 0.022), stretch: 0.07, color: v(2.2, 2.2, 2.3), color_end: v(1.8, 1.8, 1.9), alpha: crimson.vec2(0.75, 0.0), softness: 0.05,
+    }, 0))
+    let _ = say(mut r, font, "0.3", 0.55, v(1.15, 0.9, 23.6), -0.06, bone)
+}
+
+priv fn direct8(shot: u32, t: f32, mut r: crimson.Renderer, s: Stage) -> crimson.Camera {
+    set_time(mut r, 17.0)
+    if shot == 0 {
+        film(mut r, 0.0, v(0.0, 2.6, 36.0), v(0.0, 3.1, 0.0), 34.0, v(0.6, 0.8, 24.0), 0.012)
+    } else {
+        film(mut r, 0.0, v(0.1, 1.45, 29.2), v(0.0, 0.98, 24.0), 30.0, v(-0.4, 1.0, 24.3), 0.04)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 9. The mower
+
+/// A mower around the origin, its nose towards +Z, a meter and a bit long.
+priv fn mower(mut r: crimson.Renderer) -> Bits needs { crimson.Gl } {
+    let out = Bits {}
+    let red = r.add_material(crimson.Material { color: v(0.65, 0.015, 0.01), metallic: 0.3, roughness: 0.25, model: .Clearcoat(1.0) })
+    let black = r.add_material(crimson.Material { color: v(0.02, 0.02, 0.022), roughness: 0.55 })
+    let steel = r.add_material(crimson.Material { color: v(0.75, 0.76, 0.8), metallic: 1.0, roughness: 0.3 })
+    let box = r.add_mesh(crimson.cuboid(v(1.0, 1.0, 1.0), 1.0))
+    let wheel = r.add_mesh(crimson.cylinder(0.19, 0.19, 0.12, 40))
+    let hub = r.add_mesh(crimson.cylinder(0.08, 0.08, 0.14, 24))
+    let can = r.add_mesh(crimson.cylinder(0.2, 0.17, 0.2, 40))
+    let level = yawed(0.0)
+    let parts: Vec<(crimson.MeshId, crimson.MaterialId, crimson.Mat4)> = [
+        (box, red, crimson.Mat4.trs(v(0.0, 0.29, 0.0), level, v(0.8, 0.22, 1.1))),
+        (box, red, crimson.Mat4.trs(v(0.0, 0.25, 0.6), nod(0.35), v(0.7, 0.16, 0.2))),
+        (box, black, crimson.Mat4.trs(v(0.0, 0.47, 0.05), level, v(0.46, 0.16, 0.46))),
+        (can, steel, crimson.Mat4.translation(v(0.0, 0.64, 0.05))),
+        (box, black, crimson.Mat4.trs(v(0.0, 0.33, -0.7), nod(0.3), v(0.6, 0.34, 0.34))),
+    ]
+    for side in [-1.0f32, 1.0] {
+        for z in [-0.4f32, 0.42] {
+            let flat = roll_of(std.f32.HALF_PI)
+            parts.push((wheel, black, crimson.Mat4.trs(v(side * 0.47, 0.19, z), flat, crimson.Vec3.splat(1.0))))
+            parts.push((hub, steel, crimson.Mat4.trs(v(side * 0.48, 0.19, z), flat, crimson.Vec3.splat(1.0))))
+        }
+        parts.push((box, steel, stick(v(side * 0.3, 0.36, -0.5), v(side * 0.3, 0.98, -1.18), 0.05)))
+    }
+    parts.push((box, black, stick(v(-0.36, 0.98, -1.18), v(0.36, 0.98, -1.18), 0.09)))
+    for (mesh, m, local) in parts { out.items.push((r.spawn(mesh, m, local), local)) }
+    out
+}
+
+priv fn Bits.place(b: Bits, mut r: crimson.Renderer, m: crimson.Mat4) {
+    for (e, local) in b.items { r.set_transform(e, m.mul(local)) }
+}
+
+/// Is (x, y) inside one of the triangles?
+priv fn covered(tris: [(crimson.Vec3, crimson.Vec3, crimson.Vec3)], x: f32, y: f32) -> bool {
+    for (a, b, c) in tris {
+        let d0 = (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x)
+        let d1 = (c.x - b.x) * (y - b.y) - (c.y - b.y) * (x - b.x)
+        let d2 = (a.x - c.x) * (y - c.y) - (a.y - c.y) * (x - c.x)
+        if (d0 >= 0.0 && d1 >= 0.0 && d2 >= 0.0) || (d0 <= 0.0 && d1 <= 0.0 && d2 <= 0.0) { return true }
+    }
+    false
+}
+
+/// A flat field in front of the temple, with `lines` of (text, middle, size, foot) mown into it, and a stripe from x0 to x1 at z.
+priv fn lawn(mut r: crimson.Renderer, font: crimson.Font, lines: [(str, f32, f32, f32)], stripe: (f32, f32, f32)) needs { crimson.Gl } fails { image.Error } {
+    let ground = sward(mut r, v(0.035, 0.075, 0.01), 3.0)?
+    let _ = r.spawn(r.add_mesh(crimson.plane(80.0, 66.0, 4, 0.25)), ground, crimson.Mat4.translation(v(0.0, 0.0, 47.0)))
+    let mown = r.add_material(crimson.Material { color: v(0.5, 0.45, 0.13), roughness: 0.9 })
+    let tris: Vec<(crimson.Vec3, crimson.Vec3, crimson.Vec3)> = []
+    for (text, x, size, foot) in lines {
+        let mesh = font.solid(text, size, 0.04, 0.0)
+        for i in 0..mesh.indices.len() / 3 {
+            let a = mesh.indices[i * 3].to_u64()
+            if mesh.normals[a].z < 0.9 { continue }
+            let at = v(x, -foot, 0.0)
+            tris.push((mesh.positions[a].add(at), mesh.positions[mesh.indices[i * 3 + 1].to_u64()].add(at), mesh.positions[mesh.indices[i * 3 + 2].to_u64()].add(at)))
+        }
+        // Laid down, its front up: what was up in the letter is away from us.
+        let _ = put(mut r, r.add_mesh(mesh), mown, v(x, 0.0, foot), nod(-std.f32.HALF_PI), crimson.Vec3.splat(1.0))
+    }
+    let tufts: Vec<crimson.MeshId> = []
+    let stubble: Vec<crimson.MeshId> = []
+    for k in 0u32..3 {
+        tufts.push(r.add_ready_mesh(turf(700 + k, 0.2, 15, 0.4, 0.032)))
+        stubble.push(r.add_ready_mesh(turf(710 + k, 0.17, 9, 0.055, 0.02)))
+    }
+    let paint = greens(mut r)
+    let dice = Dice { state: 97 }
+    let step: f32 = 0.16
+    let z: f32 = 20.0
+    while z < 34.0 {
+        let x: f32 = -12.0
+        while x < 12.0 {
+            let px = x + dice.between(-0.04, 0.04)
+            let pz = z + dice.between(-0.04, 0.04)
+            let turn = yawed(dice.roll() * 6.28)
+            let k = (dice.roll() * 2.999).to_u64()
+            // The triangles are in the letters' own plane, where up is away.
+            let cut = covered(tris, px, -pz) || (px > stripe.0 && px < stripe.1 && (pz - stripe.2).abs() < 0.6)
+            if cut {
+                let _ = r.spawn(stubble[k], mown, crimson.Mat4.trs(v(px, 0.02, pz), turn, crimson.Vec3.splat(1.0)))
+            } else {
+                let _ = r.spawn(tufts[k], paint[(dice.roll() * 3.999).to_u64()], crimson.Mat4.trs(v(px, 0.0, pz), turn, v(1.0, dice.between(0.85, 1.15), 1.0)))
+            }
+            x += step
+        }
+        z += step
+    }
+    meadow(mut r, -40.0, 40.0, 14.0, 62.0, true, |x, z| if x > -12.0 && x < 12.0 && z > 20.0 && z < 34.0 { 0.0 } else { 0.78 })
+}
+
+/// Bits of grass thrown about.
+priv fn clippings(mut r: crimson.Renderer, at: crimson.Vec3, way: crimson.Vec3, color: crimson.Vec3, size: f32) -> crimson.EmitterId needs { crimson.Gl } {
+    r.add_emitter(crimson.Emitter {
+        position: at, radius: 0.35 * size, direction: way, spread: 0.55, rate: 500.0, lifetime: crimson.vec2(0.35, 0.9), speed: crimson.vec2(1.5 * size, 3.6 * size),
+        acceleration: v(0.0, -5.0, 0.0), drag: 0.6, turbulence: 1.0, size: crimson.vec2(0.022 * size, 0.016 * size), stretch: 0.03,
+        color, color_end: color, alpha: crimson.vec2(1.0, 0.8), softness: 0.01,
+    }, 0)
+}
+
+priv fn gag9(shot: u32, mut r: crimson.Renderer, font: crimson.Font, mut s: Stage) needs { crimson.Gl } fails { image.Error } {
+    let bone = bone_of(mut r)
+    match shot {
+        0 => {
+            lawn(mut r, font, [("CRIMSON", 0.0, 3.4, 25.4), ("0.2", 0.0, 3.4, 30.2)], (2.2, 9.0, 29.2))?
+            let m = crimson.Mat4.trs(v(8.6, 0.05, 29.2), yawed(std.f32.HALF_PI), crimson.Vec3.splat(2.1))
+            let mow = mower(mut r)
+            mow.place(mut r, m)
+            stand_in(mut r, font, mut s, m.point(v(0.0, 0.0, -1.45)), yawed(std.f32.HALF_PI).mul(nod(0.2)), 11.0)
+            let mark = s.mark
+            s.clerk.reach(mut r, mark, 0, v(-0.04, 0.12, 0.05))
+            s.clerk.reach(mut r, mark, 1, v(0.04, 0.12, 0.05))
+            s.puff = .Some(clippings(mut r, v(9.6, 0.8, 29.2), v(0.7, 0.7, 0.3), v(0.35, 0.55, 0.05), 1.8))
+        }
+        1 => {
+            lawn(mut r, font, [("-", -30.0, 1.0, 25.0)], (-12.0, -0.6, 27.0))?
+            let letters = say(mut r, font, "0.3", 1.25, v(0.55, 0.12, 27.0), 0.0, bone)
+            // The first is already on its way up, the second about to follow.
+            let (first, a) = letters.items[0]
+            r.set_transform(first, crimson.Mat4.translation(v(0.25, 1.15, 0.25)).mul(a).mul(crimson.Mat4.trs(crimson.ZERO3, roll_of(-1.1).mul(nod(0.4)), crimson.Vec3.splat(1.0))))
+            let (dot, b) = letters.items[1]
+            r.set_transform(dot, crimson.Mat4.translation(v(0.1, 1.95, 0.3)).mul(b))
+            let m = crimson.Mat4.trs(v(-0.9, 0.04, 27.0), yawed(std.f32.HALF_PI).mul(nod(-0.06)), crimson.Vec3.splat(1.25))
+            let mow = mower(mut r)
+            mow.place(mut r, m)
+            stand_in(mut r, font, mut s, m.point(v(0.0, 0.0, -1.45)), yawed(std.f32.HALF_PI).mul(nod(0.2)), 6.4)
+            let mark = s.mark
+            s.clerk.reach(mut r, mark, 0, v(-0.045, 0.14, 0.06))
+            s.clerk.reach(mut r, mark, 1, v(0.045, 0.14, 0.06))
+            s.puff = .Some(clippings(mut r, v(-0.3, 0.3, 27.2), v(0.2, 0.9, 0.4), v(0.3, 0.52, 0.05), 1.0))
+        }
+        _ => {
+            lawn(mut r, font, [("-", -30.0, 1.0, 25.0)], (-12.0, 0.0, 30.0))?
+            let eye = SKY_EYE
+            let way = SKY_WAY.normalize()
+            woolly_sun(mut r, eye.add(way.scale(90.0)), 6.2)
+            // Up it goes, nose first, into the sun.
+            let m = crimson.Mat4.trs(eye.add(way.scale(17.0)).add(v(-1.55, -1.0, 0.0)), yawed(1.95).mul(nod(-0.62)), crimson.Vec3.splat(1.9))
+            let mow = mower(mut r)
+            mow.place(mut r, m)
+            // He has not let go.
+            let grip = m.point(v(0.0, 0.98, -1.18))
+            let hang = crimson.Mat4.trs(grip.add(v(-0.45, -1.75, 0.0)), yawed(0.35).mul(roll_of(-0.3)), crimson.Vec3.splat(8.5))
+            s.clerk = hire(mut r, font, .Flat)
+            s.mark = hang
+            s.clerk.stand(mut r, grip.add(v(-0.45, -1.75, 0.0)), yawed(0.35).mul(roll_of(-0.3)), 8.5, 1.0)
+            for side in 0u64..2 {
+                let shoulder = hang.point(v(if side == 0 { -0.082 } else { 0.082 }, 0.085, 0.0))
+                r.set_transform(s.clerk.body[1 + side].0, stick(shoulder, grip.add(v(side.to_f32() * 0.35 - 0.15, 0.0, 0.0)), 0.26))
+            }
+            // The last caption goes with it.
+            let letters = say(mut r, font, "0.3", 1.0, eye.add(way.scale(17.0)).add(v(-4.3, -2.6, 0.0)), 0.0, bone)
+            for i in 0..letters.items.len() {
+                let (e, b) = letters.items[i]
+                r.set_transform(e, crimson.Mat4.translation(v(0.0, i.to_f32() * 0.45, 0.0)).mul(b).mul(crimson.Mat4.trs(crimson.ZERO3, roll_of(0.5 - i.to_f32() * 0.4), crimson.Vec3.splat(1.0))))
+            }
+            s.puff = .Some(clippings(mut r, eye.add(way.scale(80.0)).add(v(-3.0, -2.0, 0.0)), v(-0.7, 0.2, 0.6), v(5.0, 1.8, 0.2), 9.0))
+        }
+    }
+}
+
+/// The camera of the last shot and where it looks: up at what is left of the day.
+const SKY_EYE: crimson.Vec3 = crimson.Vec3 { x: 0.0, y: 1.3, z: 44.0 }
+const SKY_WAY: crimson.Vec3 = crimson.Vec3 { x: 0.06, y: 0.34, z: -1.0 }
+
+priv fn direct9(shot: u32, t: f32, mut r: crimson.Renderer, s: Stage) -> crimson.Camera {
+    set_time(mut r, 16.8)
+    match shot {
+        0 => film(mut r, 0.0, v(1.2, 17.0, 43.5), v(0.8, 0.0, 27.0), 36.0, v(0.8, 0.0, 27.0), 0.0),
+        1 => film(mut r, 0.0, v(0.2, 1.7, 34.5), v(0.0, 0.95, 27.0), 32.0, v(0.0, 0.8, 27.0), 0.03),
+        _ => {
+            r.environment.sun = SKY_WAY.normalize()
+            r.environment.fog_density = 0.002
+            r.settings.exposure = -0.2
+            film(mut r, 0.0, SKY_EYE, SKY_EYE.add(SKY_WAY.normalize().scale(20.0)).add(v(0.0, -0.8, 0.0)), 38.0, SKY_EYE.add(SKY_WAY.normalize().scale(17.0)), 0.02)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Running
+
+/// Which demo scene a shot is staged in, and at which hour.
+priv fn place_02(gag: u32, shot: u32) -> (str, f32) {
+    match gag {
+        1 => ("none", 17.2),
+        2 => ("yule", 7.3),
+        4 => if shot == 0 { ("crowd", 17.6) } else { ("temple", 17.1) },
+        7 => ("crowd", 17.2),
+        _ => ("temple", 17.3),
+    }
+}
+
+priv fn stage_02(gag: u32, shot: u32, mut r: crimson.Renderer, scene: Scene) -> Stage needs { crimson.Gl, std.sys.Fs } fails { image.Error, crimson.GpuError, crimson.FontError, std.sys.IoError } {
+    let font = font_02()?
+    let s = Stage {}
+    match gag {
+        1 => { gag1(shot, mut r, font, mut s)? }
+        2 => { gag2(shot, mut r, scene, font, mut s) }
+        3 => { gag3(shot, mut r, font, mut s) }
+        4 => { gag4(shot, mut r, scene, font, mut s)? }
+        5 => { gag5(shot, mut r, font, mut s)? }
+        6 => { gag6(shot, mut r, font, mut s) }
+        7 => { gag7(shot, mut r, font, mut s) }
+        8 => { gag8(shot, mut r, font, mut s)? }
+        9 => { gag9(shot, mut r, font, mut s)? }
+        _ => {}
+    }
+    s
+}
+
+/// Pose the scene, the lights and the camera for `t` seconds into shot `shot` of `gag`.
+priv fn direct_02(gag: u32, shot: u32, t: f32, mut r: crimson.Renderer, scene: Scene, s: Stage) -> crimson.Camera {
+    scene.animate(mut r, 20.0 + gag.to_f32() * 7.0 + t)
+    r.settings.shutter = 0.0
+    r.settings.grain = 0.02
+    r.settings.adaptation_speed = 8.0
+    r.settings.exposure = 0.0
+    match gag {
+        1 => direct1(shot, t, mut r, s),
+        2 => direct2(shot, t, mut r, scene, s),
+        3 => direct3(shot, t, mut r, s),
+        4 => direct4(shot, t, mut r, scene, s),
+        5 => direct5(shot, t, mut r, s),
+        6 => direct6(shot, t, mut r, s),
+        7 => direct7(shot, t, mut r, scene, s),
+        8 => direct8(shot, t, mut r, s),
+        _ => direct9(shot, t, mut r, s),
+    }
+}
+
+/// Render gag `gag` to raw RGBA on standard output, or only the moments in `o.at` as PNGs.
+fn reel_02(o: Options, gag: u32) needs { crimson.Gpu, std.sys.Fs, std.sys.Stdio } fails { crimson.GpuError, crimson.GltfError, crimson.FontError, image.Error, std.sys.IoError } {
+    let device = crimson.Device.headless(.Fastest, false)?
+    let stills: Vec<f32> = []
+    if o.at != "" { for t in o.at.split(",") { stills.push((std.num.parse_f64(t) ?? 0.0).to_f32()) } }
+    let stem = if o.out.ends_with(".png") { o.out[0..o.out.len() - 4].clone() } else { "out/gag$gag" }
+    let shots: Vec<u32> = []
+    if stills.len() == 0 {
+        for i in 0..shots_02(gag) { shots.push(i) }
+    } else {
+        for t in stills { shots.push((t / SHOT).floor().to_u32()) }
+    }
+    for n in 0..shots.len() {
+        let shot = shots[n]
+        // The first gag's first shot is the splash itself, edge to edge.
+        if gag == 1 && shot == 0 {
+            let picture = splash_picture(o.width, o.height, if stills.len() > 0 { stills[n] } else { 1.0 }, 0.62)?
+            if stills.len() > 0 {
+                std.sys.Fs.write("$stem-$n.png", image.png_encode(image.Image { w: o.width, h: o.height, pixels: picture.pixels.clone() })?)?
+            } else {
+                for f in 0..(SHOT * REEL_FPS).to_u32() {
+                    let p = splash_picture(o.width, o.height, f.to_f32() / REEL_FPS, f.to_f32() / (SHOT * REEL_FPS))?
+                    std.sys.Stdio.write_out(p.pixels)?
+                }
+            }
+            continue
+        }
+        let r = crimson.Renderer.new(crimson.Config { width: o.width, height: o.height, render_scale: o.scale })?
+        let (name, hour) = place_02(gag, shot)
+        let scene = if name == "none" { Scene { camera: look(v(0.0, 1.0, 5.0), crimson.ZERO3, 40.0) } } else { build(Options { scene: name.clone(), hour, ..o.clone() }, mut r)? }
+        let s = stage_02(gag, shot, mut r, scene)?
+        let dt = 1.0 / REEL_FPS
+        let from = shot.to_f32() * SHOT
+        if stills.len() > 0 {
+            let at = stills[n] - from
+            for i in 0..SETTLE {
+                let t = at - (SETTLE - 1 - i).to_f32() * dt
+                r.render(direct_02(gag, shot, t, mut r, scene, s), dt)
+                if i == 0 { r.cut() }
+                if i + 12 == SETTLE { if s.puff is .Some(id) { r.burst(id, 260) } }
+                device.flush()
+            }
+            std.sys.Fs.write("$stem-$n.png", r.screenshot()?)?
+            r.read_stats()
+            let counts = r.stats
+            std.sys.Stdio.write_out("gag $gag shot $shot: gpu ${fixed(r.timer.total_ms(), 1)} ms, triangles ${counts.triangles}, drawn ${counts.visible} of ${counts.entities} ${s.note}\n")?
+        } else {
+            for i in 0u32..45 {
+                r.render(direct_02(gag, shot, 0.0, mut r, scene, s), dt)
+                if i == 0 { r.cut() }
+                device.flush()
+            }
+            for f in 0..(SHOT * REEL_FPS).to_u32() {
+                r.render(direct_02(gag, shot, f.to_f32() * dt, mut r, scene, s), dt)
+                std.sys.Stdio.write_out(r.read_pixels())?
+            }
+        }
+        r.free()
+    }
+    device.close()
+}

@@ -21,7 +21,7 @@ struct Clerk {
     tears: Vec<(crimson.EntityId, f32)> = []
 }
 
-enum Mood { Glad, Sly, Sad }
+enum Mood { Glad, Sly, Sad, Flat }
 
 fn hire(mut r: crimson.Renderer, font: crimson.Font, mood: Mood) -> Clerk needs { crimson.Gl } {
     let clay = r.add_material(crimson.Material { color: crimson.vec3(0.95, 0.4, 0.2), roughness: 0.6 })
@@ -31,7 +31,7 @@ fn hire(mut r: crimson.Renderer, font: crimson.Font, mood: Mood) -> Clerk needs 
     let salt = r.add_material(crimson.Material { color: crimson.vec3(0.3, 0.6, 0.95), emissive: crimson.vec3(0.12, 0.3, 0.6), roughness: 0.05, model: .Clearcoat(1.0) })
     let box = r.add_mesh(crimson.cuboid(crimson.vec3(1.0, 1.0, 1.0), 1.0))
     let level = crimson.Quat.axis_angle(crimson.UP, 0.0)
-    let (slope, high, bend) = match mood { Mood.Glad => (-0.14f32, 0.008f32, 1.0f32), Mood.Sly => (0.24f32, 0.0f32, 1.0f32), Mood.Sad => (-0.45f32, 0.0f32, -1.0f32) }
+    let (slope, high, bend) = match mood { Mood.Glad => (-0.14f32, 0.008f32, 1.0f32), Mood.Sly => (0.24f32, 0.0f32, 1.0f32), Mood.Sad => (-0.45f32, 0.0f32, -1.0f32), Mood.Flat => (0.0f32, 0.0f32, 0.0f32) }
     let out = Clerk {}
     let blocks: [(crimson.Vec3, crimson.Vec3); 3] = [
         (crimson.vec3(0.0, 0.095, 0.0), crimson.vec3(0.17, 0.115, 0.105)),
@@ -51,9 +51,14 @@ fn hire(mut r: crimson.Renderer, font: crimson.Font, mood: Mood) -> Clerk needs 
         let brow = crimson.Mat4.trs(crimson.vec3(side * 0.045, 0.133 + high, 0.055), crimson.Quat.axis_angle(crimson.vec3(0.0, 0.0, 1.0), side * slope), crimson.vec3(0.036, 0.007, 0.009))
         out.body.push((r.spawn(box, ink, brow), brow))
     }
-    // A bracket on its side is a frown, or on the other side a smile.
-    let frown = crimson.Mat4.trs(crimson.vec3(bend * 0.017, 0.062 + bend * 0.004, 0.052), crimson.Quat.axis_angle(crimson.vec3(0.0, 0.0, 1.0), bend * std.f32.HALF_PI), crimson.Vec3.splat(1.0))
-    out.body.push((r.spawn(r.add_mesh(font.solid("(", 0.048, 0.01, 0.0005)), ink, frown), frown))
+    // A bracket on its side is a frown, or on the other side a smile. Neither is a straight line.
+    if bend == 0.0 {
+        let line = crimson.Mat4.trs(crimson.vec3(0.0, 0.065, 0.055), level, crimson.vec3(0.036, 0.007, 0.007))
+        out.body.push((r.spawn(box, ink, line), line))
+    } else {
+        let frown = crimson.Mat4.trs(crimson.vec3(bend * 0.017, 0.062 + bend * 0.004, 0.052), crimson.Quat.axis_angle(crimson.vec3(0.0, 0.0, 1.0), bend * std.f32.HALF_PI), crimson.Vec3.splat(1.0))
+        out.body.push((r.spawn(r.add_mesh(font.solid("(", 0.048, 0.01, 0.0005)), ink, frown), frown))
+    }
     // The hat, slipping.
     let slip = crimson.Quat.axis_angle(crimson.vec3(0.0, 0.0, 1.0), -0.3)
     let brim = crimson.Mat4.trs(crimson.vec3(0.03, 0.16, 0.0), slip, crimson.vec3(1.0, 1.0, 0.9))

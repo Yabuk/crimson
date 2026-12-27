@@ -24,6 +24,10 @@ pub struct Options {
     hours: str = ""
     /// Shot of the trailer to render, counted from 1.
     reel: u32 = 0
+    /// Gag of the film about version 0.2 to render, counted from 1.
+    reel_02: u32 = 0
+    /// Seconds into that gag to save as PNGs, separated by commas.
+    at: str = ""
     /// Write the trailer's music to `out` as WAV.
     score: bool = false
     /// Where to save the picture of a skirt on capsules.
@@ -45,6 +49,8 @@ priv const USAGE: str = "crimson demo
   --bench                          print per-pass GPU times
   --reel N                         write shot N of the trailer to stdout as raw RGBA at 30 fps;
                                    with --hours, those seconds as PNGs instead
+  --reel-02 N                      write gag N of the film about 0.2 to stdout as raw RGBA at 30 fps
+  --at A,B,C                       with --reel-02, those seconds as PNGs instead: --out a.png writes a-0.png...
   --score                          write the trailer's music to --out FILE.wav
   --window                         open a window: WASD, mouse drag, Q/E, T/G time, F1 timings
   --model FILE                     .glb or .gltf for the gltf scene
@@ -73,6 +79,8 @@ priv fn parse(args: [str]) -> Options {
             "--off" => { o.off = next.clone() }
             "--count" => { o.count = (std.text.parse_u64(next) ?? 100_000).to_u32() }
             "--reel" => { o.reel = (std.text.parse_u64(next) ?? 1).to_u32() }
+            "--reel-02" => { o.reel_02 = (std.text.parse_u64(next) ?? 1).to_u32() }
+            "--at" => { o.at = next.clone() }
             "--hours" => { o.hours = next.clone() }
             "--out" => { o.out = next.clone() }
             "--drape" => { o.drape = next.clone() }
@@ -155,6 +163,7 @@ priv fn show(o: Options) needs { crimson.Gpu, std.sys.Clock, std.sys.Fs, std.sys
     if o.drape != "" { return drape(o)? }
     if o.cloth_bench { return cloth_bench()? }
     if o.reel > 0 && o.reel.to_u64() <= SHOTS.len() { return reel(o, o.reel.to_u64() - 1)? }
+    if o.reel_02 > 0 && o.reel_02 <= GAGS { return reel_02(o, o.reel_02)? }
     let adapter: crimson.Adapter = if o.software { .Software } else { .Fastest }
     if o.window { return play(o, adapter)? }
     let device = crimson.Device.headless(adapter, o.debug)?
