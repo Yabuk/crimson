@@ -171,6 +171,36 @@ test "a detail picture brightens what is near and leaves what is beyond its reac
     }
 }
 
+/// The shade, roughness and metal that the G-buffer keeps of a wall, with the shade in the picture of the others or in one of its own.
+priv fn finish_of(together: bool) -> [i32; 3] needs { Gl } fails { GpuError, image.Error } {
+    let r = Renderer.new(Config { width: 64, height: 64, cascade_resolution: 256, local_shadow_resolution: 64 })?
+    let both = r.add_texture(TextureData.generate(64, |_, _| [0.25, 0.75, 0.5, 1.0]), .Data)?
+    let shade = if together { both } else { r.add_texture(TextureData.generate(64, |_, _| [0.25, 0.25, 0.25, 1.0]), .Data)? }
+    let wall = r.add_mesh(cuboid(vec3(1.0, 1.0, 1.0), 1.0))
+    let paint = r.add_material(Material { color: vec3(0.2, 0.2, 0.2), metallic: 1.0, roughness: 1.0, surface_map: both, occlusion_map: shade })
+    let _ = r.spawn(wall, paint, Mat4.trs(vec3(0.0, 1.0, 0.0), IDENTITY_QUAT, vec3(30.0, 30.0, 0.5)))
+    for _ in 0..3 { r.render(test_camera(), 1.0 / 60.0) }
+    let raw: Vec<u8> = [0 for _ in 0u64..64 * 64 * 4]
+    Gl.barrier(GL_BARRIER_TEXTURE | GL_BARRIER_FRAMEBUFFER)
+    Gl.get_texture_u8(r.targets.albedo.id, 0, GL_RGBA, GL_UNSIGNED_BYTE, raw.len().to_i32(), mut raw)
+    let middle: u64 = (32 * 64 + 32) * 4
+    let shaded = raw[middle + 3].to_i32()
+    Gl.get_texture_u8(r.targets.material.id, 0, GL_RGBA, GL_UNSIGNED_BYTE, raw.len().to_i32(), mut raw)
+    r.free()
+    [shaded, raw[middle].to_i32(), raw[middle + 1].to_i32()]
+}
+
+test "shade in the red of the roughness picture is the same as in a picture of its own" {
+    provide { Gl, Desk, std.sys.Host } {
+        let device = Device.headless(.Fastest, true) ?? return
+        for seen in [finish_of(true)?, finish_of(false)?] {
+            let want = [64i32, 191, 128]
+            for k in 0u64..3 { assert (seen[k] - want[k]).abs() <= 2 }
+        }
+        device.close()
+    }
+}
+
 /// The stored colors at two heights of the same wall, with a detail picture that is dark in the lower half of its four meters and bright in
 /// the upper.
 priv fn banded_albedo() -> (i32, i32) needs { Gl } fails { GpuError, image.Error } {

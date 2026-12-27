@@ -287,7 +287,9 @@ Surface evaluate_surface() {
     vec2 uv = v.uv * m.extra.zw;
     vec2 dx = dFdx(uv) * pc[0].x, dy = dFdy(uv) * pc[0].x;   // TAA-aware mip bias
     vec4 base = fetch_srgb(m.maps.x, uv, dx, dy) * m.base;
-    vec4 mr = fetch_linear(m.maps.y, uv, dx, dy, vec4(1.0));
+    // Roughness needs no more detail at a slant than head-on: one round sample instead of up to eight in a row.
+    float wide = sqrt(length(dx) * length(dy));
+    vec4 mr = fetch_linear(m.maps.y, uv, vec2(wide, 0.0), vec2(0.0, wide), vec4(1.0));
     vec3 tn = fetch_linear(m.maps.z, uv, dx, dy, vec4(0.5, 0.5, 1.0, 1.0)).xyz * 2.0 - 1.0;
     Surface s;
     s.albedo = base.rgb;
@@ -327,7 +329,9 @@ Surface evaluate_surface() {
     float variance = 0.25 * (dot(nx, nx) + dot(ny, ny));
     s.roughness = sqrt(sqrt(saturate(sq(rough * rough) + min(2.0 * variance, 0.18))));
     s.normal = n;
-    s.occlusion = mix(1.0, fetch_linear(m.maps2.x, uv, dx, dy, vec4(1.0)).r, m.surface.w);
+    // Often it is the red of the same picture, as in glTF.
+    float shade = m.maps2.x == m.maps.y ? mr.r : fetch_linear(m.maps2.x, uv, dx, dy, vec4(1.0)).r;
+    s.occlusion = mix(1.0, shade, m.surface.w);
     s.emissive = m.emissive.rgb * (m.maps.w != 0u ? fetch_srgb(m.maps.w, uv, dx, dy).rgb : vec3(1.0));
     s.ext = m.extra.x;
     s.model = m.extra.y;

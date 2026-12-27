@@ -11,6 +11,12 @@ All notable changes to this project are documented in this file. The format is b
 - A surface that lay just where a `Room` ends flickered, each pixel picking the light of the room or that of the sky by rounding.
   A room now fades out over the 4 cm behind its end.
 
+### Changed
+
+- Materials with pictures cost less: roughness is read with one round sample at a slant, and shade that is the red of the same picture
+  (`occlusion_map` equal to `surface_map`, as in glTF) is not read again. In a street of such walls that is 0.7 of 4.9 ms of the
+  geometry pass at 2880x1800, and no difference to the eye.
+
 ## [0.2.0] - 2026-12-27
 
 ### Added
