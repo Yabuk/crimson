@@ -693,12 +693,12 @@ const SUN_WAY: crimson.Vec3 = crimson.Vec3 { x: -0.81, y: 0.59, z: -0.02 }
 
 /// A sun with a body, so that it can have fur.
 priv fn woolly_sun(mut r: crimson.Renderer, at: crimson.Vec3, radius: f32) needs { crimson.Gl } {
-    let core = r.add_material(crimson.Material { color: crimson.ZERO3, emissive: v(7.0, 3.0, 0.45), roughness: 1.0 })
+    let core = r.add_material(crimson.Material { color: crimson.ZERO3, emissive: v(14.0, 6.0, 0.8), roughness: 1.0 })
     let coats: Vec<crimson.MaterialId> = []
     for k in 0u32..20 {
         let up = (k + 1).to_f32() / 20.0
         coats.push(r.add_material(crimson.Material {
-            color: crimson.ZERO3, emissive: v(7.0 - 3.0 * up, 3.0 - 2.3 * up, 0.45 - 0.4 * up), roughness: 1.0,
+            color: crimson.ZERO3, emissive: v(13.0 - 7.0 * up, 5.6 - 4.4 * up, 0.8 - 0.7 * up), roughness: 1.0,
             fibers: .Some(crimson.Fibers { rise: 0.6 * up, density: 46.0, cover: 0.5 * (1.0 - up * up) + 0.04, rim: 0.0 }),
         }))
     }
@@ -743,7 +743,7 @@ priv fn gag6(shot: u32, mut r: crimson.Renderer, font: crimson.Font, mut s: Stag
             stand_in(mut r, font, mut s, v(-3.4, 0.0, 5.8), yawed(2.3).mul(nod(-0.3)), 5.6)
         }
         _ => {
-            furry_words(mut r, font, "it is spreading", 0.68, v(-2.6, 0.02, -2.1), std.f32.HALF_PI)
+            furry_words(mut r, font, "it is spreading", 0.68, v(-3.7, 0.02, -2.1), std.f32.HALF_PI)
             stand_in(mut r, font, mut s, v(-1.6, 0.0, 1.5), yawed(2.3).mul(nod(-0.42)), 5.8)
             woolly_sun(mut r, SUN_EYE.add(SUN_WAY.normalize().scale(150.0)), 9.5)
         }
@@ -777,7 +777,8 @@ priv fn direct6(shot: u32, t: f32, mut r: crimson.Renderer, s: Stage) -> crimson
         _ => {
             r.environment.sun = SUN_WAY.normalize()
             r.environment.fog_density = 0.003
-            film(mut r, 0.0, SUN_EYE, v(-5.0, 4.9, -2.0), 52.0, v(-3.5, 1.5, -2.0), 0.006)
+            r.settings.bloom = 0.14
+            film(mut r, 0.0, SUN_EYE, v(-5.0, 4.55, -2.0), 52.0, v(-3.5, 1.5, -2.0), 0.006)
         }
     }
 }
