@@ -627,7 +627,7 @@ priv fn gag3(mut r: crimson.Renderer, mut s: Stage) needs { crimson.Gl } {
     s.moved.push(beard(mut r))
     caption(mut r, mut s, "Fixed: blur.", 0.42, v(0.0, 2.02, 2.4), 0.0, ink, 0.2, 100.0)
     caption(mut r, mut s, "it was 175 ms", 0.3, v(-0.45, 0.02, 4.4), 0.0, ink, 2.5, 100.0)
-    caption(mut r, mut s, "5.4", 0.48, v(1.2, 0.02, 4.0), -0.12, ink, 4.8, 100.0)
+    caption(mut r, mut s, "5.4", 0.48, v(1.42, 0.02, 4.0), -0.12, ink, 4.8, 100.0)
     let _ = spot(mut r, v(-3.0, 4.0, 8.0), v(0.0, 0.8, 3.0), 3.0, 30.0)
 }
 
