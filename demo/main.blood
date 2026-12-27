@@ -40,7 +40,7 @@ pub struct Options {
 }
 
 priv const USAGE: str = "crimson demo
-  --scene temple|yule|materials|crowd|sparks|grid|gltf
+  --scene temple|yule|materials|wool|room|crowd|sparks|grid|gltf
   --view N                         camera preset
   --hour H                         time of day, 0-24
   --hours A,B,C                    one image per hour: --out day.png writes day-00.png, day-01.png...
@@ -56,7 +56,7 @@ priv const USAGE: str = "crimson demo
   --model FILE                     .glb or .gltf for the gltf scene
   --glide S                        strafe the headless camera, units per second
   --count N                        instances in crowd and grid, particles in sparks
-  --off LIST                       disable: sun,occlusion,ao,bounce,ssr,taa,fog,contact,bloom
+  --off LIST                       disable: sun,occlusion,ao,bounce,ssr,taa,fog,contact,bloom,rooms
   --limit N                        close the window after N frames
   --hud --software --debug
 "
@@ -255,6 +255,7 @@ priv fn switch_off(mut r: crimson.Renderer, list: str) {
     if list.contains("taa") { r.settings.antialiasing = false }
     if list.contains("fog") { r.environment.fog_density = 0.0 }
     if list.contains("contact") { r.settings.contact_shadows = false }
+    if list.contains("rooms") { r.rooms = [] }
     if list.contains("bloom") { r.settings.bloom = 0.0 }
 }
 

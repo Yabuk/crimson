@@ -122,6 +122,7 @@ pub fn build(o: Options, mut r: crimson.Renderer) -> Scene needs { crimson.Gl, s
         "grid" => grid(o, mut r),
         "sparks" => sparks(o, mut r)?,
         "wool" => wool(o, mut r)?,
+        "room" => room(o, mut r)?,
         _ => temple(o, mut r)?,
     }
 }
@@ -199,6 +200,45 @@ pub fn wool(o: Options, mut r: crimson.Renderer) -> Scene needs { crimson.Gl } f
     }
     let cam = if o.view == 1 { look(crimson.vec3(1.35, 0.95, 2.6), crimson.vec3(1.35, 0.72, 0.4), 36.0) } else { look(crimson.vec3(0.0, 1.7, 5.4), crimson.vec3(0.0, 0.75, 0.0), 40.0) }
     Scene { camera: cam }
+}
+
+/// A room with one window and one lamp in the middle of a bright day. `--off rooms` lights it like the field it stands in.
+pub fn room(o: Options, mut r: crimson.Renderer) -> Scene needs { crimson.Gl } fails { image.Error } {
+    let slab = r.add_material(add_surface(mut r, slabs(), 1.0)?)
+    let _ = r.spawn(r.add_mesh(crimson.plane(80.0, 80.0, 8, 0.25)), slab, at(0.0, -0.12, 0.0))
+    let white = r.add_material(crimson.Material { color: crimson.vec3(0.78, 0.75, 0.7), roughness: 0.9 })
+    let red = r.add_material(crimson.Material { color: crimson.vec3(0.32, 0.03, 0.03), roughness: 0.75 })
+    let boards = r.add_material(crimson.Material { color: crimson.vec3(0.24, 0.12, 0.06), roughness: 0.42 })
+    let brass = r.add_material(crimson.Material { color: crimson.vec3(1.0, 0.74, 0.32), metallic: 1.0, roughness: 0.22 })
+    let stone = r.add_material(add_surface(mut r, marble(), 1.0)?)
+    // Middle and size of every box: six metres by five, three high, a window in the wall to the left.
+    let boxes: Vec<(crimson.Vec3, crimson.Vec3, crimson.MaterialId)> = [
+        (crimson.vec3(0.0, -0.05, 0.0), crimson.vec3(6.4, 0.1, 5.4), boards),
+        (crimson.vec3(0.0, 3.1, 0.0), crimson.vec3(6.4, 0.2, 5.4), white),
+        (crimson.vec3(0.0, 1.5, -2.6), crimson.vec3(6.4, 3.0, 0.2), white),
+        (crimson.vec3(0.0, 1.5, 2.6), crimson.vec3(6.4, 3.0, 0.2), white),
+        (crimson.vec3(3.1, 1.5, 0.0), crimson.vec3(0.2, 3.0, 5.4), white),
+        (crimson.vec3(-3.1, 0.45, 0.0), crimson.vec3(0.2, 0.9, 5.4), white),
+        (crimson.vec3(-3.1, 2.7, 0.0), crimson.vec3(0.2, 0.6, 5.4), white),
+        (crimson.vec3(-3.1, 1.65, -1.8), crimson.vec3(0.2, 1.5, 1.8), white),
+        (crimson.vec3(-3.1, 1.65, 1.8), crimson.vec3(0.2, 1.5, 1.8), white),
+        (crimson.vec3(-3.0, 0.92, 0.0), crimson.vec3(0.5, 0.06, 2.0), boards),
+        (crimson.vec3(-3.1, 1.65, 0.0), crimson.vec3(0.08, 1.5, 0.06), boards),
+        (crimson.vec3(-3.1, 1.75, 0.0), crimson.vec3(0.08, 0.06, 1.8), boards),
+        (crimson.vec3(0.0, 0.5, -2.48), crimson.vec3(6.0, 1.0, 0.06), red),
+        (crimson.vec3(0.0, 1.03, -2.46), crimson.vec3(6.0, 0.06, 0.1), boards),
+        (crimson.vec3(0.3, 0.4, -1.2), crimson.vec3(0.7, 0.8, 0.7), stone),
+    ]
+    for (middle, size, m) in boxes { let _ = r.spawn(r.add_mesh(crimson.cuboid(size, 0.5)), m, at(middle.x, middle.y, middle.z)) }
+    let _ = r.spawn(r.add_mesh(crimson.sphere(0.34, 96)), brass, at(0.3, 1.14, -1.2))
+    let ring = r.add_mesh(crimson.torus(0.42, 0.15, 96, 48))
+    let _ = r.spawn(ring, red, at(-1.35, 0.15, -1.3))
+    let shade = r.add_material(crimson.Material { color: crimson.vec3(0.9, 0.8, 0.6), emissive: crimson.vec3(7.0, 4.2, 1.9), roughness: 0.6 })
+    // The light sits inside its shade, so neither the shade nor the rod may stand in its way.
+    for e in [r.spawn(r.add_mesh(crimson.sphere(0.13, 48)), shade, at(1.7, 2.2, -1.2)), r.spawn(r.add_mesh(crimson.cylinder(0.012, 0.012, 0.7, 12)), brass, at(1.7, 2.3, -1.2))] { r.set_casts_shadow(e, false) }
+    let _ = r.add_light(crimson.Light { position: crimson.vec3(1.7, 2.2, -1.2), color: crimson.vec3(1.0, 0.66, 0.36), intensity: 14.0, range: 7.0, radius: 0.13, shadows: true })
+    r.rooms = [crimson.Room { low: crimson.vec3(-3.1, -0.1, -2.6), high: crimson.vec3(3.1, 3.1, 2.6), light: crimson.vec3(0.28, 0.28, 0.3) }]
+    Scene { camera: look(crimson.vec3(2.3, 1.6, 2.35), crimson.vec3(-0.7, 1.32, -1.6), 66.0) }
 }
 
 /// Flames, embers and smoke over a bowl of coals.

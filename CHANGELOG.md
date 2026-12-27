@@ -20,9 +20,12 @@ All notable changes to this project are documented in this file. The format is b
   sweater along its outline; a dozen of growing layers are fur. `--scene wool` of the demo shows all of it.
 - `Renderer.rooms`: boxes that the open sky does not reach. Until now the inside of a house was lit like the street before it, and
   its ceiling had the color of the ground outside. In a `Room` only the share you give comes in, from all sides nearly alike.
+  `--scene room` of the demo shows it, `--off rooms` what it was like before.
 
 ### Fixed
 
+- A broad lamp close to a wall or a ceiling no longer shades it a little: around such a lamp there was a bright square with
+  sharp edges, a face of its shadow cube. Every sample of a soft shadow is now compared with the depth of the surface there.
 - Depth of field no longer gets slower with the size of the blur. At 2880x1800 with a wide aperture it
   took 175 ms on an RTX 4060 Laptop; it takes 5.4 ms now, gathered at half the size and joined with the
   sharp picture at full size.
