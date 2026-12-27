@@ -245,3 +245,34 @@ test "a wall does not shade itself from a broad lamp close to it" {
         device.close()
     }
 }
+
+/// How bright a room's wall is, for a room that ends short of it by more and more: 13 pictures, half a centimeter from one to the next.
+priv fn walls_where_a_room_ends() -> Vec<i32> needs { Gl } fails { GpuError } {
+    let r = Renderer.new(Config { width: 160, height: 90, cascade_resolution: 256, local_shadow_resolution: 256 })?
+    r.environment.sun_illuminance = 0.0
+    r.settings.bloom = 0.0
+    let wall = r.add_mesh(cuboid(vec3(1.0, 1.0, 1.0), 1.0))
+    let paint = r.add_material(Material { color: vec3(0.5, 0.5, 0.5), roughness: 1.0 })
+    // Far from the origin, as a house in a town is. The face is at z = -163.45 and the renderer asks 5 cm before it.
+    let _ = r.spawn(wall, paint, Mat4.trs(vec3(101.3, 1.0, -163.7), IDENTITY_QUAT, vec3(30.0, 30.0, 0.5)))
+    let seen: Vec<i32> = []
+    for k in -2i32..=10 {
+        // Under a night sky, so bright a room stands out.
+        r.rooms = [Room { low: vec3(80.0, -20.0, -163.4 + k.to_f32() * 0.005), high: vec3(120.0, 20.0, -150.0), light: vec3(20.0, 20.0, 20.0) }]
+        for _ in 0..12 { r.render(Camera.look_at(vec3(101.0, 2.0, -156.0), vec3(101.3, 1.0, -163.0), 0.9), 1.0 / 60.0) }
+        seen.push(texel(r.read_pixels(), 160, 80, 45).1)
+    }
+    r.free()
+    seen
+}
+
+// With a sharp end the rounding of a pixel's depth decides which light a wall right there gets, and the wall flickers.
+test "the light of a room fades out where the room ends" {
+    provide { Gl, Desk, std.sys.Host } {
+        let device = Device.headless(.Fastest, true) ?? return
+        let seen = walls_where_a_room_ends()?
+        assert seen[0] > 40 && seen[12] < 10
+        for k in 1..seen.len() { assert (seen[k] - seen[k - 1]).abs() <= 15 }
+        device.close()
+    }
+}
