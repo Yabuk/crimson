@@ -700,8 +700,15 @@ pub fn Renderer.despawn(mut r: Renderer, e: EntityId) {
 pub fn Renderer.set_transform(mut r: Renderer, e: EntityId, xf: Mat4) {
     if !r.is_alive(e) { return }
     // A step longer than the slack leaves its shadow behind, unless the place it goes from is told too.
-    if xf.point(ZERO3).sub(r.transform(e).point(ZERO3)).length() > SHADOW_SLACK * 0.5 { r.stale_shadows_near(e.index) }
+    if r.local_space.end != 0 && r.leaps(e.index, xf) { r.stale_shadows_near(e.index) }
     r.instances.set(e.index, 0, row_words(xf))
+}
+
+priv fn Renderer.leaps(r: Renderer, index: u32, xf: Mat4) -> bool {
+    let w = r.instances.words.view_of()
+    let b = index.to_u64() * INSTANCE_WORDS
+    let (x, y, z) = (xf.m[12] - std.f32.from_bits(w[b + 3]), xf.m[13] - std.f32.from_bits(w[b + 7]), xf.m[14] - std.f32.from_bits(w[b + 11]))
+    x * x + y * y + z * z > SHADOW_SLACK * SHADOW_SLACK * 0.25
 }
 
 /// Move without motion blur or trails: for respawns and teleports.
