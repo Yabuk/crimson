@@ -6,6 +6,12 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Fixed
+
+- Shadows from point lights moved in jumps, and some froze while anything near the lamp kept moving: with few `shadow_faces_per_frame` the
+  same first faces were drawn over and over. Now only the faces that see what moved are out of date, those near the camera come first, and
+  none waits for ever.
+
 ## [0.2.1] - 2026-12-27
 
 ### Fixed
