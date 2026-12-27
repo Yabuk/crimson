@@ -132,7 +132,7 @@ priv fn Mix.pump(mut m: Mix, from: f32, to: f32, depth: f32) {
 }
 
 /// Filtered noise that swells to `peak` (a share of `length`) and dies: wind, flames, risers.
-priv fn Mix.breath(mut m: Mix, at: f32, length: f32, gain: f32, peak: f32, dark: f32, bright: f32) {
+fn Mix.breath(mut m: Mix, at: f32, length: f32, gain: f32, peak: f32, dark: f32, bright: f32) {
     let dice = Dice { state: (at * 997.0).to_u32() + 91 }
     let first = (at * RATE).to_u64()
     let a: [f32; 4] = [0.0; 4]
@@ -324,8 +324,13 @@ fn score() -> Vec<u8> {
         m.right[i] = (m.right[i] * 0.8).tanh() * fade
         peak = peak.max(m.left[i].abs()).max(m.right[i].abs())
     }
+    wav16(m.left, m.right, 29000.0 / peak.max(1.0e-3))
+}
+
+/// Two channels as a 16-bit stereo WAV file at `RATE`, each sample times `k`.
+fn wav16(left: [f32], right: [f32], k: f32) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
-    let bytes = (size * 4).to_u32()
+    let bytes = (left.len() * 4).to_u32()
     out.push_str("RIFF")
     out.push_u32_le(bytes + 36)
     out.push_str("WAVEfmt ")
@@ -338,9 +343,8 @@ fn score() -> Vec<u8> {
     out.push_u16_le(16)
     out.push_str("data")
     out.push_u32_le(bytes)
-    let k = 29000.0 / peak.max(1.0e-3)
-    for i in 0..size {
-        for v in [m.left[i], m.right[i]] { out.push_u16_le(((v * k).round().to_i32() & 0xFFFF).to_u32().to_u16()) }
+    for i in 0..left.len() {
+        for v in [left[i], right[i]] { out.push_u16_le(((v * k).round().to_i32() & 0xFFFF).to_u32().to_u16()) }
     }
     out.into_vec()
 }

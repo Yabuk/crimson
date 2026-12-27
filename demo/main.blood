@@ -159,7 +159,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdi
 }
 
 priv fn show(o: Options) needs { crimson.Gpu, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { crimson.GpuError, crimson.GltfError, crimson.FontError, image.Error, std.sys.IoError } {
-    if o.score { return std.sys.Fs.write(o.out, score())? }
+    if o.score { return std.sys.Fs.write(o.out, if o.reel_02 > 0 { effects_02() } else { score() })? }
     if o.drape != "" { return drape(o)? }
     if o.cloth_bench { return cloth_bench()? }
     if o.reel > 0 && o.reel.to_u64() <= SHOTS.len() { return reel(o, o.reel.to_u64() - 1)? }
